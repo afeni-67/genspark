@@ -1,0 +1,36 @@
+# Render Blueprint — Genspark website
+# Deploy: https://dashboard.render.com/blueprints → New Blueprint Instance → connect this repo
+
+services:
+  - type: web
+    name: genspark-web
+    runtime: node
+    plan: free   # change to starter / standard as needed
+    region: oregon
+    buildCommand: npm install --omit=dev && NITRO_PRESET=node-server npm run build
+    startCommand: npm start
+    healthCheckPath: /
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: NITRO_PRESET
+        value: node-server
+      # Same MongoDB the GitHub Actions processor uses
+      - key: MONGODB_URI
+        sync: false
+      - key: MONGODB_DB
+        value: genspark
+      # Optional: Neon/Postgres for Better Auth (leave empty to use embedded PGLite)
+      - key: DATABASE_URL
+        sync: false
+      # GitHub PAT with "workflow" + "repo" scope — used by the in-app relay to
+      # dispatch genspark-processor.yml (also runs on schedule every 3h via cron)
+      - key: GITHUB_TOKEN
+        sync: false
+      - key: GITHUB_REPO
+        value: afeni-67/genspark
+      # Gemini key only needed on the GitHub Actions runner (set as repo secret)
+      # - key: GEMINI_API_KEY
+      #   sync: false
+      - key: GROK_PROJECT_ID
+        value: genspark-render

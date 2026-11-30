@@ -1,0 +1,13 @@
+node_modules/
+.output/
+.vercel/
+.grok/
+dist/
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store
+__pycache__/
+*.pyc
+.preview/
