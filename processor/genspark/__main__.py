@@ -1,0 +1,96 @@
+"""Long-running claim loop. Empty queue does not exit early and does not kill the worker."""
+from __future__ import annotations
+
+import os
+import tempfile
+import time
+import traceback
+from pathlib import Path
+
+from genspark.agent import run_gemini
+from genspark.extractor import extract_source
+from genspark import queue
+
+
+def worker_id() -> str:
+    run = os.environ.get("GITHUB_RUN_ID") or "local"
+    return f"gha-{run}"
+
+
+def handle(job: dict, wid: str) -> None:
+    job_id = job["id"]
+    kind = job.get("type") or "ai-agent"
+    queue.patch(job_id, stage="Reading the claimed job", progress=20)
+    if kind == "email-extraction":
+        queue.patch(job_id, stage="Extracting addresses", progress=45)
+        result = extract_source(
+            text=job.get("sourceText") or "",
+            url=job.get("sourceUrl") or "",
+            mode=job.get("extractMode") or "emails-only",
+        )
+        hits = result["hits"]
+        summary = (
+            f"Done — {len(hits)} address{'es' if len(hits) != 1 else ''} kept"
+            + (f", {len(result['pdfs'])} PDFs opened." if result["pdfs"] else ".")
+        )
+        if result.get("title"):
+            summary = f"{result['title']}\n{summary}"
+        queue.complete(
+            job_id,
+            stage=summary.split("\n")[-1][:240],
+            emails=hits,
+            pdfs=result["pdfs"],
+            resultText=summary,
+        )
+        print(f"[{wid}] extracted {len(hits)} from {job_id}", flush=True)
+        return
+
+    queue.patch(job_id, stage="Gemini CLI harness", progress=40)
+    with tempfile.TemporaryDirectory(prefix="genspark-") as folder:
+        text = run_gemini(job.get("prompt") or "", Path(folder))
+    queue.complete(job_id, stage="Agent finished", resultText=text, emails=[], pdfs=[])
+    print(f"[{wid}] agent finished {job_id}", flush=True)
+
+
+def run_loop(max_runtime_seconds: int = 5 * 3600 + 45 * 60, idle_sleep: float = 3) -> None:
+    wid = worker_id()
+    try:
+        if queue.live_github_workers() >= 2:
+            print(f"[{wid}] two processors already live — this run steps aside so neither is stopped.", flush=True)
+            return
+    except Exception:
+        print(traceback.format_exc(), flush=True)
+    claimed = 0
+    started = time.time()
+    print(f"[{wid}] listening. New jobs are claimed; this process is not restarted per job.", flush=True)
+    while time.time() - started < max_runtime_seconds:
+        try:
+            try:
+                queue.maybe_fire_scheduled()
+            except Exception:
+                print(traceback.format_exc(), flush=True)
+            queue.reclaim_stale()
+            job = queue.claim_next(wid)
+            if not job:
+                queue.beat(wid, "idle", claimed)
+                time.sleep(idle_sleep)
+                continue
+            claimed += 1
+            queue.beat(wid, "busy", claimed, job.get("id") or "")
+            print(f"[{wid}] claimed {job.get('id')} type={job.get('type')}", flush=True)
+            try:
+                handle(job, wid)
+            except Exception as exc:  # noqa: BLE001
+                queue.fail(job.get("id") or "", str(exc))
+                print(traceback.format_exc(), flush=True)
+            queue.beat(wid, "idle", claimed)
+        except Exception:
+            print(traceback.format_exc(), flush=True)
+            time.sleep(5)
+    queue.beat(wid, "idle", claimed)
+    print(f"[{wid}] runtime budget reached after {claimed} jobs", flush=True)
+
+
+if __name__ == "__main__":
+    hours = float(os.environ.get("MAX_HOURS") or "5.75")
+    run_loop(max_runtime_seconds=int(hours * 3600))

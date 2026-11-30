@@ -1,0 +1,1570 @@
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  ArrowUp,
+  BookOpen,
+  Building2,
+  ChevronDown,
+  CircleHelp,
+  Clock3,
+  Copy,
+  Download,
+  FolderClosed,
+  Gem,
+  House,
+  LayoutGrid,
+  LogOut,
+  Mail,
+  Menu,
+  Mic,
+  Moon,
+  MoreHorizontal,
+  Pencil,
+  Plus,
+  Settings,
+  Share2,
+  Sun,
+  Workflow,
+  X,
+} from "lucide-react";
+import {
+  armProcessorRelay,
+  cancelWorkspaceJob,
+  enqueueWorkspaceJob,
+  getWorkspace,
+  refillWorkspaceCredits,
+} from "@/lib/genspark/fns";
+import { SAMPLE_SOURCE, type EmailHit, type ExtractMode, type Job, type WorkspaceState } from "@/lib/genspark/types";
+
+type Phase = "idle" | "need-source" | "need-mode";
+type ChatMsg = { role: "user" | "assistant"; text: string };
+type View = "home" | "chat" | "library" | "settings";
+
+const SALE_END = Date.parse("2026-12-02T23:59:59Z");
+
+const ASK = `Yes, I can do that — I just need a few details first, since there's nothing to extract from yet.
+
+1. What's the source? For example:
+• An uploaded file (CSV, PDF, .eml/.mbox email export, Excel, screenshot)
+• Text pasted directly into the chat
+• A webpage URL
+• A file in your AI Drive
+
+2. What should I extract?
+• Just the email addresses themselves
+• Or full message details (sender, recipient, subject, date, body)`;
+
+const RELAY_SCRIPT = `# Zero-downtime relay — runs on the server when you press Start.
+# The token is not written into the page and is not printed back.
+
+# 1. Start processor A now (GitHub Actions, up to 6h)
+gh workflow run genspark-processor.yml --repo "$REPO" --ref "$BRANCH" -f slot=primary
+
+# 2. Three hours into A, start processor B.
+#    A is not cancelled. Both claim from the same MongoDB queue.
+sleep 10800
+gh workflow run genspark-processor.yml --repo "$REPO" --ref "$BRANCH" -f slot=overlap
+
+# Later handoffs repeat every 3 hours from whichever runner is still alive.`;
+
+function pad(n: number) {
+  return String(n).padStart(2, "0");
+}
+
+function useCountdown(end: number) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const id = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, []);
+  const diff = Math.max(0, end - now);
+  return {
+    d: Math.floor(diff / 86_400_000),
+    h: Math.floor((diff % 86_400_000) / 3_600_000),
+    m: Math.floor((diff % 3_600_000) / 60_000),
+    s: Math.floor((diff % 60_000) / 1000),
+    done: diff <= 0,
+  };
+}
+
+function downloadCsv(job: Job) {
+  const header = "email,name,role,confidence,source,context";
+  const lines = job.emails.map((hit: EmailHit) =>
+    [hit.email, hit.name, hit.role, String(hit.confidence), hit.source, hit.context]
+      .map((cell) => `"${String(cell).replaceAll('"', '""')}"`)
+      .join(","),
+  );
+  const blob = new Blob([[header, ...lines].join("\n")], { type: "text/csv" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `${job.title.replace(/[^\w.-]+/g, "_").slice(0, 48) || job.id}.csv`;
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+
+export function GensparkApp() {
+  const [theme, setTheme] = useState<"dark" | "light">("dark");
+  const [view, setView] = useState<View>("home");
+  const [navOpen, setNavOpen] = useState(false);
+  const [appsOpen, setAppsOpen] = useState(false);
+  const [accountOpen, setAccountOpen] = useState(false);
+  const [upgradeOpen, setUpgradeOpen] = useState(false);
+  const [salesOpen, setSalesOpen] = useState(false);
+  const [signedIn, setSignedIn] = useState(true);
+  const [state, setState] = useState<WorkspaceState | null>(null);
+  const [error, setError] = useState("");
+  const [draft, setDraft] = useState("");
+  const [chatDraft, setChatDraft] = useState("");
+  const [messages, setMessages] = useState<ChatMsg[]>([]);
+  const [phase, setPhase] = useState<Phase>("idle");
+  const [pending, setPending] = useState({ text: "", url: "", title: "Email extraction" });
+  const [busy, setBusy] = useState(false);
+  const [title, setTitle] = useState("New chat");
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [copied, setCopied] = useState("");
+  const [standardOpen, setStandardOpen] = useState(false);
+  const [model, setModel] = useState("Standard");
+  const fileRef = useRef<HTMLInputElement>(null);
+  const scroller = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const saved = localStorage.getItem("genspark-theme");
+    if (saved === "light" || saved === "dark") setTheme(saved);
+    if (localStorage.getItem("genspark-signed-in") === "0") setSignedIn(false);
+  }, []);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    document.documentElement.style.colorScheme = theme;
+  }, [theme]);
+
+  useEffect(() => {
+    let stop = false;
+    const pull = async () => {
+      try {
+        const next = await getWorkspace();
+        if (!stop) {
+          setState(next);
+          setError("");
+        }
+      } catch (err) {
+        if (!stop) setError(err instanceof Error ? err.message : "The workspace could not be read.");
+      }
+    };
+    void pull();
+    const id = window.setInterval(() => void pull(), 2000);
+    return () => {
+      stop = true;
+      window.clearInterval(id);
+    };
+  }, []);
+
+  useEffect(() => {
+    scroller.current?.scrollTo({ top: scroller.current.scrollHeight, behavior: "smooth" });
+  }, [messages, view]);
+
+  const openJob = useMemo(() => state?.jobs[0] ?? null, [state]);
+
+  function toggleTheme() {
+    const next = theme === "dark" ? "light" : "dark";
+    setTheme(next);
+    localStorage.setItem("genspark-theme", next);
+  }
+
+  function pushAssistant(text: string) {
+    setMessages((prev) => [...prev, { role: "assistant", text }]);
+    setView("chat");
+  }
+
+  async function submitJob(input: {
+    type: "email-extraction" | "ai-agent";
+    title: string;
+    prompt: string;
+    sourceType: "text" | "url" | "sample";
+    sourceUrl: string;
+    sourceText: string;
+    extractMode: ExtractMode;
+  }) {
+    setBusy(true);
+    setError("");
+    try {
+      const result = await enqueueWorkspaceJob({ data: input });
+      setTitle(input.title);
+      return result.note;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Could not queue that job.";
+      if (/credits/i.test(message)) {
+        pushAssistant("You've used all your credits. Kindly visit this page to add more: upgrade");
+        return "";
+      }
+      setError(message);
+      return "";
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleUtterance(text: string) {
+    const trimmed = text.trim();
+    if (!trimmed || busy) return;
+    setMessages((prev) => [...prev, { role: "user", text: trimmed }]);
+    setView("chat");
+    setAppsOpen(false);
+    setNavOpen(false);
+    const lower = trimmed.toLowerCase();
+
+    if (phase === "need-source") {
+      const found = trimmed.match(/https?:\/\/\S+/i)?.[0] ?? "";
+      if (lower.includes("sample") || lower.includes("joem") || lower.includes("jisem") || lower.includes("drive")) {
+        const label = lower.includes("jisem") ? "jisem-journal.com request" : "Joem Journal sample";
+        setPending({ text: SAMPLE_SOURCE, url: "", title: `Email extraction from ${label}` });
+        setPhase("need-mode");
+        pushAssistant("Using the journal sample in your drive. Just the email addresses themselves, or full message details?");
+        return;
+      }
+      setPending({
+        text: found ? "" : trimmed,
+        url: found,
+        title: found ? `Email extraction from ${found.replace(/^https?:\/\//, "").slice(0, 42)} request` : "Email extraction from pasted source",
+      });
+      setPhase("need-mode");
+      pushAssistant(
+        found
+          ? "Got the page. Should I keep just the email addresses themselves, or full message details (sender, recipient, subject, date, body)?"
+          : "Got the text. Just the email addresses themselves, or full message details?",
+      );
+      return;
+    }
+
+    if (phase === "need-mode") {
+      const extractMode: ExtractMode = lower.includes("full") || lower.includes("detail") || lower.includes("subject") ? "full-details" : "emails-only";
+      setPhase("idle");
+      const note = await submitJob({
+        type: "email-extraction",
+        title: pending.title,
+        prompt: trimmed,
+        sourceType: pending.url ? "url" : pending.text === SAMPLE_SOURCE ? "sample" : "text",
+        sourceUrl: pending.url,
+        sourceText: pending.text,
+        extractMode,
+      });
+      if (note) {
+        pushAssistant(
+          `${note}\n\nThe running processor is left alone. This job sits in the queue until that same worker claims it.`,
+        );
+      }
+      return;
+    }
+
+    if ((lower.includes("extract") && (lower.includes("mail") || lower.includes("email"))) || lower.includes("genmail")) {
+      setPhase("need-source");
+      setTitle("Email extraction from jisem-journal.com request");
+      pushAssistant(ASK);
+      return;
+    }
+
+    const note = await submitJob({
+      type: "ai-agent",
+      title: trimmed.slice(0, 72),
+      prompt: trimmed,
+      sourceType: "text",
+      sourceUrl: "",
+      sourceText: "",
+      extractMode: "emails-only",
+    });
+    if (note) pushAssistant(note);
+  }
+
+  async function onFile(file: File) {
+    const text = await file.text();
+    setMessages((prev) => [...prev, { role: "user", text: `Uploaded ${file.name}` }]);
+    setView("chat");
+    setPending({ text: text.slice(0, 80_000), url: "", title: `Email extraction from ${file.name}` });
+    setPhase("need-mode");
+    setTitle(`Email extraction from ${file.name}`);
+    pushAssistant(`Read ${file.name}. Just the email addresses themselves, or full message details?`);
+  }
+
+  function closeMenus() {
+    setNavOpen(false);
+    setAppsOpen(false);
+    setAccountOpen(false);
+    setStandardOpen(false);
+  }
+
+  if (!signedIn) {
+    return (
+      <main className="grid min-h-dvh place-items-center bg-bg px-6 text-fg">
+        <div className="w-full max-w-sm rounded-3xl border border-line bg-menu p-6 text-center shadow-2xl">
+          <Mark />
+          <h1 className="mt-4 text-xl font-semibold">Genspark AI Workspace</h1>
+          <p className="mt-2 text-sm text-muted">Signed out of Afeni Tobi’s workspace.</p>
+          <button
+            type="button"
+            className="mt-5 h-11 w-full rounded-full bg-fg text-sm font-medium text-bg"
+            onClick={() => {
+              setSignedIn(true);
+              localStorage.setItem("genspark-signed-in", "1");
+            }}
+          >
+            Continue as Afeni Tobi
+          </button>
+        </div>
+      </main>
+    );
+  }
+
+  return (
+    <div className="flex h-dvh overflow-hidden bg-bg text-fg">
+      <Rail
+        view={view}
+        onHome={() => {
+          closeMenus();
+          setView("home");
+        }}
+        onApps={() => {
+          setNavOpen(false);
+          setAccountOpen(false);
+          setAppsOpen((v) => !v);
+        }}
+        onNav={() => {
+          setAppsOpen(false);
+          setAccountOpen(false);
+          setNavOpen((v) => !v);
+        }}
+        onHistory={() => {
+          closeMenus();
+          setView("library");
+        }}
+        onAccount={() => {
+          setNavOpen(false);
+          setAppsOpen(false);
+          setAccountOpen((v) => !v);
+        }}
+      />
+
+      <div className="relative flex min-w-0 flex-1 flex-col">
+        {view === "home" ? (
+          <Home
+            theme={theme}
+            draft={draft}
+            busy={busy}
+            onDraft={setDraft}
+            onToggleTheme={toggleTheme}
+            onSales={() => setSalesOpen(true)}
+            onDeal={() => setUpgradeOpen(true)}
+            onPlus={() => {
+              setNavOpen(false);
+              setAccountOpen(false);
+              setAppsOpen((v) => !v);
+            }}
+            onSend={() => {
+              const value = draft;
+              setDraft("");
+              void handleUtterance(value);
+            }}
+            onTool={(prompt) => void handleUtterance(prompt)}
+            onMic={() => {
+              const Ctor =
+                (window as unknown as { SpeechRecognition?: new () => SpeechRec; webkitSpeechRecognition?: new () => SpeechRec })
+                  .SpeechRecognition ||
+                (window as unknown as { webkitSpeechRecognition?: new () => SpeechRec }).webkitSpeechRecognition;
+              if (!Ctor) {
+                setError("This browser has no speech input. Type instead.");
+                return;
+              }
+              const rec = new Ctor();
+              rec.lang = "en-US";
+              rec.onresult = (event) => {
+                const said = event.results[0]?.[0]?.transcript ?? "";
+                if (said) void handleUtterance(said);
+              };
+              rec.start();
+            }}
+          />
+        ) : null}
+
+        {view === "chat" ? (
+          <Chat
+            title={title}
+            editing={editingTitle}
+            messages={messages}
+            draft={chatDraft}
+            busy={busy}
+            model={model}
+            standardOpen={standardOpen}
+            scroller={scroller}
+            copied={copied}
+            onTitle={setTitle}
+            onEditing={setEditingTitle}
+            onDraft={setChatDraft}
+            onBack={() => setView("home")}
+            onShare={async () => {
+              try {
+                await navigator.clipboard.writeText(window.location.href);
+                setCopied("Link copied");
+              } catch {
+                setCopied("Could not copy");
+              }
+            }}
+            onCopy={async () => {
+              const last = [...messages].reverse().find((m) => m.role === "assistant")?.text ?? "";
+              try {
+                await navigator.clipboard.writeText(last);
+                setCopied("Copied");
+              } catch {
+                setCopied("Could not copy");
+              }
+            }}
+            onModel={() => setStandardOpen((v) => !v)}
+            onPickModel={(name) => {
+              setModel(name);
+              setStandardOpen(false);
+            }}
+            onConnectors={() => setView("settings")}
+            onPlus={() => setAppsOpen((v) => !v)}
+            onSend={() => {
+              const value = chatDraft;
+              setChatDraft("");
+              void handleUtterance(value);
+            }}
+            onUpgrade={() => setUpgradeOpen(true)}
+            onDeal={() => setUpgradeOpen(true)}
+            job={openJob}
+            onDownload={() => openJob && downloadCsv(openJob)}
+            onCancel={(id) => void cancelWorkspaceJob({ data: { id } })}
+            onUpload={() => fileRef.current?.click()}
+          />
+        ) : null}
+
+        {view === "library" ? (
+          <Library
+            state={state}
+            onOpen={() => setView("chat")}
+            onDownload={downloadCsv}
+            onCancel={(id) => void cancelWorkspaceJob({ data: { id } })}
+          />
+        ) : null}
+
+        {view === "settings" ? (
+          <SettingsPanel
+            state={state}
+            theme={theme}
+            onTheme={toggleTheme}
+            onBack={() => setView("home")}
+          />
+        ) : null}
+
+        {error ? (
+          <p className="pointer-events-none absolute bottom-24 left-1/2 z-20 w-[min(32rem,calc(100%-2rem))] -translate-x-1/2 rounded-2xl bg-bad/15 px-4 py-2 text-center text-sm text-bad">
+            {error}
+          </p>
+        ) : null}
+      </div>
+
+      {navOpen ? (
+        <NavFlyout
+          onClose={() => setNavOpen(false)}
+          onPick={(target) => {
+            setNavOpen(false);
+            if (target === "mail") void handleUtterance("I need you to extract mail for me can you do that ?");
+            else if (target === "settings") setView("settings");
+            else if (target === "library") setView("library");
+            else setView("home");
+          }}
+        />
+      ) : null}
+
+      {appsOpen ? (
+        <AppsPanel
+          onClose={() => setAppsOpen(false)}
+          onPick={(prompt) => {
+            setAppsOpen(false);
+            void handleUtterance(prompt);
+          }}
+          onUpload={() => fileRef.current?.click()}
+          onAll={() => {
+            setAppsOpen(false);
+            setView("library");
+          }}
+        />
+      ) : null}
+
+      {accountOpen ? (
+        <AccountCard
+          credits={state?.credits ?? 100}
+          plan={state?.plan ?? "Business Edition"}
+          theme={theme}
+          onClose={() => setAccountOpen(false)}
+          onUpgrade={() => {
+            setAccountOpen(false);
+            setUpgradeOpen(true);
+          }}
+          onLibrary={() => {
+            setAccountOpen(false);
+            setView("library");
+          }}
+          onSettings={() => {
+            setAccountOpen(false);
+            setView("settings");
+          }}
+          onDownload={() => {
+            if (openJob?.emails.length) downloadCsv(openJob);
+            else setView("library");
+            setAccountOpen(false);
+          }}
+          onTheme={toggleTheme}
+          onSignOut={() => {
+            setSignedIn(false);
+            localStorage.setItem("genspark-signed-in", "0");
+            setAccountOpen(false);
+          }}
+        />
+      ) : null}
+
+      {upgradeOpen ? (
+        <UpgradeModal
+          credits={state?.credits ?? 0}
+          onClose={() => setUpgradeOpen(false)}
+          onRefill={async () => {
+            const next = await refillWorkspaceCredits({ data: {} });
+            setState((prev) => (prev ? { ...prev, credits: next.credits } : prev));
+            pushAssistant(`Credits are ${next.credits}. Ask again and I’ll queue the extraction without touching the processor.`);
+            setUpgradeOpen(false);
+          }}
+        />
+      ) : null}
+
+      {salesOpen ? (
+        <div className="fixed inset-0 z-50 grid place-items-center bg-black/50 p-4" onClick={() => setSalesOpen(false)}>
+          <div className="w-full max-w-md rounded-3xl border border-line bg-menu p-6 text-fg" onClick={(event) => event.stopPropagation()}>
+            <h2 className="text-lg font-semibold">Contact sales</h2>
+            <p className="mt-2 text-sm leading-relaxed text-muted">
+              Business Edition keeps two GitHub Actions processors overlapping so the queue never waits on a runner timeout.
+            </p>
+            <a className="mt-4 inline-flex h-11 items-center rounded-full bg-fg px-4 text-sm font-medium text-bg" href="mailto:afenitobi17@gmail.com">
+              Email afenitobi17@gmail.com
+            </a>
+          </div>
+        </div>
+      ) : null}
+
+      <input
+        ref={fileRef}
+        type="file"
+        accept=".txt,.csv,.eml,.mbox,.md,.json,.html,.tsv"
+        className="hidden"
+        onChange={(event) => {
+          const file = event.target.files?.[0];
+          event.target.value = "";
+          if (file) void onFile(file);
+        }}
+      />
+
+      <nav className="fixed inset-x-0 bottom-0 z-30 flex border-t border-line bg-bg/95 backdrop-blur md:hidden">
+        <BottomButton label="Home" onClick={() => setView("home")}>
+          <House className="size-5" />
+        </BottomButton>
+        <BottomButton label="Apps" onClick={() => setAppsOpen((v) => !v)}>
+          <LayoutGrid className="size-5" />
+        </BottomButton>
+        <BottomButton label="Library" onClick={() => setView("library")}>
+          <FolderClosed className="size-5" />
+        </BottomButton>
+        <BottomButton label="Relay" onClick={() => setView("settings")}>
+          <Settings className="size-5" />
+        </BottomButton>
+        <BottomButton label={theme === "dark" ? "Light" : "Dark"} onClick={toggleTheme}>
+          {theme === "dark" ? <Sun className="size-5" /> : <Moon className="size-5" />}
+        </BottomButton>
+      </nav>
+    </div>
+  );
+}
+
+type SpeechRec = {
+  lang: string;
+  start: () => void;
+  onresult: (event: { results: { [index: number]: { [index: number]: { transcript: string } } } }) => void;
+};
+
+function Mark() {
+  return (
+    <span className="mx-auto grid size-10 place-items-center rounded-xl bg-white text-black">
+      <svg viewBox="0 0 24 24" className="size-5" aria-hidden="true">
+        <path fill="currentColor" d="M12 1.5 13.6 10.4 22.5 12 13.6 13.6 12 22.5 10.4 13.6 1.5 12 10.4 10.4Z" />
+      </svg>
+    </span>
+  );
+}
+
+function Rail({
+  onHome,
+  onApps,
+  onNav,
+  onHistory,
+  onAccount,
+}: {
+  view: View;
+  onHome: () => void;
+  onApps: () => void;
+  onNav: () => void;
+  onHistory: () => void;
+  onAccount: () => void;
+}) {
+  return (
+    <aside className="hidden w-[68px] shrink-0 flex-col items-center justify-between py-3 md:flex">
+      <div className="flex flex-col items-center gap-1.5">
+        <button type="button" aria-label="Genspark" onClick={onHome} className="mb-1 grid size-10 place-items-center rounded-xl bg-white text-black">
+          <svg viewBox="0 0 24 24" className="size-5" aria-hidden="true">
+            <path fill="currentColor" d="M12 1.5 13.6 10.4 22.5 12 13.6 13.6 12 22.5 10.4 13.6 1.5 12 10.4 10.4Z" />
+          </svg>
+        </button>
+        <IconButton label="Menu" onClick={onNav}>
+          <Menu className="size-[18px]" />
+        </IconButton>
+        <IconButton label="Apps" onClick={onApps}>
+          <LayoutGrid className="size-[18px]" />
+        </IconButton>
+        <IconButton label="Home" onClick={onHome} active>
+          <House className="size-[18px]" />
+        </IconButton>
+        <IconButton label="History" onClick={onHistory}>
+          <Clock3 className="size-[18px]" />
+        </IconButton>
+        <IconButton label="More" onClick={onApps}>
+          <MoreHorizontal className="size-[18px]" />
+        </IconButton>
+      </div>
+      <div className="flex flex-col items-center gap-3 pb-2">
+        <span className="grid size-8 place-items-center rounded-full bg-[#3b82f6] text-white" aria-hidden="true">
+          <svg viewBox="0 0 24 24" className="size-4">
+            <path fill="currentColor" d="M12 2 14 10 22 12 14 14 12 22 10 14 2 12 10 10Z" />
+          </svg>
+        </span>
+        <button type="button" aria-label="Account" onClick={onAccount} className="grid size-9 place-items-center rounded-full bg-surface-2 text-muted">
+          <svg viewBox="0 0 24 24" className="size-5" aria-hidden="true">
+            <circle cx="12" cy="9" r="3.2" fill="currentColor" />
+            <path fill="currentColor" d="M5 19.2c1.4-2.6 3.8-3.9 7-3.9s5.6 1.3 7 3.9" />
+          </svg>
+        </button>
+      </div>
+    </aside>
+  );
+}
+
+function IconButton({ children, label, onClick, active }: { children: ReactNode; label: string; onClick: () => void; active?: boolean }) {
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      title={label}
+      onClick={onClick}
+      className={`grid size-10 place-items-center rounded-xl ${active ? "bg-surface-2 text-fg" : "text-muted hover:bg-surface-2 hover:text-fg"}`}
+    >
+      {children}
+    </button>
+  );
+}
+
+function BottomButton({ children, label, onClick }: { children: ReactNode; label: string; onClick: () => void }) {
+  return (
+    <button type="button" onClick={onClick} className="flex h-14 flex-1 flex-col items-center justify-center gap-0.5 text-[10px] text-muted">
+      {children}
+      {label}
+    </button>
+  );
+}
+
+function SaleClock() {
+  const [mounted, setMounted] = useState(false);
+  const t = useCountdown(SALE_END);
+  useEffect(() => setMounted(true), []);
+  const label = mounted ? `${pad(t.d)}d ${pad(t.h)}h ${pad(t.m)}m ${pad(t.s)}s` : "\u00a0";
+  return (
+    <div className="w-[148px] overflow-hidden rounded-2xl bg-[linear-gradient(160deg,#ff5a45_0%,#ff2a22_42%,#d90d0d_100%)] text-white shadow-xl sm:w-[176px]">
+      <p className="px-3 pt-2 text-center text-[11px] font-medium tabular-nums tracking-wide">{label}</p>
+      <p className="px-3 text-center text-[10px] font-semibold tracking-[0.14em]">BLACK FRIDAY SALE</p>
+      <p className="px-3 pb-2 text-center text-[34px] font-extrabold leading-none tracking-tight">
+        50<span className="text-[18px]">%</span> <span className="text-[18px] font-bold">OFF</span>
+      </p>
+    </div>
+  );
+}
+
+function Home({
+  theme,
+  draft,
+  busy,
+  onDraft,
+  onToggleTheme,
+  onSales,
+  onDeal,
+  onPlus,
+  onSend,
+  onTool,
+  onMic,
+}: {
+  theme: "dark" | "light";
+  draft: string;
+  busy: boolean;
+  onDraft: (value: string) => void;
+  onToggleTheme: () => void;
+  onSales: () => void;
+  onDeal: () => void;
+  onPlus: () => void;
+  onSend: () => void;
+  onTool: (prompt: string) => void;
+  onMic: () => void;
+}) {
+  return (
+    <div className="relative min-h-0 flex-1 overflow-y-auto pb-20 md:pb-8">
+      <div className="absolute right-3 top-3 z-10 flex items-start gap-2 sm:right-6 sm:top-4">
+        <button
+          type="button"
+          aria-label={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
+          onClick={onToggleTheme}
+          className="grid size-10 place-items-center rounded-full border border-line bg-surface text-fg"
+        >
+          {theme === "dark" ? <Sun className="size-4" /> : <Moon className="size-4" />}
+        </button>
+        <button type="button" onClick={onSales} className="hidden h-10 items-center rounded-full border border-line px-4 text-sm sm:inline-flex">
+          Contact Sales
+        </button>
+        <SaleClock />
+      </div>
+
+      <div className="mx-auto flex min-h-full w-full max-w-[980px] flex-col items-center justify-center px-4 pb-8 pt-28 sm:pt-16">
+        <h1 className="flex items-center gap-2 text-center text-[28px] font-bold tracking-tight sm:text-[40px]">
+          Genspark AI Workspace 6.0
+          <ChevronDown className="size-5 text-muted" />
+        </h1>
+
+        <div className="mt-8 w-full max-w-[760px] rounded-[22px] border border-line bg-composer shadow-[0_20px_60px_rgba(0,0,0,0.28)]">
+          <div className="flex items-center justify-between gap-3 border-b border-line/80 px-4 py-2 text-[12px] text-muted">
+            <p className="truncate">
+              BLACK FRIDAY SALE · Lowest price ever: <span className="font-semibold text-sale">50% OFF</span>
+            </p>
+            <button type="button" onClick={onDeal} className="shrink-0 text-fg">
+              Get the Deal ›
+            </button>
+          </div>
+          <label className="sr-only" htmlFor="ask">
+            Ask anything, create anything
+          </label>
+          <textarea
+            id="ask"
+            rows={3}
+            value={draft}
+            onChange={(event) => onDraft(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !event.shiftKey) {
+                event.preventDefault();
+                onSend();
+              }
+            }}
+            placeholder="Ask anything, create anything"
+            className="w-full resize-none bg-transparent px-4 py-4 text-[15px] outline-none placeholder:text-muted"
+          />
+          <div className="flex items-center px-3 pb-3">
+            <button type="button" aria-label="Open agents" onClick={onPlus} className="grid size-9 place-items-center rounded-full border border-line text-muted">
+              <Plus className="size-4" />
+            </button>
+            <div className="flex-1" />
+            <button type="button" aria-label="Voice" onClick={onMic} className="grid size-9 place-items-center text-muted">
+              <Mic className="size-4" />
+            </button>
+            <button
+              type="button"
+              aria-label="Send"
+              disabled={busy || !draft.trim()}
+              onClick={onSend}
+              className="grid size-9 place-items-center rounded-full bg-surface-2 text-fg disabled:opacity-40"
+            >
+              <ArrowUp className="size-4" />
+            </button>
+          </div>
+        </div>
+
+        <div className="mt-8 flex w-full gap-2 overflow-x-auto pb-2 sm:justify-center">
+          <ToolCol label="AI SUPER TEAM" names={["Spark", "GPT", "Claude", "Gemini"]} onClick={() => onTool("Super agent: plan the next extraction")}>
+            <span className="flex items-center gap-1 rounded-full bg-surface-2 px-2 py-1.5">
+              <Dot color="#f4f4f4" symbol="spark" />
+              <Dot color="#d8d8d8" symbol="knot" />
+              <Dot color="#e8843c" symbol="sun" />
+              <Dot color="#8b7cff" symbol="gem" />
+            </span>
+          </ToolCol>
+          <ToolCol label="AI MEDIA STUDIO" badge="New" names={["Video", "Image", "Audio", "3D"]} onClick={() => onTool("Media studio: outline a short from this research")}>
+            <span className="flex items-center gap-1.5 rounded-2xl bg-surface-2 px-2 py-1.5">
+              <Dot color="#f5a524" symbol="play" />
+              <Dot color="#c084fc" symbol="image" />
+              <Dot color="#f472b6" symbol="audio" />
+              <Dot color="#22d3ee" symbol="cube" />
+            </span>
+          </ToolCol>
+          <ToolCol label="AI OFFICE SUITE" names={["Slides", "Sheets", "Docs"]} onClick={() => onTool("I need you to extract mail for me can you do that ?")}>
+            <span className="flex items-center gap-3 px-1">
+              <Dot color="#f5a524" symbol="slides" />
+              <Dot color="#34d399" symbol="grid" />
+              <Dot color="#60a5fa" symbol="doc" />
+            </span>
+          </ToolCol>
+          <ToolCol label="AI BUILD SUITE" names={["Design", "Code"]} onClick={() => onTool("Code: inspect the extractor and queue a follow-up")}>
+            <span className="flex items-center gap-3 px-1">
+              <Dot color="#818cf8" symbol="pen" />
+              <Dot color="#38bdf8" symbol="code" />
+            </span>
+          </ToolCol>
+          <ToolCol label="MORE" names={["AI Chat", "Meeting Notes", "All Agents"]} onClick={() => onTool("AI chat: what can this workspace extract?")}>
+            <span className="flex items-center gap-3 px-1">
+              <Dot color="#60a5fa" symbol="chat" />
+              <Dot color="#34d399" symbol="notes" />
+              <Dot color="#e5e5e5" symbol="spark" />
+            </span>
+          </ToolCol>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ToolCol({
+  label,
+  badge,
+  names,
+  children,
+  onClick,
+}: {
+  label: string;
+  badge?: string;
+  names: string[];
+  children: ReactNode;
+  onClick: () => void;
+}) {
+  return (
+    <button type="button" onClick={onClick} className="flex min-w-[150px] flex-1 flex-col items-center gap-2 border-line px-2 text-center sm:border-l first:sm:border-l-0">
+      <span className="flex items-center gap-1 text-[10px] font-medium tracking-[0.12em] text-muted">
+        {label}
+        {badge ? <span className="rounded bg-sale px-1 py-0.5 text-[9px] font-bold tracking-normal text-white">{badge}</span> : null}
+      </span>
+      {children}
+      <span className="text-[11px] text-muted">{names.join(" · ")}</span>
+    </button>
+  );
+}
+
+function Dot({ color, symbol }: { color: string; symbol: string }) {
+  return (
+    <span className="grid size-7 place-items-center rounded-lg" style={{ color }} aria-hidden="true">
+      <Mini symbol={symbol} />
+    </span>
+  );
+}
+
+function Mini({ symbol }: { symbol: string }) {
+  if (symbol === "spark") {
+    return (
+      <svg viewBox="0 0 24 24" className="size-4">
+        <path fill="currentColor" d="M12 2 13.4 10.6 22 12 13.4 13.4 12 22 10.6 13.4 2 12 10.6 10.6Z" />
+      </svg>
+    );
+  }
+  if (symbol === "knot") {
+    return (
+      <svg viewBox="0 0 24 24" className="size-4">
+        <circle cx="8" cy="12" r="3" fill="none" stroke="currentColor" strokeWidth="1.7" />
+        <circle cx="16" cy="12" r="3" fill="none" stroke="currentColor" strokeWidth="1.7" />
+      </svg>
+    );
+  }
+  if (symbol === "sun") {
+    return (
+      <svg viewBox="0 0 24 24" className="size-4">
+        <path fill="currentColor" d="M12 7.2 13.1 2h-2.2L12 7.2Zm0 9.6 1.1 5.2h-2.2L12 16.8ZM4.6 6.1l3.6 3.6-1.5 1.5L3 7.6l1.6-1.5Zm11.2 8.2 3.6 3.6-1.6 1.5-3.6-3.6 1.6-1.5ZM2 13.1h5.2v-2.2H2v2.2Zm14.8 0H22v-2.2h-5.2v2.2ZM6.7 15.9 3.1 19.5 4.6 21l3.6-3.6-1.5-1.5Zm8.2-11.2L18.5 1.1 20 2.6l-3.6 3.6-1.5-1.5Z" />
+      </svg>
+    );
+  }
+  if (symbol === "gem") {
+    return (
+      <svg viewBox="0 0 24 24" className="size-4">
+        <path fill="currentColor" d="M12 2 14.2 9.8 22 12 14.2 14.2 12 22 9.8 14.2 2 12 9.8 9.8Z" />
+      </svg>
+    );
+  }
+  if (symbol === "play") {
+    return (
+      <svg viewBox="0 0 24 24" className="size-4">
+        <path fill="currentColor" d="M8 5.5v13l11-6.5L8 5.5Z" />
+      </svg>
+    );
+  }
+  if (symbol === "image") {
+    return (
+      <svg viewBox="0 0 24 24" className="size-4">
+        <rect x="3" y="5" width="18" height="14" rx="2" fill="none" stroke="currentColor" strokeWidth="1.7" />
+        <circle cx="9" cy="10" r="1.4" fill="currentColor" />
+      </svg>
+    );
+  }
+  if (symbol === "audio") {
+    return (
+      <svg viewBox="0 0 24 24" className="size-4">
+        <path fill="currentColor" d="M4 10h2v4H4zm4-3h2v10H8zm4 2h2v6h-2zm4-4h2v14h-2z" />
+      </svg>
+    );
+  }
+  if (symbol === "cube") {
+    return (
+      <svg viewBox="0 0 24 24" className="size-4">
+        <path fill="currentColor" d="M12 2 21 7v10l-9 5-9-5V7l9-5Zm0 2.3L6 8.2v7.6l6 3.3 6-3.3V8.2L12 4.3Z" />
+      </svg>
+    );
+  }
+  if (symbol === "slides") {
+    return (
+      <svg viewBox="0 0 24 24" className="size-4">
+        <rect x="3" y="6" width="14" height="10" rx="1.5" fill="currentColor" opacity="0.9" />
+        <rect x="7" y="8" width="14" height="10" rx="1.5" fill="currentColor" />
+      </svg>
+    );
+  }
+  if (symbol === "grid") {
+    return (
+      <svg viewBox="0 0 24 24" className="size-4">
+        <path fill="currentColor" d="M4 4h6v6H4zm10 0h6v6h-6zM4 14h6v6H4zm10 0h6v6h-6z" />
+      </svg>
+    );
+  }
+  if (symbol === "doc") {
+    return (
+      <svg viewBox="0 0 24 24" className="size-4">
+        <path fill="currentColor" d="M7 3h7l5 5v13H7V3Zm7 1.5V9h4.5" />
+      </svg>
+    );
+  }
+  if (symbol === "pen") {
+    return (
+      <svg viewBox="0 0 24 24" className="size-4">
+        <path fill="currentColor" d="M14 4.5 19.5 10 9 20.5H3.5V15L14 4.5Z" />
+      </svg>
+    );
+  }
+  if (symbol === "code") {
+    return (
+      <svg viewBox="0 0 24 24" className="size-4">
+        <path fill="none" stroke="currentColor" strokeWidth="1.8" d="M9 8 5 12l4 4M15 8l4 4-4 4" />
+      </svg>
+    );
+  }
+  if (symbol === "chat") {
+    return (
+      <svg viewBox="0 0 24 24" className="size-4">
+        <path fill="currentColor" d="M5 5h14v10H8l-3 3V5Z" />
+      </svg>
+    );
+  }
+  return (
+    <svg viewBox="0 0 24 24" className="size-4">
+      <path fill="currentColor" d="M6 3h9l5 5v13H6V3Zm2 6h6v1.5H8V9Zm0 3h8v1.5H8V12Zm0 3h5v1.5H8V15Z" />
+    </svg>
+  );
+}
+
+function Chat({
+  title,
+  editing,
+  messages,
+  draft,
+  busy,
+  model,
+  standardOpen,
+  scroller,
+  copied,
+  onTitle,
+  onEditing,
+  onDraft,
+  onBack,
+  onShare,
+  onCopy,
+  onModel,
+  onPickModel,
+  onConnectors,
+  onPlus,
+  onSend,
+  onUpgrade,
+  onDeal,
+  job,
+  onDownload,
+  onCancel,
+  onUpload,
+}: {
+  title: string;
+  editing: boolean;
+  messages: ChatMsg[];
+  draft: string;
+  busy: boolean;
+  model: string;
+  standardOpen: boolean;
+  scroller: React.RefObject<HTMLDivElement | null>;
+  copied: string;
+  onTitle: (value: string) => void;
+  onEditing: (value: boolean) => void;
+  onDraft: (value: string) => void;
+  onBack: () => void;
+  onShare: () => void;
+  onCopy: () => void;
+  onModel: () => void;
+  onPickModel: (name: string) => void;
+  onConnectors: () => void;
+  onPlus: () => void;
+  onSend: () => void;
+  onUpgrade: () => void;
+  onDeal: () => void;
+  job: Job | null;
+  onDownload: () => void;
+  onCancel: (id: string) => void;
+  onUpload: () => void;
+}) {
+  return (
+    <div className="flex min-h-0 flex-1 flex-col pb-16 md:pb-0">
+      <header className="flex items-center gap-1 px-2 py-2 sm:px-4">
+        <button type="button" aria-label="Back" onClick={onBack} className="grid size-10 place-items-center text-muted">
+          ‹
+        </button>
+        <div className="flex min-w-0 flex-1 items-center justify-center gap-1">
+          {editing ? (
+            <input
+              autoFocus
+              value={title}
+              onChange={(event) => onTitle(event.target.value)}
+              onBlur={() => onEditing(false)}
+              className="w-full max-w-md rounded-lg bg-surface px-2 py-1 text-center text-sm outline-none"
+            />
+          ) : (
+            <button type="button" onClick={() => onEditing(true)} className="flex max-w-[70%] items-center gap-1 truncate text-sm">
+              <span className="truncate">{title}</span>
+              <Pencil className="size-3.5 shrink-0 text-muted" />
+            </button>
+          )}
+        </div>
+        <button type="button" onClick={onShare} className="hidden h-9 items-center gap-1 rounded-full border border-line px-3 text-xs sm:inline-flex">
+          <Share2 className="size-3.5" /> Share
+        </button>
+        <button type="button" aria-label="Copy answer" onClick={onCopy} className="grid size-9 place-items-center rounded-full border border-line">
+          <Copy className="size-3.5" />
+        </button>
+        <button type="button" aria-label="More" onClick={onConnectors} className="grid size-9 place-items-center rounded-full border border-line">
+          <MoreHorizontal className="size-4" />
+        </button>
+      </header>
+      {copied ? <p className="px-4 text-center text-xs text-muted">{copied}</p> : null}
+
+      <div ref={scroller} className="min-h-0 flex-1 overflow-y-auto px-4 py-4 sm:px-8">
+        <div className="mx-auto flex w-full max-w-3xl flex-col gap-4">
+          {messages.length === 0 ? <p className="text-sm text-muted">Ask for an extraction. If a processor is already running, the job only queues.</p> : null}
+          {messages.map((message, index) => (
+            <div key={`${message.role}-${index}`} className={message.role === "user" ? "flex justify-end" : ""}>
+              <div
+                className={`max-w-[92%] whitespace-pre-wrap text-[15px] leading-relaxed ${
+                  message.role === "user" ? "rounded-full bg-bubble px-4 py-2.5 text-bubble-fg" : "text-fg"
+                }`}
+              >
+                {message.text.split("upgrade").length > 1 && message.role === "assistant" ? (
+                  <>
+                    {message.text.split("upgrade")[0]}
+                    <button type="button" className="text-[#6ea8ff] underline" onClick={onUpgrade}>
+                      upgrade
+                    </button>
+                  </>
+                ) : (
+                  message.text
+                )}
+              </div>
+            </div>
+          ))}
+          {phaseNeedsFile(messages) ? (
+            <button type="button" onClick={onUpload} className="w-fit rounded-full border border-line px-3 py-2 text-sm text-muted">
+              Upload a file
+            </button>
+          ) : null}
+          {job && (job.emails.length > 0 || job.status !== "queued") ? <JobCard job={job} onDownload={onDownload} onCancel={onCancel} /> : null}
+        </div>
+      </div>
+
+      <div className="px-3 pb-3 sm:px-6">
+        <div className="mx-auto w-full max-w-3xl">
+          <button type="button" aria-label="Jump to latest" onClick={() => scroller.current?.scrollTo({ top: scroller.current.scrollHeight })} className="mx-auto mb-2 grid size-8 place-items-center rounded-full bg-white text-black shadow">
+            <ChevronDown className="size-4" />
+          </button>
+          <div className="rounded-[22px] border border-line bg-composer shadow-2xl">
+            <div className="flex items-center justify-between gap-3 px-4 py-2 text-[12px] text-muted">
+              <p className="truncate">
+                BLACK FRIDAY SALE · Lowest price ever: <span className="font-semibold text-sale">50% OFF</span>
+              </p>
+              <button type="button" onClick={onDeal}>
+                Get the Deal ›
+              </button>
+            </div>
+            <textarea
+              rows={2}
+              value={draft}
+              onChange={(event) => onDraft(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && !event.shiftKey) {
+                  event.preventDefault();
+                  onSend();
+                }
+              }}
+              placeholder="Ask anything, create anything"
+              className="w-full resize-none bg-transparent px-4 py-2 text-[15px] outline-none placeholder:text-muted"
+            />
+            <div className="relative flex items-center gap-2 px-3 pb-3">
+              <button type="button" aria-label="Add" onClick={onPlus} className="grid size-9 place-items-center rounded-full border border-line">
+                <Plus className="size-4" />
+              </button>
+              <button type="button" onClick={onModel} className="inline-flex h-9 items-center gap-1 rounded-full border border-line px-3 text-sm">
+                <span className="text-muted">⌂</span> {model} <ChevronDown className="size-3.5 text-muted" />
+              </button>
+              <button type="button" onClick={onConnectors} className="inline-flex h-9 items-center gap-1 rounded-full border border-line px-3 text-sm">
+                <LayoutGrid className="size-3.5" /> Connectors
+              </button>
+              {standardOpen ? (
+                <div className="absolute bottom-12 left-12 z-10 w-44 rounded-2xl border border-line bg-menu p-1 shadow-xl">
+                  {["Standard", "Extraction", "Agent"].map((name) => (
+                    <button key={name} type="button" onClick={() => onPickModel(name)} className="block w-full rounded-xl px-3 py-2 text-left text-sm hover:bg-surface-2">
+                      {name}
+                    </button>
+                  ))}
+                </div>
+              ) : null}
+              <div className="flex-1" />
+              <Mic className="size-4 text-muted" />
+              <button type="button" aria-label="Send message" disabled={busy || !draft.trim()} onClick={onSend} className="grid size-9 place-items-center rounded-full bg-surface-2 disabled:opacity-40">
+                <ArrowUp className="size-4" />
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function phaseNeedsFile(messages: ChatMsg[]) {
+  const last = messages[messages.length - 1];
+  return last?.role === "assistant" && last.text.includes("uploaded file");
+}
+
+function JobCard({ job, onDownload, onCancel }: { job: Job; onDownload: () => void; onCancel: (id: string) => void }) {
+  return (
+    <section className="rounded-2xl border border-line bg-surface p-4 text-sm">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="font-medium">
+          {job.title} · <span className="uppercase tracking-wide text-muted">{job.status}</span>
+        </p>
+        <div className="flex gap-2">
+          {job.emails.length > 0 ? (
+            <button type="button" onClick={onDownload} className="inline-flex h-9 items-center gap-1 rounded-full border border-line px-3">
+              <Download className="size-3.5" /> CSV
+            </button>
+          ) : null}
+          {job.status === "queued" ? (
+            <button type="button" onClick={() => onCancel(job.id)} className="h-9 rounded-full border border-line px-3">
+              Cancel
+            </button>
+          ) : null}
+        </div>
+      </div>
+      <p className="mt-2 text-muted">{job.stage}</p>
+      <div className="mt-2 h-1 overflow-hidden rounded-full bg-surface-2">
+        <div className="h-full bg-fg" style={{ width: `${job.progress}%` }} />
+      </div>
+      {job.emails.length > 0 ? (
+        <ul className="mt-3 space-y-1">
+          {job.emails.slice(0, 8).map((hit) => (
+            <li key={hit.email}>
+              <span className="font-medium">{hit.email}</span>
+              <span className="text-muted"> · {hit.name || hit.role || "address"} · {hit.confidence}</span>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {job.resultText && job.type !== "email-extraction" ? <p className="mt-3 whitespace-pre-wrap leading-relaxed">{job.resultText}</p> : null}
+    </section>
+  );
+}
+
+function Library({
+  state,
+  onOpen,
+  onDownload,
+  onCancel,
+}: {
+  state: WorkspaceState | null;
+  onOpen: () => void;
+  onDownload: (job: Job) => void;
+  onCancel: (id: string) => void;
+}) {
+  const jobs = state?.jobs ?? [];
+  return (
+    <div className="min-h-0 flex-1 overflow-y-auto px-4 py-6 pb-24 sm:px-8">
+      <div className="mx-auto w-full max-w-3xl">
+        <h1 className="text-2xl font-semibold">My Library</h1>
+        <p className="mt-1 text-sm text-muted">
+          {state?.queue === "mongodb" ? "MongoDB queue" : "Preview queue"} · {state?.remoteAlive ? "GitHub processor is live" : "Preview processor is listening"}
+        </p>
+        <ul className="mt-5 flex flex-col gap-3">
+          {jobs.length === 0 ? <li className="rounded-2xl border border-dashed border-line px-4 py-8 text-sm text-muted">Nothing saved yet. Ask GenMail to extract addresses.</li> : null}
+          {jobs.map((job) => (
+            <li key={job.id} className="rounded-2xl border border-line bg-surface p-4">
+              <button type="button" onClick={onOpen} className="text-left font-medium">
+                {job.title}
+              </button>
+              <p className="mt-1 text-sm text-muted">
+                {job.status} · {job.stage}
+              </p>
+              <div className="mt-3 flex gap-2">
+                {job.emails.length > 0 ? (
+                  <button type="button" onClick={() => onDownload(job)} className="h-9 rounded-full border border-line px-3 text-sm">
+                    Download CSV
+                  </button>
+                ) : null}
+                {job.status === "queued" ? (
+                  <button type="button" onClick={() => onCancel(job.id)} className="h-9 rounded-full border border-line px-3 text-sm">
+                    Cancel
+                  </button>
+                ) : null}
+              </div>
+            </li>
+          ))}
+        </ul>
+      </div>
+    </div>
+  );
+}
+
+function SettingsPanel({ state, theme, onTheme, onBack }: { state: WorkspaceState | null; theme: "dark" | "light"; onTheme: () => void; onBack: () => void }) {
+  const relay = state?.relay;
+  const [token, setToken] = useState("");
+  const [repo, setRepo] = useState(relay?.repo || "afeni-67/genspark");
+  const [branch, setBranch] = useState(relay?.branch || "main");
+  const [mongoUri, setMongoUri] = useState("");
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState(false);
+  const due = relay?.nextLaunchAt ? new Date(relay.nextLaunchAt).getTime() : 0;
+  const left = useCountdown(due || Date.now());
+
+  useEffect(() => {
+    if (relay?.repo) setRepo(relay.repo);
+    if (relay?.branch) setBranch(relay.branch);
+  }, [relay?.repo, relay?.branch]);
+
+  async function start() {
+    setBusy(true);
+    setNote("");
+    try {
+      await armProcessorRelay({ data: { token, repo, branch, mongoUri } });
+      setToken("");
+      setMongoUri("");
+      setNote("Armed. Processor one is dispatched or already running. Processor two starts 3 hours into it and does not stop the first.");
+    } catch (err) {
+      setNote(err instanceof Error ? err.message : "Could not arm the relay.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const workers = (state?.workers ?? []).filter((worker) => worker.kind === "github");
+
+  return (
+    <div className="min-h-0 flex-1 overflow-y-auto px-4 py-6 pb-24 sm:px-8">
+      <div className="mx-auto flex w-full max-w-2xl flex-col gap-5">
+        <div className="flex items-center justify-between">
+          <h1 className="text-2xl font-semibold">Settings</h1>
+          <button type="button" onClick={onBack} className="text-sm text-muted">
+            Back
+          </button>
+        </div>
+
+        <section className="rounded-3xl border border-line bg-surface p-4">
+          <div className="flex items-center justify-between">
+            <div>
+              <h2 className="font-medium">Appearance</h2>
+              <p className="text-sm text-muted">{theme === "dark" ? "Dark" : "Light"} mode</p>
+            </div>
+            <button type="button" onClick={onTheme} className="inline-flex h-10 items-center gap-2 rounded-full border border-line px-3 text-sm">
+              {theme === "dark" ? <Sun className="size-4" /> : <Moon className="size-4" />}
+              {theme === "dark" ? "Light mode" : "Dark mode"}
+            </button>
+          </div>
+        </section>
+
+        <section className="rounded-3xl border border-line bg-surface p-4">
+          <h2 className="font-medium">Zero-downtime processor relay</h2>
+          <p className="mt-1 text-sm leading-relaxed text-muted">
+            Paste a GitHub token. The site starts processor A immediately, then starts processor B three hours later. A keeps running. Jobs only enter MongoDB and whichever runner is alive claims them.
+          </p>
+          <label className="mt-4 block text-xs text-muted">
+            GitHub token
+            <input
+              type="password"
+              autoComplete="off"
+              value={token}
+              onChange={(event) => setToken(event.target.value)}
+              placeholder={relay?.tokenSet ? "Token saved on the server — paste to replace" : "github_pat_…"}
+              className="mt-1 h-11 w-full rounded-xl border border-line bg-bg px-3 text-sm text-fg outline-none"
+            />
+          </label>
+          <div className="mt-3 grid gap-3 sm:grid-cols-2">
+            <label className="block text-xs text-muted">
+              Repository
+              <input value={repo} onChange={(event) => setRepo(event.target.value)} className="mt-1 h-11 w-full rounded-xl border border-line bg-bg px-3 text-sm text-fg outline-none" />
+            </label>
+            <label className="block text-xs text-muted">
+              Branch
+              <input value={branch} onChange={(event) => setBranch(event.target.value)} className="mt-1 h-11 w-full rounded-xl border border-line bg-bg px-3 text-sm text-fg outline-none" />
+            </label>
+          </div>
+          <label className="mt-3 block text-xs text-muted">
+            MongoDB URL (same database the runner uses)
+            <input
+              type="password"
+              autoComplete="off"
+              value={mongoUri}
+              onChange={(event) => setMongoUri(event.target.value)}
+              placeholder={relay?.mongoSet ? "Already connected" : "mongodb+srv://…"}
+              className="mt-1 h-11 w-full rounded-xl border border-line bg-bg px-3 text-sm text-fg outline-none"
+            />
+          </label>
+          <button
+            type="button"
+            disabled={busy || token.trim().length < 20}
+            onClick={() => void start()}
+            className="mt-4 h-11 rounded-full bg-fg px-4 text-sm font-medium text-bg disabled:opacity-40"
+          >
+            {busy ? "Starting…" : "Start processor and arm the 3-hour overlap"}
+          </button>
+          {note ? <p className="mt-3 text-sm text-muted">{note}</p> : null}
+          <div className="mt-4 grid gap-2 text-sm sm:grid-cols-2">
+            <p className="rounded-2xl bg-bg px-3 py-3">
+              Processor A
+              <span className="mt-1 block text-muted">{relay?.anchorStart ? `Started ${new Date(relay.anchorStart).toLocaleString()}` : "Not started from this page yet"}</span>
+            </p>
+            <p className="rounded-2xl bg-bg px-3 py-3">
+              Processor B
+              <span className="mt-1 block text-muted">
+                {relay?.armed && due > Date.now() ? `Starts in ${left.d ? `${left.d}d ` : ""}${pad(left.h)}h ${pad(left.m)}m ${pad(left.s)}s` : relay?.armed ? "Overlap window is due" : "Waiting for the token"}
+              </span>
+            </p>
+          </div>
+          <ul className="mt-3 space-y-1 text-sm text-muted">
+            {workers.length === 0 ? <li>No GitHub heartbeat yet. Until one arrives, the preview processor claims jobs so the queue still moves.</li> : null}
+            {workers.map((worker) => (
+              <li key={worker.id}>
+                {worker.id} · {worker.status} · claimed {worker.claimed}
+                {worker.currentJobId ? ` · ${worker.currentJobId}` : ""}
+              </li>
+            ))}
+            {(relay?.launches ?? []).map((launch, index) => (
+              <li key={`${launch.at}-${index}`}>
+                {launch.ok ? "OK" : "Failed"} · {launch.detail}
+              </li>
+            ))}
+            {relay?.lastError ? <li className="text-bad">{relay.lastError}</li> : null}
+          </ul>
+          <pre className="mt-4 overflow-x-auto rounded-2xl bg-bg p-3 text-[11px] leading-relaxed text-muted">{RELAY_SCRIPT}</pre>
+        </section>
+      </div>
+    </div>
+  );
+}
+
+function NavFlyout({ onClose, onPick }: { onClose: () => void; onPick: (target: string) => void }) {
+  const items = [
+    ["workflows", "Workflows", Workflow],
+    ["drive", "Drive", FolderClosed],
+    ["hub", "Hub", LayoutGrid],
+    ["mail", "GenMail", Mail],
+    ["team", "GenTeam", Building2],
+    ["claw", "Claw", Workflow],
+  ] as const;
+  return (
+    <div className="fixed inset-0 z-40" onClick={onClose}>
+      <div className="absolute left-3 top-16 w-56 rounded-2xl border border-line bg-menu p-2 shadow-2xl md:left-[72px]" onClick={(event) => event.stopPropagation()}>
+        {items.map(([id, label, Icon], index) => (
+          <div key={id}>
+            {index === 3 ? <div className="my-1 border-t border-line" /> : null}
+            <button type="button" onClick={() => onPick(id)} className="flex h-11 w-full items-center gap-3 rounded-xl px-3 text-sm hover:bg-surface-2">
+              <Icon className="size-4 text-muted" />
+              {label}
+            </button>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function AppsPanel({
+  onClose,
+  onPick,
+  onUpload,
+  onAll,
+}: {
+  onClose: () => void;
+  onPick: (prompt: string) => void;
+  onUpload: () => void;
+  onAll: () => void;
+}) {
+  return (
+    <div className="fixed inset-0 z-40 bg-black/30" onClick={onClose}>
+      <div
+        className="absolute bottom-24 left-3 right-3 max-h-[70vh] overflow-y-auto rounded-3xl border border-line bg-menu p-4 shadow-2xl sm:left-24 sm:right-auto sm:w-[460px]"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <Section label="RECOMMENDED">
+          <AppTile label="AI SUPER TEAM" onClick={() => onPick("Super agent: draft the extraction plan")} />
+          <AppTile label="AI MEDIA STUDIO" onClick={() => onPick("Media studio: storyboard the findings")} />
+        </Section>
+        <Section label="GENERAL">
+          <AppTile label="Super Agent" onClick={() => onPick("Super agent: what should we extract next?")} />
+          <AppTile label="Custom Agent" onClick={() => onPick("Custom agent: keep the queue moving")} />
+        </Section>
+        <Section label="AI OFFICE SUITE">
+          <AppTile label="Slides" onClick={() => onPick("Slides: outline a board report")} />
+          <AppTile label="Sheets" onClick={() => onPick("I need you to extract mail for me can you do that ?")} />
+          <AppTile label="Docs" onClick={() => onPick("Docs: summarize the last extraction")} />
+          <AppTile label="GenMail" onClick={() => onPick("I need you to extract mail for me can you do that ?")} />
+        </Section>
+        <Section label="AI BUILD SUITE">
+          <AppTile label="Design" onClick={() => onPick("Design: review the workspace layout")} />
+          <AppTile label="Code" onClick={() => onPick("Code: the processor must not restart when a job is queued")} />
+          <AppTile label="Dashboard" onClick={() => onPick("Dashboard: show the live queue")} />
+        </Section>
+        <Section label="TOOLS">
+          <AppTile label="AI Chat" onClick={() => onPick("Chat: explain the zero-downtime relay")} />
+          <AppTile label="Meeting Notes" onClick={() => onPick("Meeting notes: capture the extraction request")} />
+          <AppTile label="Deep Research" onClick={() => onPick("Deep research: find public journal contacts")} />
+          <AppTile label="Claw" onClick={() => onPick("Claw: watch the processor heartbeats")} />
+        </Section>
+        <div className="mt-2 flex items-center justify-between border-t border-line pt-2">
+          <button type="button" onClick={onAll} className="inline-flex h-11 items-center gap-2 px-2 text-sm">
+            <LayoutGrid className="size-4" /> All Agents
+          </button>
+          <button type="button" onClick={onUpload} className="h-11 px-3 text-sm text-muted">
+            Upload file
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function Section({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div className="border-b border-line py-3">
+      <p className="px-1 text-[11px] font-medium tracking-[0.14em] text-muted">{label}</p>
+      <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">{children}</div>
+    </div>
+  );
+}
+
+function AppTile({ label, onClick }: { label: string; onClick: () => void }) {
+  return (
+    <button type="button" onClick={onClick} className="flex flex-col items-center gap-1 rounded-2xl px-2 py-2 text-center text-[11px] hover:bg-surface-2">
+      <span className="grid size-9 place-items-center rounded-xl bg-surface-2 text-fg">
+        <Mini symbol={label.includes("Mail") ? "doc" : label.includes("Code") ? "code" : "spark"} />
+      </span>
+      {label}
+    </button>
+  );
+}
+
+function AccountCard({
+  credits,
+  plan,
+  theme,
+  onClose,
+  onUpgrade,
+  onLibrary,
+  onSettings,
+  onDownload,
+  onTheme,
+  onSignOut,
+}: {
+  credits: number;
+  plan: string;
+  theme: "dark" | "light";
+  onClose: () => void;
+  onUpgrade: () => void;
+  onLibrary: () => void;
+  onSettings: () => void;
+  onDownload: () => void;
+  onTheme: () => void;
+  onSignOut: () => void;
+}) {
+  return (
+    <div className="fixed inset-0 z-40" onClick={onClose}>
+      <div className="absolute bottom-20 left-3 w-[280px] rounded-2xl border border-line bg-menu p-3 text-sm shadow-2xl md:bottom-6 md:left-[76px]" onClick={(event) => event.stopPropagation()}>
+        <div className="flex items-center gap-3 px-1">
+          <span className="grid size-10 place-items-center rounded-full bg-[#c4a574] text-sm font-semibold text-black">AT</span>
+          <span>
+            <span className="block font-medium">Afeni Tobi</span>
+            <span className="block text-xs text-muted">afenitobi17@gmail.com</span>
+          </span>
+        </div>
+        <div className="my-3 border-t border-line" />
+        <button type="button" onClick={onUpgrade} className="flex h-10 w-full items-center justify-between rounded-xl bg-indigo px-3 text-white">
+          Upgrade Plan <Gem className="size-4" />
+        </button>
+        <p className="mt-2 flex h-10 items-center rounded-xl bg-indigo-2 px-3 text-white">Credits: {credits}</p>
+        <div className="my-3 border-t border-line" />
+        <Row icon={<Building2 className="size-4" />} label={plan} />
+        <Row icon={<Download className="size-4" />} label="Download" onClick={onDownload} />
+        <Row icon={<BookOpen className="size-4" />} label="My Library" onClick={onLibrary} />
+        <Row icon={<Settings className="size-4" />} label="Settings" onClick={onSettings} />
+        <Row icon={theme === "dark" ? <Sun className="size-4" /> : <Moon className="size-4" />} label={theme === "dark" ? "Light mode" : "Dark mode"} onClick={onTheme} />
+        <div className="my-2 border-t border-line" />
+        <Row icon={<CircleHelp className="size-4" />} label="Help" onClick={onSettings} />
+        <Row icon={<LogOut className="size-4" />} label="Sign out" onClick={onSignOut} />
+        <button type="button" aria-label="Close account" onClick={onClose} className="sr-only">
+          <X className="size-4" />
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function Row({ icon, label, onClick }: { icon: ReactNode; label: string; onClick?: () => void }) {
+  return (
+    <button type="button" onClick={onClick} className="flex h-10 w-full items-center gap-3 rounded-xl px-2 text-left hover:bg-surface-2">
+      <span className="text-muted">{icon}</span>
+      {label}
+    </button>
+  );
+}
+
+function UpgradeModal({ credits, onClose, onRefill }: { credits: number; onClose: () => void; onRefill: () => Promise<void> }) {
+  const [busy, setBusy] = useState(false);
+  return (
+    <div className="fixed inset-0 z-50 grid place-items-center bg-black/50 p-4" onClick={onClose}>
+      <div className="w-full max-w-md rounded-3xl border border-line bg-menu p-6" onClick={(event) => event.stopPropagation()}>
+        <h2 className="text-xl font-semibold">Upgrade Plan</h2>
+        <p className="mt-2 text-sm leading-relaxed text-muted">
+          You’ve used the included credits ({credits} left). Business Edition adds another 100 so queued extractions can keep moving. The processor is not restarted.
+        </p>
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => {
+            setBusy(true);
+            void onRefill().finally(() => setBusy(false));
+          }}
+          className="mt-5 h-11 w-full rounded-full bg-indigo text-sm font-medium text-white disabled:opacity-50"
+        >
+          {busy ? "Adding credits…" : "Add 100 credits"}
+        </button>
+      </div>
+    </div>
+  );
+}

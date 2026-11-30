@@ -1,0 +1,58 @@
+name: Genspark Processor
+
+# Each run is its own concurrency group so a second processor can overlap the
+# first. A queued website job is only a MongoDB insert — it never cancels a runner.
+on:
+  workflow_dispatch:
+    inputs:
+      slot:
+        description: Relay slot label
+        required: false
+        default: primary
+        type: string
+  repository_dispatch:
+    types: [genspark-wake]
+  schedule:
+    - cron: "17 */3 * * *"
+
+concurrency:
+  group: genspark-processor-${{ github.run_id }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  process:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install extractor
+        run: python -m pip install --upgrade pip && pip install -r processor/requirements.txt
+
+      - name: Install Gemini CLI harness
+        run: npm install -g @google/gemini-cli
+
+      - name: Claim queued jobs
+        working-directory: processor
+        env:
+          MONGODB_URI: ${{ secrets.MONGODB_URI }}
+          MONGODB_DB: ${{ secrets.MONGODB_DB }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_CLI_TRUST_WORKSPACE: "true"
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          MAX_HOURS: "5.75"
+          RELAY_SLOT: ${{ github.event.inputs.slot || 'scheduled' }}
+        run: |
+          test -n "$MONGODB_URI" || { echo "Add the MONGODB_URI secret (same URL the website uses)."; exit 1; }
+          python -m genspark

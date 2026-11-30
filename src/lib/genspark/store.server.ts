@@ -1,0 +1,800 @@
+import { MongoClient } from "mongodb";
+import type { EmailHit, ExtractMode, Job, JobType, RelayLaunch, RelayPublic, WorkerBeat, WorkspaceState } from "./types";
+import { extractSource } from "./extractor";
+
+type Memory = {
+  credits: number;
+  jobs: Job[];
+  workers: WorkerBeat[];
+  log: string[];
+  mongoError: string;
+  queue: "memory" | "mongodb";
+};
+
+const PREVIEW_ID = "genspark-preview";
+const THREE_HOURS = 3 * 60 * 60 * 1000;
+
+type RelayBox = {
+  token: string;
+  repo: string;
+  branch: string;
+  armed: boolean;
+  anchorStart: string;
+  nextLaunchAt: string;
+  nextKey: string;
+  launches: RelayLaunch[];
+  lastError: string;
+  timer: ReturnType<typeof setTimeout> | null;
+};
+
+function relayBox(): RelayBox {
+  const g = globalThis as typeof globalThis & { __gensparkRelay?: RelayBox };
+  if (!g.__gensparkRelay) {
+    g.__gensparkRelay = {
+      token: "",
+      repo: "afeni-67/genspark",
+      branch: "main",
+      armed: false,
+      anchorStart: "",
+      nextLaunchAt: "",
+      nextKey: "",
+      launches: [],
+      lastError: "",
+      timer: null,
+    };
+  }
+  return g.__gensparkRelay;
+}
+
+function mem(): Memory {
+  const g = globalThis as typeof globalThis & { __genspark?: Memory };
+  if (!g.__genspark) {
+    g.__genspark = { credits: 100, jobs: [], workers: [], log: [], mongoError: "", queue: "memory" };
+  }
+  return g.__genspark;
+}
+
+function nowIso() {
+  return new Date().toISOString();
+}
+
+function pushLog(line: string) {
+  const state = mem();
+  state.log = [`${new Date().toISOString().slice(11, 19)}  ${line}`, ...state.log].slice(0, 18);
+}
+
+let clientPromise: Promise<MongoClient | null> | null = null;
+
+function applyMongoUri(uri: string) {
+  const trimmed = uri.trim();
+  if (!trimmed || !/^mongodb(\+srv)?:\/\//.test(trimmed)) return;
+  if (process.env.MONGODB_URI !== trimmed) {
+    process.env.MONGODB_URI = trimmed;
+    clientPromise = null;
+    mem().queue = "memory";
+    mem().mongoError = "";
+  }
+}
+
+async function mongo(): Promise<MongoClient | null> {
+  const uri = process.env.MONGODB_URI;
+  if (!uri) return null;
+  if (!clientPromise) {
+    clientPromise = (async () => {
+      try {
+        const client = new MongoClient(uri, { serverSelectionTimeoutMS: 4000 });
+        await client.connect();
+        const db = client.db(process.env.MONGODB_DB || "genspark");
+        await db.collection("jobs").createIndex({ status: 1, createdAt: 1 });
+        await db.collection("workers").createIndex({ lastSeen: 1 });
+        mem().queue = "mongodb";
+        mem().mongoError = "";
+        pushLog("Connected the queue to MongoDB");
+        return client;
+      } catch (err) {
+        mem().queue = "memory";
+        mem().mongoError = (err instanceof Error ? err.message : "MongoDB connection failed").replace(
+          /\/\/[^@\s]+@/g,
+          "//***@",
+        );
+        pushLog(`MongoDB unavailable — preview queue only (${mem().mongoError})`);
+        return null;
+      }
+    })();
+  }
+  return clientPromise;
+}
+
+function db() {
+  return mongo().then((c) => (c ? c.db(process.env.MONGODB_DB || "genspark") : null));
+}
+
+function withoutMongoId(row: Job & { _id?: unknown }): Job {
+  const { _id: _ignored, ...job } = row;
+  return job;
+}
+
+function fresh(worker: WorkerBeat | null | undefined): boolean {
+  if (!worker?.lastSeen) return false;
+  return Date.now() - new Date(worker.lastSeen).getTime() < 25_000;
+}
+
+async function listWorkers(): Promise<WorkerBeat[]> {
+  const database = await db();
+  if (!database) return mem().workers;
+  const rows = await database.collection<WorkerBeat>("workers").find({}).limit(20).toArray();
+  return rows.map((r) => ({
+    id: r.id,
+    kind: r.kind,
+    status: r.status,
+    startedAt: r.startedAt,
+    lastSeen: r.lastSeen,
+    claimed: r.claimed || 0,
+    currentJobId: r.currentJobId || "",
+  }));
+}
+
+async function upsertWorker(worker: WorkerBeat) {
+  const database = await db();
+  if (!database) {
+    const all = mem().workers.filter((w) => w.id !== worker.id);
+    all.push(worker);
+    mem().workers = all;
+    return;
+  }
+  await database.collection("workers").updateOne({ id: worker.id }, { $set: worker }, { upsert: true });
+}
+
+async function readJobs(): Promise<Job[]> {
+  const database = await db();
+  if (!database) return [...mem().jobs].sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
+  const rows = await database.collection<Job & { _id?: unknown }>("jobs").find({}).sort({ createdAt: -1 }).limit(40).toArray();
+  return rows.map((row) => withoutMongoId(row));
+}
+
+async function writeJob(job: Job) {
+  const database = await db();
+  if (!database) {
+    const idx = mem().jobs.findIndex((j) => j.id === job.id);
+    if (idx >= 0) mem().jobs[idx] = job;
+    else mem().jobs.unshift(job);
+    mem().jobs = mem().jobs.slice(0, 40);
+    return;
+  }
+  await database.collection("jobs").updateOne({ id: job.id }, { $set: job }, { upsert: true });
+}
+
+async function patchJob(id: string, patch: Partial<Job>) {
+  const database = await db();
+  const updatedAt = nowIso();
+  if (!database) {
+    const job = mem().jobs.find((j) => j.id === id);
+    if (job) Object.assign(job, patch, { updatedAt });
+    return;
+  }
+  await database.collection("jobs").updateOne({ id }, { $set: { ...patch, updatedAt } });
+}
+
+async function getCredits(): Promise<number> {
+  const database = await db();
+  if (!database) return mem().credits;
+  const doc = await database.collection<{ value: number }>("meta").findOne({ id: "credits" });
+  if (!doc) {
+    await database.collection("meta").insertOne({ id: "credits", value: 100 });
+    return 100;
+  }
+  return doc.value;
+}
+
+async function setCredits(value: number) {
+  const database = await db();
+  if (!database) {
+    mem().credits = value;
+    return;
+  }
+  await database.collection("meta").updateOne({ id: "credits" }, { $set: { id: "credits", value } }, { upsert: true });
+}
+
+function previewWorker(): WorkerBeat {
+  const existing = mem().workers.find((w) => w.id === PREVIEW_ID);
+  if (existing) return existing;
+  const beat: WorkerBeat = {
+    id: PREVIEW_ID,
+    kind: "preview",
+    status: "idle",
+    startedAt: nowIso(),
+    lastSeen: nowIso(),
+    claimed: 0,
+    currentJobId: "",
+  };
+  mem().workers.push(beat);
+  return beat;
+}
+
+async function remoteAlive(): Promise<boolean> {
+  const workers = await listWorkers();
+  return workers.some((w) => w.kind === "github" && fresh(w));
+}
+
+async function claimNext(workerId: string): Promise<Job | null> {
+  const database = await db();
+  const leaseUntil = new Date(Date.now() + 10 * 60_000).toISOString();
+  const stamp = nowIso();
+  if (!database) {
+    const job = mem()
+      .jobs.filter((j) => j.status === "queued")
+      .sort((a, b) => (a.createdAt < b.createdAt ? -1 : 1))[0];
+    if (!job) return null;
+    job.status = "running";
+    job.claimedBy = workerId;
+    job.stage = `Claimed by ${workerId}`;
+    job.progress = 6;
+    job.updatedAt = stamp;
+    return job;
+  }
+  const doc = await database.collection<Job>("jobs").findOneAndUpdate(
+    { status: "queued" },
+    {
+      $set: {
+        status: "running",
+        claimedBy: workerId,
+        stage: `Claimed by ${workerId}`,
+        progress: 6,
+        updatedAt: stamp,
+        leaseUntil,
+      },
+      $inc: { attempts: 1 },
+    },
+    { sort: { createdAt: 1 }, returnDocument: "after" },
+  );
+  return doc ? withoutMongoId(doc as Job & { _id?: unknown }) : null;
+}
+
+function sleep(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function finishExtraction(job: Job) {
+  await patchJob(job.id, { stage: "Reading source", progress: 28 });
+  await sleep(1100);
+  const extracted = await extractSource({
+    text: job.sourceText,
+    url: job.sourceType === "url" ? job.sourceUrl : "",
+    mode: job.extractMode,
+  });
+  await patchJob(job.id, { stage: "Deobfuscating, scoring, dropping junk", progress: 72 });
+  await sleep(900);
+  const hits = extracted.hits;
+  const summary =
+    hits.length === 0
+      ? "Finished with no usable addresses. Junk like image filenames and noreply was dropped."
+      : `Done — ${hits.length} address${hits.length === 1 ? "" : "es"} kept${
+          extracted.pdfs.length ? `, ${extracted.pdfs.length} PDF link${extracted.pdfs.length === 1 ? "" : "s"} noted for the GitHub worker` : ""
+        }.`;
+  await patchJob(job.id, {
+    status: "completed",
+    stage: summary,
+    progress: 100,
+    emails: hits,
+    pdfs: extracted.pdfs,
+    resultText: extracted.title ? `${extracted.title}\n${summary}` : summary,
+    error: "",
+  });
+}
+
+async function finishAgent(job: Job) {
+  await patchJob(job.id, { stage: "Handing the prompt to the agent harness", progress: 35 });
+  await sleep(500);
+  const key = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || "";
+  let text = "";
+  if (key) {
+    await patchJob(job.id, { stage: "Gemini is answering inside this workspace", progress: 60 });
+    text = await askGemini(key, job.prompt);
+  } else {
+    await patchJob(job.id, {
+      stage: "Preview draft — Gemini CLI runs this job on GitHub Actions",
+      progress: 60,
+    });
+    await sleep(360);
+    text = localAgentDraft(job.prompt);
+  }
+  await patchJob(job.id, {
+    status: "completed",
+    stage: "Agent finished",
+    progress: 100,
+    resultText: text,
+    error: "",
+  });
+}
+
+function localAgentDraft(prompt: string): string {
+  const topic = prompt.trim().slice(0, 280) || "the request";
+  return [
+    `Genspark drafted this on the live preview processor. The same job, on GitHub Actions, is executed by the Gemini CLI harness once GEMINI_API_KEY is in the repo secrets.`,
+    ``,
+    `Task: ${topic}`,
+    ``,
+    `Plan`,
+    `1. Keep the processor running. New work is inserted into the queue and claimed — the worker is not restarted.`,
+    `2. If this is an extraction, pull public pages, decode obfuscated addresses, score them, and reject filenames, placeholders, and noreply mail.`,
+    `3. If this is a build or research task, Gemini CLI works in a checkout on the runner and writes the result back to the same MongoDB job.`,
+    ``,
+    `Nothing here was invented as a finished deliverable. Connect the Gemini key on the harness to replace this draft.`,
+  ].join("\n");
+}
+
+async function askGemini(key: string, prompt: string): Promise<string> {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(key)}`;
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      contents: [{ role: "user", parts: [{ text: prompt.slice(0, 8000) }] }],
+      generationConfig: { maxOutputTokens: 700, temperature: 0.4 },
+    }),
+  });
+  if (!res.ok) {
+    const detail = await res.text();
+    throw new Error(`Gemini request failed (${res.status}): ${detail.slice(0, 180)}`);
+  }
+  const data = (await res.json()) as {
+    candidates?: { content?: { parts?: { text?: string }[] } }[];
+  };
+  const text = data.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("\n").trim();
+  return text || "Gemini returned an empty answer.";
+}
+
+async function processJob(job: Job) {
+  try {
+    if (job.type === "email-extraction") await finishExtraction(job);
+    else await finishAgent(job);
+    pushLog(`${job.claimedBy} finished ${job.title}`);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Job failed";
+    await patchJob(job.id, { status: "failed", stage: "Failed", progress: 100, error: message });
+    const credits = await getCredits();
+    await setCredits(Math.min(100, credits + job.creditsUsed));
+    pushLog(`Failed ${job.id}: ${message}`);
+  }
+}
+
+let pumping = false;
+
+async function tick() {
+  if (pumping) return;
+  pumping = true;
+  try {
+    const remote = await remoteAlive();
+    const worker = previewWorker();
+    worker.lastSeen = nowIso();
+    if (remote) {
+      worker.status = "idle";
+      worker.currentJobId = "";
+      await upsertWorker(worker);
+      return;
+    }
+    const job = await claimNext(worker.id);
+    if (!job) {
+      worker.status = "idle";
+      worker.currentJobId = "";
+      await upsertWorker(worker);
+      return;
+    }
+    worker.status = "busy";
+    worker.currentJobId = job.id;
+    worker.claimed += 1;
+    await upsertWorker(worker);
+    pushLog(`${worker.id} claimed “${job.title}” without restarting`);
+    await processJob(job);
+    worker.status = "idle";
+    worker.currentJobId = "";
+    worker.lastSeen = nowIso();
+    await upsertWorker(worker);
+  } finally {
+    pumping = false;
+  }
+}
+
+function ensureLoop() {
+  const g = globalThis as typeof globalThis & { __gensparkLoop?: boolean };
+  if (g.__gensparkLoop) return;
+  g.__gensparkLoop = true;
+  const beat = previewWorker();
+  pushLog(`${beat.id} is up and listening. New jobs will queue, then be claimed.`);
+  void loadRelay();
+  const loop = () => {
+    void tick().finally(() => {
+      setTimeout(loop, 700);
+    });
+  };
+  loop();
+}
+
+async function maybeWakeGithub(): Promise<string> {
+  const box = relayBox();
+  const token = process.env.GITHUB_TOKEN || box.token || "";
+  const repo = process.env.GITHUB_REPO || box.repo || "";
+  if (!token || !repo) return "GitHub Actions is not armed yet — the preview processor is claiming jobs. Paste a token in Settings to start the runner.";
+  if (await remoteAlive()) return "A GitHub processor is already running, so this job was only queued.";
+  if (box.armed && box.anchorStart && Date.now() - new Date(box.anchorStart).getTime() < THREE_HOURS) {
+    return "The relay already started a processor. This job waits in the queue and will be claimed — the runner is not restarted.";
+  }
+  const [owner, name] = repo.split("/");
+  if (!owner || !name) return "Repository must look like owner/name.";
+  const res = await fetch(`https://api.github.com/repos/${owner}/${name}/actions/workflows/genspark-processor.yml/dispatches`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${token}`,
+      accept: "application/vnd.github+json",
+      "x-github-api-version": "2022-11-28",
+      "content-type": "application/json",
+      "user-agent": "genspark-relay",
+    },
+    body: JSON.stringify({ ref: box.branch || "main", inputs: { slot: "wake" } }),
+  });
+  if (res.status === 204) return "No live processor — woke genspark-processor.yml. It will claim the queue.";
+  const detail = await res.text();
+  return `Could not wake GitHub Actions (${res.status}). The preview processor will claim the job. ${detail.slice(0, 140)}`;
+}
+
+export async function enqueue(input: {
+  type: JobType;
+  title: string;
+  prompt: string;
+  sourceType: Job["sourceType"];
+  sourceUrl: string;
+  sourceText: string;
+  extractMode: ExtractMode;
+}): Promise<{ job: Job; note: string }> {
+  ensureLoop();
+  const cost = input.type === "email-extraction" ? 2 : 1;
+  const credits = await getCredits();
+  if (credits < cost) {
+    throw new Error("You've used the workspace credits. They refill when a failed job is returned.");
+  }
+  const stamp = nowIso();
+  const job: Job = {
+    id: `job_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+    type: input.type,
+    title: input.title.slice(0, 96) || "Untitled job",
+    prompt: input.prompt.slice(0, 4000),
+    sourceType: input.sourceType,
+    sourceUrl: input.sourceUrl.slice(0, 500),
+    sourceText: input.sourceText.slice(0, 80_000),
+    extractMode: input.extractMode,
+    status: "queued",
+    stage: "Waiting in the queue",
+    progress: 0,
+    claimedBy: "",
+    attempts: 0,
+    createdAt: stamp,
+    updatedAt: stamp,
+    emails: [] as EmailHit[],
+    pdfs: [],
+    resultText: "",
+    error: "",
+    creditsUsed: cost,
+  };
+  await setCredits(credits - cost);
+  await writeJob(job);
+  const others = (await readJobs()).filter((item) => item.id !== job.id);
+  const ahead = others.some(
+    (item) => item.status === "running" || (item.status === "queued" && item.createdAt <= job.createdAt),
+  );
+  const note = ahead
+    ? `Queued behind the live processor. It was not stopped.`
+    : "Queued at the head. The processor will claim it without a restart.";
+  pushLog(`${note} (${job.id})`);
+  const wake = await maybeWakeGithub();
+  pushLog(wake);
+  return { job, note: `${note} ${wake}` };
+}
+
+export async function cancelJob(id: string) {
+  ensureLoop();
+  const jobs = await readJobs();
+  const job = jobs.find((j) => j.id === id);
+  if (!job) throw new Error("Job not found");
+  if (job.status === "queued") {
+    await patchJob(id, { status: "cancelled", stage: "Cancelled before claim", progress: 100 });
+    await setCredits(Math.min(100, (await getCredits()) + job.creditsUsed));
+    pushLog(`Cancelled queued job ${id}`);
+  }
+}
+
+export async function snapshot(): Promise<WorkspaceState> {
+  ensureLoop();
+  await mongo();
+  const [credits, jobs, workers] = await Promise.all([getCredits(), readJobs(), listWorkers()]);
+  const preview = workers.find((w) => w.id === PREVIEW_ID) || previewWorker();
+  const github = workers.find((w) => w.kind === "github" && fresh(w)) || null;
+  return {
+    credits,
+    plan: "Business Edition",
+    queue: mem().queue,
+    mongoError: mem().mongoError,
+    worker: github || preview,
+    remoteAlive: Boolean(github),
+    jobs,
+    log: mem().log,
+    githubConfigured: Boolean((process.env.GITHUB_TOKEN || relayBox().token) && (process.env.GITHUB_REPO || relayBox().repo)),
+    workers,
+    relay: publicRelay(),
+  };
+}
+
+function publicRelay(): RelayPublic {
+  const box = relayBox();
+  return {
+    armed: box.armed,
+    repo: box.repo,
+    branch: box.branch,
+    tokenSet: Boolean(box.token),
+    mongoSet: Boolean(process.env.MONGODB_URI),
+    anchorStart: box.anchorStart,
+    nextLaunchAt: box.nextLaunchAt,
+    launches: box.launches,
+    lastError: box.lastError,
+  };
+}
+
+async function claimFire(key: string): Promise<boolean> {
+  const database = await db();
+  if (!database) {
+    const g = globalThis as typeof globalThis & { __gensparkFires?: Set<string> };
+    if (!g.__gensparkFires) g.__gensparkFires = new Set();
+    if (g.__gensparkFires.has(key)) return false;
+    g.__gensparkFires.add(key);
+    return true;
+  }
+  await database.collection("relay_fires").createIndex({ key: 1 }, { unique: true });
+  try {
+    await database.collection("relay_fires").insertOne({ key, at: nowIso() });
+    return true;
+  } catch (err) {
+    const code = (err as { code?: number }).code;
+    if (code === 11000) return false;
+    throw err;
+  }
+}
+
+async function releaseFire(key: string) {
+  const database = await db();
+  if (!database) {
+    const g = globalThis as typeof globalThis & { __gensparkFires?: Set<string> };
+    g.__gensparkFires?.delete(key);
+    return;
+  }
+  await database.collection("relay_fires").deleteOne({ key });
+}
+
+async function dispatchWorkflow(token: string, repo: string, branch: string, slot: string) {
+  const [owner, name] = repo.split("/");
+  if (!owner || !name) throw new Error("Repository must look like owner/name.");
+  const res = await fetch(`https://api.github.com/repos/${owner}/${name}/actions/workflows/genspark-processor.yml/dispatches`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${token}`,
+      accept: "application/vnd.github+json",
+      "x-github-api-version": "2022-11-28",
+      "content-type": "application/json",
+      "user-agent": "genspark-relay",
+    },
+    body: JSON.stringify({ ref: branch || "main", inputs: { slot } }),
+  });
+  if (res.status === 204) return;
+  const detail = await res.text();
+  throw new Error(`GitHub ${res.status}: ${detail.replace(/\s+/g, " ").slice(0, 180)}`);
+}
+
+async function persistRelay() {
+  const box = relayBox();
+  const database = await db();
+  if (!database) return;
+  await database.collection("relay").updateOne(
+    { id: "config" },
+    {
+      $set: {
+        id: "config",
+        token: box.token,
+        repo: box.repo,
+        branch: box.branch,
+        armed: box.armed,
+        anchorStart: box.anchorStart,
+        nextLaunchAt: box.nextLaunchAt,
+        nextKey: box.nextKey,
+        launches: box.launches.slice(0, 12),
+        lastError: box.lastError,
+        updatedAt: nowIso(),
+      },
+    },
+    { upsert: true },
+  );
+}
+
+function scheduleTimer() {
+  const box = relayBox();
+  if (box.timer) clearTimeout(box.timer);
+  if (!box.armed || !box.nextLaunchAt) return;
+  const when = new Date(box.nextLaunchAt).getTime();
+  const delay = Math.min(Math.max(500, when - Date.now()), 2_147_000_000);
+  box.timer = setTimeout(() => {
+    void fireDue("website");
+  }, delay);
+}
+
+async function refreshScheduleFromDb() {
+  const database = await db();
+  if (!database) return;
+  const doc = await database.collection("relay").findOne({ id: "config" });
+  if (!doc) return;
+  const box = relayBox();
+  if (typeof doc.nextLaunchAt === "string") box.nextLaunchAt = doc.nextLaunchAt;
+  if (typeof doc.nextKey === "string") box.nextKey = doc.nextKey;
+  if (Array.isArray(doc.launches)) box.launches = doc.launches as RelayLaunch[];
+  scheduleTimer();
+}
+
+async function fireDue(source: string) {
+  const box = relayBox();
+  if (!box.armed || !box.token || !box.nextKey) return;
+  if (box.nextLaunchAt && new Date(box.nextLaunchAt).getTime() - Date.now() > 5_000) {
+    scheduleTimer();
+    return;
+  }
+  const key = box.nextKey;
+  const claimed = await claimFire(key);
+  if (!claimed) {
+    await refreshScheduleFromDb();
+    return;
+  }
+  const slot = `overlap-${key.slice(-6)}`;
+  try {
+    await dispatchWorkflow(box.token, box.repo, box.branch, slot);
+    box.launches = [
+      {
+        at: nowIso(),
+        ok: true,
+        detail: `Overlap processor dispatched (${source}). The one already running was not stopped.`,
+        slot,
+      },
+      ...box.launches,
+    ].slice(0, 12);
+    box.lastError = "";
+  } catch (err) {
+    await releaseFire(key);
+    box.lastError = err instanceof Error ? err.message : "Dispatch failed";
+    box.launches = [{ at: nowIso(), ok: false, detail: box.lastError, slot }, ...box.launches].slice(0, 12);
+    pushLog(box.lastError);
+    box.nextLaunchAt = new Date(Date.now() + 60_000).toISOString();
+    await persistRelay();
+    scheduleTimer();
+    return;
+  }
+  const base = new Date(box.nextLaunchAt || Date.now()).getTime();
+  const following = (Number.isNaN(base) ? Date.now() : base) + THREE_HOURS;
+  box.nextLaunchAt = new Date(following).toISOString();
+  box.nextKey = `relay-${following}`;
+  await persistRelay();
+  scheduleTimer();
+  pushLog(`Overlap processor is up. The next handoff is ${box.nextLaunchAt}.`);
+}
+
+async function loadRelay() {
+  const database = await db();
+  if (!database) return;
+  const doc = await database.collection("relay").findOne({ id: "config" });
+  if (!doc) return;
+  const box = relayBox();
+  if (!box.token && typeof doc.token === "string") box.token = doc.token;
+  if (typeof doc.repo === "string" && doc.repo) box.repo = doc.repo;
+  if (typeof doc.branch === "string" && doc.branch) box.branch = doc.branch;
+  box.armed = Boolean(doc.armed);
+  box.anchorStart = typeof doc.anchorStart === "string" ? doc.anchorStart : "";
+  box.nextLaunchAt = typeof doc.nextLaunchAt === "string" ? doc.nextLaunchAt : "";
+  box.nextKey = typeof doc.nextKey === "string" ? doc.nextKey : "";
+  box.lastError = typeof doc.lastError === "string" ? doc.lastError : "";
+  if (Array.isArray(doc.launches)) box.launches = doc.launches as RelayLaunch[];
+  if (box.armed) scheduleTimer();
+}
+
+export async function armRelay(input: { token: string; repo: string; branch: string; mongoUri: string }): Promise<RelayPublic> {
+  ensureLoop();
+  const token = input.token.trim();
+  const repo = input.repo.trim();
+  const branch = input.branch.trim() || "main";
+  if (!/^(github_pat_|ghp_|gho_|ghu_|ghs_|ghr_)/.test(token)) {
+    throw new Error("Paste a GitHub personal access token (starts with github_pat_ or ghp_).");
+  }
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) throw new Error("Repository must look like owner/name.");
+  if (input.mongoUri.trim()) {
+    if (!/^mongodb(\+srv)?:\/\//.test(input.mongoUri.trim())) {
+      throw new Error("Mongo URL must start with mongodb:// or mongodb+srv://.");
+    }
+    applyMongoUri(input.mongoUri.trim());
+    await mongo();
+  }
+  const box = relayBox();
+  box.token = token;
+  box.repo = repo;
+  box.branch = branch;
+  box.armed = true;
+  box.lastError = "";
+
+  const workers = await listWorkers();
+  const live = workers.filter((w) => w.kind === "github" && fresh(w));
+  if (live.length >= 2) {
+    box.launches = [
+      {
+        at: nowIso(),
+        ok: true,
+        detail: "Two processors are already live. Both stay up. New jobs only enter the queue.",
+        slot: "hold",
+      },
+      ...box.launches,
+    ].slice(0, 12);
+    await persistRelay();
+    return publicRelay();
+  }
+  if (live.length === 1) {
+    const started = new Date(live[0].startedAt).getTime();
+    const due = started + THREE_HOURS;
+    box.anchorStart = live[0].startedAt;
+    if (Date.now() >= due) {
+      box.nextLaunchAt = new Date(Date.now() - 1000).toISOString();
+      box.nextKey = `relay-late-${live[0].id}`;
+      await persistRelay();
+      await fireDue("already-3h");
+      return publicRelay();
+    }
+    box.nextLaunchAt = new Date(due).toISOString();
+    box.nextKey = `relay-${due}`;
+    box.launches = [
+      {
+        at: nowIso(),
+        ok: true,
+        detail: "First processor is already running. The overlap one is scheduled 3 hours after it started and will not stop it.",
+        slot: "schedule",
+      },
+      ...box.launches,
+    ].slice(0, 12);
+    await persistRelay();
+    scheduleTimer();
+    pushLog("Relay armed against the processor that is already running.");
+    return publicRelay();
+  }
+
+  const slot = `primary-${Date.now().toString(36)}`;
+  try {
+    await dispatchWorkflow(token, repo, branch, slot);
+  } catch (err) {
+    box.armed = false;
+    box.lastError = err instanceof Error ? err.message : "Could not start the processor";
+    throw new Error(box.lastError);
+  }
+  const now = Date.now();
+  box.anchorStart = new Date(now).toISOString();
+  box.nextLaunchAt = new Date(now + THREE_HOURS).toISOString();
+  box.nextKey = `relay-${now + THREE_HOURS}`;
+  box.launches = [
+    {
+      at: box.anchorStart,
+      ok: true,
+      detail: "Processor started. A second one is scheduled 3 hours in and will not stop this one.",
+      slot,
+    },
+    ...box.launches,
+  ].slice(0, 12);
+  await persistRelay();
+  scheduleTimer();
+  pushLog("Relay armed. First processor dispatched; overlap in 3 hours.");
+  return publicRelay();
+}
+
+export async function refillCredits() {
+  ensureLoop();
+  const next = Math.min(500, (await getCredits()) + 100);
+  await setCredits(next);
+  pushLog(`Credits refilled to ${next}`);
+  return next;
+}
