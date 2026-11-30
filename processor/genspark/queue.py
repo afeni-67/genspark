@@ -28,6 +28,7 @@ def db():
     name = os.environ.get("MONGODB_DB") or "genspark"
     database = _client[name]
     database.jobs.create_index([("status", 1), ("createdAt", 1)])
+    database.jobs.create_index([("status", 1), ("type", 1), ("createdAt", 1)])
     return database
 
 
@@ -58,10 +59,24 @@ def reclaim_stale() -> int:
     return result.modified_count
 
 
-def claim_next(worker_id: str) -> dict[str, Any] | None:
+def claim_next(worker_id: str, job_types: list[str] | None = None) -> dict[str, Any] | None:
+    """Claim the oldest queued job.
+
+    job_types:
+      - None / empty  → any job (default single processor / AI-agent friendly)
+      - ["email-extraction"] → only email jobs (matrix workers)
+      - ["ai-agent"] → only agent jobs
+    """
     lease = iso(now() + timedelta(minutes=10))
+    query: dict[str, Any] = {"status": "queued"}
+    if job_types:
+        if len(job_types) == 1:
+            query["type"] = job_types[0]
+        else:
+            query["type"] = {"$in": job_types}
+
     doc = db().jobs.find_one_and_update(
-        {"status": "queued"},
+        query,
         {
             "$set": {
                 "status": "running",

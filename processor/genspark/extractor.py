@@ -33,11 +33,21 @@ BAD_DOMAIN = re.compile(
     re.I,
 )
 CRAWL_HINT = re.compile(r"contact|about|team|editorial|staff|board|author|people|directory", re.I)
-UA = "GensparkExtractor/1.0 (+research)"
+UA = "GensparkExtractor/1.1 (+research)"
+
+# Extra patterns for obfuscated / split addresses and mailto links
+MAILTO_RE = re.compile(r"mailto:([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})", re.I)
+# Common JS/CSS obfuscations already handled in _decode; also catch unicode dots
+
 
 
 def _decode(text: str) -> str:
     text = unescape(text or "")
+    # HTML entities and common anti-scrape encodings
+    text = text.replace("&#64;", "@").replace("&#x40;", "@").replace("%40", "@")
+    text = text.replace("&#46;", ".").replace("&#x2e;", ".").replace("%2e", ".")
+    text = re.sub(r"[\uFF20\uFE6B\u0040]", "@", text)  # fullwidth / small commercial at
+    text = re.sub(r"[\uFF0E\u2024\u00B7]", ".", text)  # fullwidth / one-dot-leader / middot
     text = re.sub(r"\[at\]|\(at\)|\{at\}", "@", text, flags=re.I)
     text = re.sub(r"\[dot\]|\(dot\)|\{dot\}", ".", text, flags=re.I)
     text = re.sub(r"\s*@\s*", "@", text)
@@ -192,7 +202,17 @@ def extract_source(text: str = "", url: str = "", mode: str = "emails-only") -> 
                 tag.decompose()
             if soup.title and soup.title.string:
                 title = soup.title.string.strip()[:180]
+            # Visible text
             blobs.append((url, soup.get_text(" ", strip=True)))
+            # mailto: links and data-* email attributes (common on team pages)
+            for a in soup.find_all("a", href=True):
+                m = MAILTO_RE.search(a["href"])
+                if m:
+                    blobs.append((url + "#mailto", m.group(1)))
+            for tag in soup.find_all(attrs={"data-email": True}):
+                blobs.append((url + "#data-email", str(tag.get("data-email") or "")))
+            for tag in soup.find_all(attrs={"data-mail": True}):
+                blobs.append((url + "#data-mail", str(tag.get("data-mail") or "")))
             host = urlparse(url).netloc
             extras = []
             for anchor in soup.find_all("a", href=True):

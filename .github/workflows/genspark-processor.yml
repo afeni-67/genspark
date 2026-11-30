@@ -1,7 +1,8 @@
 name: Genspark Processor
 
-# Each run is its own concurrency group so a second processor can overlap the
-# first. A queued website job is only a MongoDB insert — it never cancels a runner.
+# Single long-running processor (AI agent + mixed queue) with optional email matrix.
+# Zero-downtime relay starts one single processor, then another 3h later.
+# Email-extraction jobs can be claimed by parallel matrix workers when mode=email-matrix.
 on:
   workflow_dispatch:
     inputs:
@@ -10,6 +11,14 @@ on:
         required: false
         default: primary
         type: string
+      mode:
+        description: "single = one long-running processor (AI agent / mixed). email-matrix = parallel email extractors only."
+        required: false
+        default: single
+        type: choice
+        options:
+          - single
+          - email-matrix
   repository_dispatch:
     types: [genspark-wake]
   schedule:
@@ -23,7 +32,12 @@ permissions:
   contents: read
 
 jobs:
+  # ------------------------------------------------------------------
+  # Default path: ONE long-running claim loop (AI agent + any job type)
+  # Used by the 3-hour zero-downtime relay and schedule.
+  # ------------------------------------------------------------------
   process:
+    if: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.mode != 'email-matrix' }}
     runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:
@@ -43,7 +57,7 @@ jobs:
       - name: Install Gemini CLI harness
         run: npm install -g @google/gemini-cli
 
-      - name: Claim queued jobs
+      - name: Claim queued jobs (single processor)
         working-directory: processor
         env:
           MONGODB_URI: ${{ secrets.MONGODB_URI }}
@@ -53,6 +67,44 @@ jobs:
           GITHUB_RUN_ID: ${{ github.run_id }}
           MAX_HOURS: "5.75"
           RELAY_SLOT: ${{ github.event.inputs.slot || 'scheduled' }}
+          # Empty JOB_TYPES = claim any job (AI agent + email)
+        run: |
+          test -n "$MONGODB_URI" || { echo "Add the MONGODB_URI secret (same URL the website uses)."; exit 1; }
+          python -m genspark
+
+  # ------------------------------------------------------------------
+  # Email matrix: parallel workers that ONLY claim email-extraction jobs.
+  # Trigger with workflow_dispatch mode=email-matrix (or from the site later).
+  # AI-agent jobs are left alone for the single processor.
+  # ------------------------------------------------------------------
+  email-matrix:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'email-matrix' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        worker: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install extractor
+        run: python -m pip install --upgrade pip && pip install -r processor/requirements.txt
+
+      - name: Claim email-extraction jobs only
+        working-directory: processor
+        env:
+          MONGODB_URI: ${{ secrets.MONGODB_URI }}
+          MONGODB_DB: ${{ secrets.MONGODB_DB }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          MATRIX_INDEX: ${{ matrix.worker }}
+          JOB_TYPES: email-extraction
+          MAX_HOURS: "1.75"
+          RELAY_SLOT: email-matrix-${{ matrix.worker }}
         run: |
           test -n "$MONGODB_URI" || { echo "Add the MONGODB_URI secret (same URL the website uses)."; exit 1; }
           python -m genspark

@@ -14,6 +14,9 @@ from genspark import queue
 
 def worker_id() -> str:
     run = os.environ.get("GITHUB_RUN_ID") or "local"
+    matrix = os.environ.get("MATRIX_INDEX", "")
+    if matrix != "":
+        return f"gha-{run}-m{matrix}"
     return f"gha-{run}"
 
 
@@ -52,25 +55,42 @@ def handle(job: dict, wid: str) -> None:
     print(f"[{wid}] agent finished {job_id}", flush=True)
 
 
+def _job_types_filter() -> list[str] | None:
+    """JOB_TYPES=email-extraction → matrix email workers only claim email jobs.
+    Empty / unset → single processor claims any job (AI agent + mixed).
+    """
+    raw = (os.environ.get("JOB_TYPES") or "").strip()
+    if not raw:
+        return None
+    return [p.strip() for p in raw.split(",") if p.strip()]
+
+
 def run_loop(max_runtime_seconds: int = 5 * 3600 + 45 * 60, idle_sleep: float = 3) -> None:
     wid = worker_id()
-    try:
-        if queue.live_github_workers() >= 2:
-            print(f"[{wid}] two processors already live — this run steps aside so neither is stopped.", flush=True)
-            return
-    except Exception:
-        print(traceback.format_exc(), flush=True)
+    job_types = _job_types_filter()
+    is_matrix = bool(os.environ.get("MATRIX_INDEX"))
+    # Single / AI-agent processors step aside when 2+ already live (zero-downtime A/B).
+    # Matrix email workers are allowed to run in parallel — that is the point.
+    if not is_matrix:
+        try:
+            if queue.live_github_workers() >= 2:
+                print(f"[{wid}] two processors already live — this run steps aside so neither is stopped.", flush=True)
+                return
+        except Exception:
+            print(traceback.format_exc(), flush=True)
     claimed = 0
     started = time.time()
-    print(f"[{wid}] listening. New jobs are claimed; this process is not restarted per job.", flush=True)
+    mode = f"types={job_types}" if job_types else "any-job"
+    print(f"[{wid}] listening ({mode}). New jobs are claimed; this process is not restarted per job.", flush=True)
     while time.time() - started < max_runtime_seconds:
         try:
             try:
-                queue.maybe_fire_scheduled()
+                if not is_matrix:
+                    queue.maybe_fire_scheduled()
             except Exception:
                 print(traceback.format_exc(), flush=True)
             queue.reclaim_stale()
-            job = queue.claim_next(wid)
+            job = queue.claim_next(wid, job_types=job_types)
             if not job:
                 queue.beat(wid, "idle", claimed)
                 time.sleep(idle_sleep)
