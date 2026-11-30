@@ -31,13 +31,23 @@ import {
   cancelWorkspaceJob,
   enqueueWorkspaceJob,
   getWorkspace,
+  probeJournal,
   refillWorkspaceCredits,
+  startJournalExtraction,
 } from "@/lib/genspark/fns";
-import { SAMPLE_SOURCE, type EmailHit, type ExtractMode, type Job, type WorkspaceState } from "@/lib/genspark/types";
+import {
+  SAMPLE_SOURCE,
+  type EmailHit,
+  type ExtractMode,
+  type Job,
+  type JournalIssue,
+  type JournalProbe,
+  type WorkspaceState,
+} from "@/lib/genspark/types";
 
 type Phase = "idle" | "need-source" | "need-mode";
 type ChatMsg = { role: "user" | "assistant"; text: string };
-type View = "home" | "chat" | "library" | "settings";
+type View = "home" | "chat" | "library" | "settings" | "journal";
 
 const SALE_END = Date.parse("2026-12-02T23:59:59Z");
 
@@ -445,6 +455,14 @@ export function GensparkApp() {
           />
         ) : null}
 
+        {view === "journal" ? (
+          <JournalExtractPage
+            state={state}
+            onBack={() => setView("home")}
+            onOpenLibrary={() => setView("library")}
+          />
+        ) : null}
+
         {view === "settings" ? (
           <SettingsPanel
             state={state}
@@ -479,6 +497,10 @@ export function GensparkApp() {
           onClose={() => setAppsOpen(false)}
           onPick={(prompt) => {
             setAppsOpen(false);
+            if (prompt === "__OPEN_JOURNAL_EXTRACT__") {
+              setView("journal");
+              return;
+            }
             void handleUtterance(prompt);
           }}
           onUpload={() => fileRef.current?.click()}
@@ -1425,6 +1447,7 @@ function AppsPanel({
         <Section label="RECOMMENDED">
           <AppTile label="AI SUPER TEAM" onClick={() => onPick("Super agent: draft the extraction plan")} />
           <AppTile label="AI MEDIA STUDIO" onClick={() => onPick("Media studio: storyboard the findings")} />
+          <AppTile label="EXTRACT EMAIL" onClick={() => onPick("__OPEN_JOURNAL_EXTRACT__")} />
         </Section>
         <Section label="GENERAL">
           <AppTile label="Super Agent" onClick={() => onPick("Super agent: what should we extract next?")} />
@@ -1568,3 +1591,280 @@ function UpgradeModal({ credits, onClose, onRefill }: { credits: number; onClose
     </div>
   );
 }
+
+
+function JournalExtractPage({
+  state,
+  onBack,
+  onOpenLibrary,
+}: {
+  state: WorkspaceState | null;
+  onBack: () => void;
+  onOpenLibrary: () => void;
+}) {
+  const [url, setUrl] = useState("");
+  const [probing, setProbing] = useState(false);
+  const [probe, setProbe] = useState<JournalProbe | null>(null);
+  const [error, setError] = useState("");
+  const [selected, setSelected] = useState<Record<string, boolean>>({});
+  const [mode, setMode] = useState<ExtractMode>("emails-only");
+  const [starting, setStarting] = useState(false);
+  const [note, setNote] = useState("");
+
+  async function runProbe() {
+    const trimmed = url.trim();
+    if (!trimmed) {
+      setError("Paste a journal homepage, archive, or issue URL.");
+      return;
+    }
+    setProbing(true);
+    setError("");
+    setProbe(null);
+    setSelected({});
+    setNote("");
+    try {
+      const result = await probeJournal({ data: { url: trimmed } });
+      setProbe(result);
+      // Pre-select nothing — user chooses archive / issue
+      if (!result.crawlable) {
+        setError(result.reason || "This journal does not look crawlable.");
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Probe failed");
+    } finally {
+      setProbing(false);
+    }
+  }
+
+  function toggle(id: string) {
+    setSelected((prev) => ({ ...prev, [id]: !prev[id] }));
+  }
+
+  function selectAllIssues() {
+    if (!probe) return;
+    const next: Record<string, boolean> = {};
+    for (const iss of probe.issues) next[iss.id] = true;
+    setSelected(next);
+  }
+
+  function clearSelection() {
+    setSelected({});
+  }
+
+  async function startExtract() {
+    if (!probe) return;
+    const issues = probe.issues.filter((iss) => selected[iss.id]);
+    if (!issues.length) {
+      setError("Pick at least one issue (or the page itself).");
+      return;
+    }
+    setStarting(true);
+    setError("");
+    setNote("");
+    try {
+      const result = await startJournalExtraction({
+        data: {
+          journalTitle: probe.title || "Journal",
+          journalUrl: probe.url,
+          issues: issues.map((iss) => ({ title: iss.title, url: iss.url })),
+          extractMode: mode,
+        },
+      });
+      setNote(result.note);
+      // Leave selection so user sees what was queued; they can open Library
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not queue extraction");
+    } finally {
+      setStarting(false);
+    }
+  }
+
+  const pickedCount = Object.values(selected).filter(Boolean).length;
+
+  return (
+    <div className="flex h-full flex-col overflow-hidden">
+      <header className="flex items-center gap-3 border-b border-line px-4 py-3">
+        <button type="button" onClick={onBack} className="rounded-full border border-line px-3 py-1.5 text-sm">
+          Back
+        </button>
+        <div className="min-w-0 flex-1">
+          <h1 className="truncate text-base font-semibold">Extract Email — Journal</h1>
+          <p className="truncate text-xs text-muted">Identify the journal · pick issues · matrix workers extract · no duplicates</p>
+        </div>
+        <button type="button" onClick={onOpenLibrary} className="rounded-full border border-line px-3 py-1.5 text-sm">
+          Library
+        </button>
+      </header>
+
+      <div className="flex-1 overflow-y-auto px-4 py-5">
+        <div className="mx-auto max-w-2xl space-y-5">
+          <div className="rounded-2xl border border-line bg-menu p-4">
+            <label className="text-xs font-medium uppercase tracking-wide text-muted">Journal link</label>
+            <div className="mt-2 flex flex-col gap-2 sm:flex-row">
+              <input
+                value={url}
+                onChange={(e) => setUrl(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") void runProbe();
+                }}
+                placeholder="https://example.org/index.php/journal or issue URL"
+                className="h-11 flex-1 rounded-xl border border-line bg-bg px-3 text-sm outline-none focus:border-indigo"
+              />
+              <button
+                type="button"
+                disabled={probing}
+                onClick={() => void runProbe()}
+                className="h-11 shrink-0 rounded-xl bg-indigo px-5 text-sm font-medium text-white disabled:opacity-50"
+              >
+                {probing ? "Identifying…" : "Identify journal"}
+              </button>
+            </div>
+            {error ? <p className="mt-2 text-sm text-red-500">{error}</p> : null}
+          </div>
+
+          {probe ? (
+            <div className="space-y-4">
+              <div className="rounded-2xl border border-line bg-menu p-4">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <p className="text-xs uppercase tracking-wide text-muted">Identified</p>
+                    <h2 className="mt-1 text-lg font-semibold">{probe.title || "Journal"}</h2>
+                    <p className="mt-1 break-all text-xs text-muted">{probe.url}</p>
+                  </div>
+                  <div className="flex flex-col items-end gap-1">
+                    <span
+                      className={`rounded-full px-3 py-1 text-xs font-medium ${
+                        probe.crawlable ? "bg-emerald-500/15 text-emerald-600" : "bg-amber-500/15 text-amber-700"
+                      }`}
+                    >
+                      {probe.crawlable ? "Crawlable" : "Limited / not crawlable"}
+                    </span>
+                    <span className="rounded-full bg-surface-2 px-3 py-1 text-xs capitalize text-muted">
+                      {probe.platform}
+                    </span>
+                  </div>
+                </div>
+                <p className="mt-3 text-sm leading-relaxed text-muted">{probe.reason}</p>
+              </div>
+
+              <div className="rounded-2xl border border-line bg-menu p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-sm font-semibold">Archives & issues</h3>
+                  <div className="flex gap-2">
+                    <button type="button" onClick={selectAllIssues} className="rounded-lg border border-line px-2.5 py-1 text-xs">
+                      Select all
+                    </button>
+                    <button type="button" onClick={clearSelection} className="rounded-lg border border-line px-2.5 py-1 text-xs">
+                      Clear
+                    </button>
+                  </div>
+                </div>
+
+                {probe.archives.length ? (
+                  <div className="mt-3 space-y-3">
+                    {probe.archives.map((arch) => (
+                      <div key={arch.id} className="rounded-xl border border-line/70 p-3">
+                        <p className="text-xs font-medium text-muted">Archive · {arch.title}</p>
+                        <p className="truncate text-[11px] text-muted/80">{arch.url}</p>
+                        <div className="mt-2 space-y-1">
+                          {(arch.issues.length ? arch.issues : []).map((iss) => (
+                            <label key={iss.id} className="flex cursor-pointer items-start gap-2 rounded-lg px-2 py-1.5 hover:bg-surface-2">
+                              <input
+                                type="checkbox"
+                                checked={Boolean(selected[iss.id])}
+                                onChange={() => toggle(iss.id)}
+                                className="mt-1"
+                              />
+                              <span className="min-w-0">
+                                <span className="block text-sm">{iss.title}</span>
+                                <span className="block truncate text-[11px] text-muted">{iss.url}</span>
+                              </span>
+                            </label>
+                          ))}
+                          {!arch.issues.length ? (
+                            <p className="text-xs text-muted">No issue links found inside this archive page.</p>
+                          ) : null}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+
+                <div className="mt-3 space-y-1">
+                  <p className="text-xs font-medium text-muted">All detected issues ({probe.issues.length})</p>
+                  {probe.issues.map((iss: JournalIssue) => (
+                    <label key={iss.id} className="flex cursor-pointer items-start gap-2 rounded-lg px-2 py-1.5 hover:bg-surface-2">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(selected[iss.id])}
+                        onChange={() => toggle(iss.id)}
+                        className="mt-1"
+                      />
+                      <span className="min-w-0">
+                        <span className="block text-sm">
+                          {iss.title}
+                          {iss.volume ? ` · Vol ${iss.volume}` : ""}
+                          {iss.number ? ` · No ${iss.number}` : ""}
+                          {iss.year ? ` · ${iss.year}` : ""}
+                        </span>
+                        <span className="block truncate text-[11px] text-muted">{iss.url}</span>
+                      </span>
+                    </label>
+                  ))}
+                  {!probe.issues.length ? (
+                    <p className="text-sm text-muted">No issues listed. Try an archive URL or a direct issue page.</p>
+                  ) : null}
+                </div>
+              </div>
+
+              <div className="rounded-2xl border border-line bg-menu p-4">
+                <p className="text-xs font-medium uppercase tracking-wide text-muted">Extract mode</p>
+                <div className="mt-2 flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setMode("emails-only")}
+                    className={`rounded-full px-3 py-1.5 text-sm ${mode === "emails-only" ? "bg-indigo text-white" : "border border-line"}`}
+                  >
+                    Emails only
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setMode("full-details")}
+                    className={`rounded-full px-3 py-1.5 text-sm ${mode === "full-details" ? "bg-indigo text-white" : "border border-line"}`}
+                  >
+                    Full details
+                  </button>
+                </div>
+                <p className="mt-3 text-xs text-muted">
+                  Each selected issue becomes its own queue job. GitHub Action matrix workers (4 parallel) claim only email-extraction jobs. Duplicate issue URLs are skipped automatically.
+                </p>
+                <button
+                  type="button"
+                  disabled={starting || !pickedCount || !probe.crawlable}
+                  onClick={() => void startExtract()}
+                  className="mt-4 h-11 w-full rounded-xl bg-fg text-sm font-medium text-bg disabled:opacity-40"
+                >
+                  {starting
+                    ? "Queueing…"
+                    : `Extract emails from ${pickedCount || 0} issue${pickedCount === 1 ? "" : "s"}`}
+                </button>
+                {note ? <p className="mt-3 text-sm text-emerald-600">{note}</p> : null}
+                {state?.remoteAlive ? (
+                  <p className="mt-2 text-xs text-muted">GitHub processor heartbeat is live — jobs will be claimed shortly.</p>
+                ) : (
+                  <p className="mt-2 text-xs text-amber-600">No live GitHub heartbeat yet. Jobs stay queued until a processor claims them (or open Settings to arm the relay).</p>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div className="rounded-2xl border border-dashed border-line p-6 text-center text-sm text-muted">
+              Paste a journal homepage, archive, or issue URL and press <strong>Identify journal</strong>.
+              Supported best on Open Journal Systems (OJS) and public academic sites.
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+

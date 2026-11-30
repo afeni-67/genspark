@@ -1,6 +1,14 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
-import { armRelay, cancelJob, enqueue, refillCredits, snapshot } from "./store.server";
+import {
+  armRelay,
+  cancelJob,
+  enqueue,
+  enqueueJournalIssues,
+  probeJournalUrl,
+  refillCredits,
+  snapshot,
+} from "./store.server";
 
 export const getWorkspace = createServerFn({ method: "GET" }).handler(async () => snapshot());
 
@@ -39,3 +47,21 @@ export const armProcessorRelay = createServerFn({ method: "POST" })
 export const refillWorkspaceCredits = createServerFn({ method: "POST" })
   .validator((input: unknown) => z.object({}).parse(input ?? {}))
   .handler(async () => ({ credits: await refillCredits() }));
+
+export const probeJournal = createServerFn({ method: "POST" })
+  .validator((input: unknown) => z.object({ url: z.string().url().max(500) }).parse(input))
+  .handler(async ({ data }) => probeJournalUrl(data.url));
+
+const journalEnqueueSchema = z.object({
+  journalTitle: z.string().max(180),
+  journalUrl: z.string().max(500),
+  issues: z
+    .array(z.object({ title: z.string().max(200), url: z.string().url().max(500) }))
+    .min(1)
+    .max(40),
+  extractMode: z.enum(["emails-only", "full-details"]),
+});
+
+export const startJournalExtraction = createServerFn({ method: "POST" })
+  .validator((input: unknown) => journalEnqueueSchema.parse(input))
+  .handler(async ({ data }) => enqueueJournalIssues(data));

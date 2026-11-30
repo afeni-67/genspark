@@ -32,7 +32,7 @@ BAD_DOMAIN = re.compile(
     r"wixpress\.com|schema\.org|localhost|yourdomain\.com|company\.com)$",
     re.I,
 )
-CRAWL_HINT = re.compile(r"contact|about|team|editorial|staff|board|author|people|directory", re.I)
+CRAWL_HINT = re.compile(r"contact|about|team|editorial|staff|board|author|people|directory|article|issue|archive|toc", re.I)
 UA = "GensparkExtractor/1.1 (+research)"
 
 # Extra patterns for obfuscated / split addresses and mailto links

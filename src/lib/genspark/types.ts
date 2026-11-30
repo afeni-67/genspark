@@ -92,3 +92,30 @@ Co-author contact written as chinedu.okafor AT unn DOT edu DOT ng
 Ignore system mail noreply@joem-journal.org and the sprite asset sprite@2x.png
 Website: https://joem-journal.org/board
 `;
+
+export type JournalIssue = {
+  id: string;
+  title: string;
+  url: string;
+  volume?: string;
+  number?: string;
+  year?: string;
+};
+
+export type JournalArchive = {
+  id: string;
+  title: string;
+  url: string;
+  issues: JournalIssue[];
+};
+
+export type JournalProbe = {
+  url: string;
+  title: string;
+  platform: "ojs" | "wiley" | "elsevier" | "springer" | "generic" | "unknown";
+  crawlable: boolean;
+  reason: string;
+  archives: JournalArchive[];
+  issues: JournalIssue[];
+  homepage?: string;
+};

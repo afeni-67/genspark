@@ -568,7 +568,13 @@ async function releaseFire(key: string) {
   await database.collection("relay_fires").deleteOne({ key });
 }
 
-async function dispatchWorkflow(token: string, repo: string, branch: string, slot: string) {
+async function dispatchWorkflow(
+  token: string,
+  repo: string,
+  branch: string,
+  slot: string,
+  mode: "single" | "email-matrix" = "single",
+) {
   const [owner, name] = repo.split("/");
   if (!owner || !name) throw new Error("Repository must look like owner/name.");
   const res = await fetch(`https://api.github.com/repos/${owner}/${name}/actions/workflows/genspark-processor.yml/dispatches`, {
@@ -580,7 +586,7 @@ async function dispatchWorkflow(token: string, repo: string, branch: string, slo
       "content-type": "application/json",
       "user-agent": "genspark-relay",
     },
-    body: JSON.stringify({ ref: branch || "main", inputs: { slot } }),
+    body: JSON.stringify({ ref: branch || "main", inputs: { slot, mode } }),
   });
   if (res.status === 204) return;
   const detail = await res.text();
@@ -797,4 +803,77 @@ export async function refillCredits() {
   await setCredits(next);
   pushLog(`Credits refilled to ${next}`);
   return next;
+}
+
+
+/** Wake the email-matrix (4 parallel extractors) when journal issues are queued. */
+async function wakeEmailMatrix(): Promise<string> {
+  const box = relayBox();
+  const token = process.env.GITHUB_TOKEN || box.token || "";
+  const repo = process.env.GITHUB_REPO || box.repo || "";
+  if (!token || !repo) {
+    return "GitHub token not set — email jobs will wait for a live single processor or the preview worker.";
+  }
+  try {
+    await dispatchWorkflow(token, repo, box.branch || "main", `email-${Date.now().toString(36)}`, "email-matrix");
+    return "Started the email-matrix (4 parallel GitHub workers). They only claim email-extraction jobs.";
+  } catch (err) {
+    return `Could not start email-matrix: ${err instanceof Error ? err.message : "error"}. Jobs stay queued.`;
+  }
+}
+
+export async function probeJournalUrl(url: string) {
+  ensureLoop();
+  const { probeJournal } = await import("./journal.server");
+  return probeJournal(url);
+}
+
+/**
+ * Queue one email-extraction job per selected issue.
+ * Dedupes by sourceUrl against already-queued/running/completed jobs in this workspace.
+ * Fires the email-matrix workers.
+ */
+export async function enqueueJournalIssues(input: {
+  journalTitle: string;
+  journalUrl: string;
+  issues: { title: string; url: string }[];
+  extractMode: ExtractMode;
+}): Promise<{ jobs: Job[]; note: string }> {
+  ensureLoop();
+  const issues = input.issues.slice(0, 40);
+  if (!issues.length) throw new Error("Pick at least one issue.");
+
+  const existing = await readJobs();
+  const seenUrls = new Set(
+    existing
+      .filter((j) => j.type === "email-extraction" && j.sourceUrl)
+      .map((j) => j.sourceUrl.replace(/\/$/, "").toLowerCase()),
+  );
+
+  const created: Job[] = [];
+  const skipped: string[] = [];
+  for (const issue of issues) {
+    const key = issue.url.replace(/\/$/, "").toLowerCase();
+    if (seenUrls.has(key)) {
+      skipped.push(issue.title || issue.url);
+      continue;
+    }
+    seenUrls.add(key);
+    const { job } = await enqueue({
+      type: "email-extraction",
+      title: `${(input.journalTitle || "Journal").slice(0, 40)} — ${(issue.title || "Issue").slice(0, 50)}`.slice(0, 96),
+      prompt: `Extract every public author/editor email from this journal issue. No duplicates.`,
+      sourceType: "url",
+      sourceUrl: issue.url,
+      sourceText: "",
+      extractMode: input.extractMode,
+    });
+    created.push(job);
+  }
+
+  const matrixNote = created.length ? await wakeEmailMatrix() : "No new issues to queue (all already extracted or queued).";
+  const skipNote = skipped.length ? ` Skipped ${skipped.length} already-queued/done issue(s).` : "";
+  const note = `Queued ${created.length} issue job(s).${skipNote} ${matrixNote}`;
+  pushLog(note);
+  return { jobs: created, note };
 }
