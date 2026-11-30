@@ -1610,6 +1610,37 @@ function JournalExtractPage({
   const [mode, setMode] = useState<ExtractMode>("emails-only");
   const [starting, setStarting] = useState(false);
   const [note, setNote] = useState("");
+  const [liveEmails, setLiveEmails] = useState<EmailHit[]>([]);
+  const [activeJobIds, setActiveJobIds] = useState<string[]>([]);
+
+  // Poll workspace so the right panel fills with emails as matrix workers finish
+  useEffect(() => {
+    if (!activeJobIds.length) return;
+    let cancelled = false;
+    const tick = async () => {
+      try {
+        const snap = await getWorkspace();
+        if (cancelled) return;
+        const jobs = (snap.jobs || []).filter((j) => activeJobIds.includes(j.id));
+        const merged = new Map<string, EmailHit>();
+        for (const job of jobs) {
+          for (const hit of job.emails || []) {
+            const prev = merged.get(hit.email);
+            if (!prev || prev.confidence < hit.confidence) merged.set(hit.email, hit);
+          }
+        }
+        setLiveEmails([...merged.values()].sort((a, b) => b.confidence - a.confidence || a.email.localeCompare(b.email)));
+      } catch {
+        /* ignore */
+      }
+    };
+    void tick();
+    const id = window.setInterval(() => void tick(), 2500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [activeJobIds]);
 
   async function runProbe() {
     const trimmed = url.trim();
@@ -1622,10 +1653,11 @@ function JournalExtractPage({
     setProbe(null);
     setSelected({});
     setNote("");
+    setLiveEmails([]);
+    setActiveJobIds([]);
     try {
       const result = await probeJournal({ data: { url: trimmed } });
       setProbe(result);
-      // Pre-select nothing — user chooses archive / issue
       if (!result.crawlable) {
         setError(result.reason || "This journal does not look crawlable.");
       }
@@ -1655,7 +1687,7 @@ function JournalExtractPage({
     if (!probe) return;
     const issues = probe.issues.filter((iss) => selected[iss.id]);
     if (!issues.length) {
-      setError("Pick at least one issue (or the page itself).");
+      setError("Pick at least one issue / volume.");
       return;
     }
     setStarting(true);
@@ -1671,12 +1703,26 @@ function JournalExtractPage({
         },
       });
       setNote(result.note);
-      // Leave selection so user sees what was queued; they can open Library
+      setActiveJobIds(result.jobs.map((j) => j.id));
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not queue extraction");
     } finally {
       setStarting(false);
     }
+  }
+
+  function downloadLiveCsv() {
+    const header = "email,name,role,confidence,source,context";
+    const lines = liveEmails.map((hit) =>
+      [hit.email, hit.name, hit.role, String(hit.confidence), hit.source, hit.context]
+        .map((cell) => `"${String(cell).replaceAll('"', '""')}"`)
+        .join(","),
+    );
+    const blob = new Blob([[header, ...lines].join("\n")], { type: "text/csv" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `journal-emails-${Date.now()}.csv`;
+    a.click();
   }
 
   const pickedCount = Object.values(selected).filter(Boolean).length;
@@ -1689,182 +1735,204 @@ function JournalExtractPage({
         </button>
         <div className="min-w-0 flex-1">
           <h1 className="truncate text-base font-semibold">Extract Email — Journal</h1>
-          <p className="truncate text-xs text-muted">Identify the journal · pick issues · matrix workers extract · no duplicates</p>
+          <p className="truncate text-xs text-muted">Paper PDFs only · archive × issue · matrix workers · no duplicates</p>
         </div>
         <button type="button" onClick={onOpenLibrary} className="rounded-full border border-line px-3 py-1.5 text-sm">
           Library
         </button>
       </header>
 
-      <div className="flex-1 overflow-y-auto px-4 py-5">
-        <div className="mx-auto max-w-2xl space-y-5">
-          <div className="rounded-2xl border border-line bg-menu p-4">
-            <label className="text-xs font-medium uppercase tracking-wide text-muted">Journal link</label>
-            <div className="mt-2 flex flex-col gap-2 sm:flex-row">
-              <input
-                value={url}
-                onChange={(e) => setUrl(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") void runProbe();
-                }}
-                placeholder="https://example.org/index.php/journal or issue URL"
-                className="h-11 flex-1 rounded-xl border border-line bg-bg px-3 text-sm outline-none focus:border-indigo"
-              />
-              <button
-                type="button"
-                disabled={probing}
-                onClick={() => void runProbe()}
-                className="h-11 shrink-0 rounded-xl bg-indigo px-5 text-sm font-medium text-white disabled:opacity-50"
-              >
-                {probing ? "Identifying…" : "Identify journal"}
-              </button>
-            </div>
-            {error ? <p className="mt-2 text-sm text-red-500">{error}</p> : null}
-          </div>
-
-          {probe ? (
-            <div className="space-y-4">
-              <div className="rounded-2xl border border-line bg-menu p-4">
-                <div className="flex flex-wrap items-start justify-between gap-2">
-                  <div>
-                    <p className="text-xs uppercase tracking-wide text-muted">Identified</p>
-                    <h2 className="mt-1 text-lg font-semibold">{probe.title || "Journal"}</h2>
-                    <p className="mt-1 break-all text-xs text-muted">{probe.url}</p>
-                  </div>
-                  <div className="flex flex-col items-end gap-1">
-                    <span
-                      className={`rounded-full px-3 py-1 text-xs font-medium ${
-                        probe.crawlable ? "bg-emerald-500/15 text-emerald-600" : "bg-amber-500/15 text-amber-700"
-                      }`}
-                    >
-                      {probe.crawlable ? "Crawlable" : "Limited / not crawlable"}
-                    </span>
-                    <span className="rounded-full bg-surface-2 px-3 py-1 text-xs capitalize text-muted">
-                      {probe.platform}
-                    </span>
-                  </div>
-                </div>
-                <p className="mt-3 text-sm leading-relaxed text-muted">{probe.reason}</p>
-              </div>
-
-              <div className="rounded-2xl border border-line bg-menu p-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <h3 className="text-sm font-semibold">Archives & issues</h3>
-                  <div className="flex gap-2">
-                    <button type="button" onClick={selectAllIssues} className="rounded-lg border border-line px-2.5 py-1 text-xs">
-                      Select all
-                    </button>
-                    <button type="button" onClick={clearSelection} className="rounded-lg border border-line px-2.5 py-1 text-xs">
-                      Clear
-                    </button>
-                  </div>
-                </div>
-
-                {probe.archives.length ? (
-                  <div className="mt-3 space-y-3">
-                    {probe.archives.map((arch) => (
-                      <div key={arch.id} className="rounded-xl border border-line/70 p-3">
-                        <p className="text-xs font-medium text-muted">Archive · {arch.title}</p>
-                        <p className="truncate text-[11px] text-muted/80">{arch.url}</p>
-                        <div className="mt-2 space-y-1">
-                          {(arch.issues.length ? arch.issues : []).map((iss) => (
-                            <label key={iss.id} className="flex cursor-pointer items-start gap-2 rounded-lg px-2 py-1.5 hover:bg-surface-2">
-                              <input
-                                type="checkbox"
-                                checked={Boolean(selected[iss.id])}
-                                onChange={() => toggle(iss.id)}
-                                className="mt-1"
-                              />
-                              <span className="min-w-0">
-                                <span className="block text-sm">{iss.title}</span>
-                                <span className="block truncate text-[11px] text-muted">{iss.url}</span>
-                              </span>
-                            </label>
-                          ))}
-                          {!arch.issues.length ? (
-                            <p className="text-xs text-muted">No issue links found inside this archive page.</p>
-                          ) : null}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                ) : null}
-
-                <div className="mt-3 space-y-1">
-                  <p className="text-xs font-medium text-muted">All detected issues ({probe.issues.length})</p>
-                  {probe.issues.map((iss: JournalIssue) => (
-                    <label key={iss.id} className="flex cursor-pointer items-start gap-2 rounded-lg px-2 py-1.5 hover:bg-surface-2">
-                      <input
-                        type="checkbox"
-                        checked={Boolean(selected[iss.id])}
-                        onChange={() => toggle(iss.id)}
-                        className="mt-1"
-                      />
-                      <span className="min-w-0">
-                        <span className="block text-sm">
-                          {iss.title}
-                          {iss.volume ? ` · Vol ${iss.volume}` : ""}
-                          {iss.number ? ` · No ${iss.number}` : ""}
-                          {iss.year ? ` · ${iss.year}` : ""}
-                        </span>
-                        <span className="block truncate text-[11px] text-muted">{iss.url}</span>
-                      </span>
-                    </label>
-                  ))}
-                  {!probe.issues.length ? (
-                    <p className="text-sm text-muted">No issues listed. Try an archive URL or a direct issue page.</p>
-                  ) : null}
-                </div>
-              </div>
-
-              <div className="rounded-2xl border border-line bg-menu p-4">
-                <p className="text-xs font-medium uppercase tracking-wide text-muted">Extract mode</p>
-                <div className="mt-2 flex flex-wrap gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setMode("emails-only")}
-                    className={`rounded-full px-3 py-1.5 text-sm ${mode === "emails-only" ? "bg-indigo text-white" : "border border-line"}`}
-                  >
-                    Emails only
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setMode("full-details")}
-                    className={`rounded-full px-3 py-1.5 text-sm ${mode === "full-details" ? "bg-indigo text-white" : "border border-line"}`}
-                  >
-                    Full details
-                  </button>
-                </div>
-                <p className="mt-3 text-xs text-muted">
-                  Each selected issue becomes its own queue job. GitHub Action matrix workers (4 parallel) claim only email-extraction jobs. Duplicate issue URLs are skipped automatically.
-                </p>
+      {/* Two columns: left = controls, right = emails */}
+      <div className="grid min-h-0 flex-1 grid-cols-1 divide-y divide-line lg:grid-cols-2 lg:divide-x lg:divide-y-0">
+        {/* LEFT — journal link, probe, archives/issues */}
+        <div className="min-h-0 overflow-y-auto px-4 py-4">
+          <div className="space-y-4">
+            <div className="rounded-2xl border border-line bg-menu p-4">
+              <label className="text-xs font-medium uppercase tracking-wide text-muted">Journal link</label>
+              <div className="mt-2 flex flex-col gap-2">
+                <input
+                  value={url}
+                  onChange={(e) => setUrl(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") void runProbe();
+                  }}
+                  placeholder="https://ijetrm.com/ or issue URL"
+                  className="h-11 w-full rounded-xl border border-line bg-bg px-3 text-sm outline-none focus:border-indigo"
+                />
                 <button
                   type="button"
-                  disabled={starting || !pickedCount || !probe.crawlable}
-                  onClick={() => void startExtract()}
-                  className="mt-4 h-11 w-full rounded-xl bg-fg text-sm font-medium text-bg disabled:opacity-40"
+                  disabled={probing}
+                  onClick={() => void runProbe()}
+                  className="h-11 w-full rounded-xl bg-indigo text-sm font-medium text-white disabled:opacity-50"
                 >
-                  {starting
-                    ? "Queueing…"
-                    : `Extract emails from ${pickedCount || 0} issue${pickedCount === 1 ? "" : "s"}`}
+                  {probing ? "Identifying…" : "Identify journal"}
                 </button>
-                {note ? <p className="mt-3 text-sm text-emerald-600">{note}</p> : null}
-                {state?.remoteAlive ? (
-                  <p className="mt-2 text-xs text-muted">GitHub processor heartbeat is live — jobs will be claimed shortly.</p>
-                ) : (
-                  <p className="mt-2 text-xs text-amber-600">No live GitHub heartbeat yet. Jobs stay queued until a processor claims them (or open Settings to arm the relay).</p>
-                )}
               </div>
+              {error ? <p className="mt-2 text-sm text-red-500">{error}</p> : null}
             </div>
-          ) : (
-            <div className="rounded-2xl border border-dashed border-line p-6 text-center text-sm text-muted">
-              Paste a journal homepage, archive, or issue URL and press <strong>Identify journal</strong>.
-              Supported best on Open Journal Systems (OJS) and public academic sites.
+
+            {probe ? (
+              <>
+                <div className="rounded-2xl border border-line bg-menu p-4">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="text-xs uppercase tracking-wide text-muted">Identified</p>
+                      <h2 className="mt-1 text-base font-semibold leading-snug">{probe.title || "Journal"}</h2>
+                      <p className="mt-1 break-all text-[11px] text-muted">{probe.url}</p>
+                    </div>
+                    <div className="flex flex-col items-end gap-1">
+                      <span
+                        className={`rounded-full px-3 py-1 text-xs font-medium ${
+                          probe.crawlable ? "bg-emerald-500/15 text-emerald-600" : "bg-amber-500/15 text-amber-700"
+                        }`}
+                      >
+                        {probe.crawlable ? "Crawlable" : "Limited"}
+                      </span>
+                      <span className="rounded-full bg-surface-2 px-3 py-1 text-xs capitalize text-muted">{probe.platform}</span>
+                    </div>
+                  </div>
+                  <p className="mt-3 text-sm leading-relaxed text-muted">{probe.reason}</p>
+                </div>
+
+                <div className="rounded-2xl border border-line bg-menu p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-sm font-semibold">Archive × Issue</h3>
+                    <div className="flex gap-2">
+                      <button type="button" onClick={selectAllIssues} className="rounded-lg border border-line px-2.5 py-1 text-xs">
+                        Select all
+                      </button>
+                      <button type="button" onClick={clearSelection} className="rounded-lg border border-line px-2.5 py-1 text-xs">
+                        Clear
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="mt-3 space-y-3">
+                    {(probe.archives.length ? probe.archives : [{ id: "all", title: "Issues", url: "", issues: probe.issues }]).map(
+                      (arch) => (
+                        <div key={arch.id} className="rounded-xl border border-line/70 p-3">
+                          <p className="text-xs font-semibold uppercase tracking-wide text-muted">{arch.title}</p>
+                          <div className="mt-2 max-h-56 space-y-1 overflow-y-auto">
+                            {arch.issues.map((iss) => (
+                              <label
+                                key={iss.id}
+                                className="flex cursor-pointer items-start gap-2 rounded-lg px-2 py-1.5 hover:bg-surface-2"
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={Boolean(selected[iss.id])}
+                                  onChange={() => toggle(iss.id)}
+                                  className="mt-1"
+                                />
+                                <span className="min-w-0">
+                                  <span className="block text-sm font-medium">{iss.title}</span>
+                                  <span className="block truncate text-[11px] text-muted">{iss.url}</span>
+                                </span>
+                              </label>
+                            ))}
+                            {!arch.issues.length ? <p className="text-xs text-muted">No issues in this archive.</p> : null}
+                          </div>
+                        </div>
+                      ),
+                    )}
+                  </div>
+                </div>
+
+                <div className="rounded-2xl border border-line bg-menu p-4">
+                  <p className="text-xs font-medium uppercase tracking-wide text-muted">Mode</p>
+                  <div className="mt-2 flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setMode("emails-only")}
+                      className={`rounded-full px-3 py-1.5 text-sm ${mode === "emails-only" ? "bg-indigo text-white" : "border border-line"}`}
+                    >
+                      Emails only
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setMode("full-details")}
+                      className={`rounded-full px-3 py-1.5 text-sm ${mode === "full-details" ? "bg-indigo text-white" : "border border-line"}`}
+                    >
+                      Full details
+                    </button>
+                  </div>
+                  <p className="mt-3 text-xs leading-relaxed text-muted">
+                    Each issue is one job. Matrix workers open the paper PDFs inside that issue and pull author emails — not editorial-board addresses.
+                  </p>
+                  <button
+                    type="button"
+                    disabled={starting || !pickedCount || !probe.crawlable}
+                    onClick={() => void startExtract()}
+                    className="mt-4 h-11 w-full rounded-xl bg-fg text-sm font-medium text-bg disabled:opacity-40"
+                  >
+                    {starting
+                      ? "Queueing…"
+                      : `Extract from ${pickedCount || 0} issue${pickedCount === 1 ? "" : "s"}`}
+                  </button>
+                  {note ? <p className="mt-3 text-sm text-emerald-600">{note}</p> : null}
+                </div>
+              </>
+            ) : (
+              <div className="rounded-2xl border border-dashed border-line p-6 text-center text-sm text-muted">
+                Paste a journal URL (e.g. <span className="font-mono text-xs">https://ijetrm.com/</span>) and press{" "}
+                <strong>Identify journal</strong>. Archives and monthly issues will list here.
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* RIGHT — extracted emails live panel */}
+        <div className="flex min-h-0 flex-col bg-bg/40">
+          <div className="flex items-center justify-between border-b border-line px-4 py-3">
+            <div>
+              <h2 className="text-sm font-semibold">Emails</h2>
+              <p className="text-xs text-muted">
+                {liveEmails.length
+                  ? `${liveEmails.length} unique from paper PDFs`
+                  : activeJobIds.length
+                    ? "Workers running — results appear here"
+                    : "Results show here after extraction starts"}
+              </p>
             </div>
-          )}
+            {liveEmails.length ? (
+              <button type="button" onClick={downloadLiveCsv} className="rounded-full border border-line px-3 py-1.5 text-xs">
+                Download CSV
+              </button>
+            ) : null}
+          </div>
+          <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3">
+            {liveEmails.length ? (
+              <ul className="space-y-2">
+                {liveEmails.map((hit) => (
+                  <li key={hit.email} className="rounded-xl border border-line bg-menu px-3 py-2">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="truncate font-mono text-sm font-medium">{hit.email}</p>
+                        <p className="mt-0.5 text-xs text-muted">
+                          {[hit.name, hit.role].filter(Boolean).join(" · ") || "author"}
+                          {hit.source ? ` · ${hit.source.replace(/^https?:\/\//, "").slice(0, 48)}` : ""}
+                        </p>
+                      </div>
+                      <span className="shrink-0 rounded-full bg-surface-2 px-2 py-0.5 text-[10px] text-muted">
+                        {Math.round(hit.confidence * 100)}%
+                      </span>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <div className="grid h-full min-h-[200px] place-items-center text-center text-sm text-muted">
+                <div>
+                  <p className="text-base font-medium text-fg/70">No emails yet</p>
+                  <p className="mt-1 max-w-xs text-xs">
+                    Select Archive × Issue on the left, start extraction, and author emails from paper PDFs will stream in here.
+                  </p>
+                </div>
+              </div>
+            )}
+          </div>
         </div>
       </div>
     </div>
   );
 }
-

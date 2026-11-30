@@ -97,6 +97,10 @@ function scoreEmail(email: string): { ok: boolean; confidence: number; role: str
   const tld = labels[labels.length - 1] || "";
   if (labels.length < 2 || BAD_TLD.has(tld) || tld.length < 2) return { ok: false, confidence: 0, role: "" };
   if (BAD_DOMAIN.test(domain)) return { ok: false, confidence: 0, role: "" };
+  // Journal office / editorial board — not paper authors
+  if (/^(editor|editors|editorial|office|info|contact|admin|support|noreply|no-reply|submission|submissions|desk|publisher|copyright|help|mailer|newsletter|ijetrm)$/i.test(local)) {
+    return { ok: false, confidence: 0, role: "" };
+  }
   if (local.length > 64 || domain.length > 120) return { ok: false, confidence: 0, role: "" };
   if (/\.(png|jpe?g|gif|svg|css|js|webp)$/i.test(e)) return { ok: false, confidence: 0, role: "" };
 
@@ -184,7 +188,7 @@ function pdfsAndLinks(html: string, base: string): { hrefs: string[]; pdfs: stri
     try {
       const abs = new URL(m[1], base).href.split("#")[0];
       if (!isPublicHttp(abs)) continue;
-      if (/\.pdf($|\?)/i.test(abs) || /citation_pdf_url/i.test(m[1])) pdfs.push(abs);
+      if (/\.pdf($|\?)/i.test(abs) || /citation_pdf_url/i.test(m[1]) || /\/issues\/files\//i.test(abs)) pdfs.push(abs);
       else hrefs.push(abs);
     } catch {
       /* ignore bad hrefs */
@@ -198,6 +202,12 @@ function pdfsAndLinks(html: string, base: string): { hrefs: string[]; pdfs: stri
     } catch {
       /* ignore */
     }
+  }
+  // Bare PDF URLs in markup (WordPress journals often embed them this way)
+  const bare = html.matchAll(/https?:\/\/[^\s"'<>]+\.pdf/gi);
+  for (const bm of bare) {
+    const abs = bm[0].replace(/[),.;]+$/, "");
+    if (isPublicHttp(abs)) pdfs.push(abs);
   }
   return { hrefs: [...new Set(hrefs)], pdfs: [...new Set(pdfs)] };
 }
@@ -241,28 +251,37 @@ export async function extractSource(input: {
     const html = await fetchPage(url);
     pages.push(url);
     title = titleOf(html);
-    blobs.push({ source: url, text: visibleText(html) });
     const host = new URL(url).host;
     const discovered = pdfsAndLinks(html, url);
     discovered.pdfs.forEach((p) => pdfs.add(p));
-    const extra = discovered.hrefs
-      .filter((h) => {
+
+    // Paper PDFs are the source of truth for author emails.
+    // Preview cannot parse PDF binary; it records PDF links for GitHub workers
+    // and only falls back to HTML if no PDFs were found (and the page is not editorial).
+    if (pdfs.size === 0) {
+      const path = new URL(url).pathname.toLowerCase();
+      if (!/editorial|about|board|committee|contact/.test(path)) {
+        blobs.push({ source: url, text: visibleText(html) });
+      }
+      const extra = discovered.hrefs
+        .filter((h) => {
+          try {
+            return new URL(h).host === host && CRAWL_HINT.test(new URL(h).pathname);
+          } catch {
+            return false;
+          }
+        })
+        .slice(0, 4);
+      for (const href of extra) {
         try {
-          return new URL(h).host === host && CRAWL_HINT.test(new URL(h).pathname);
+          const page = await fetchPage(href);
+          pages.push(href);
+          if (!title) title = titleOf(page);
+          blobs.push({ source: href, text: visibleText(page) });
+          pdfsAndLinks(page, href).pdfs.forEach((p) => pdfs.add(p));
         } catch {
-          return false;
+          /* ignore */
         }
-      })
-      .slice(0, 4);
-    for (const href of extra) {
-      try {
-        const page = await fetchPage(href);
-        pages.push(href);
-        if (!title) title = titleOf(page);
-        blobs.push({ source: href, text: visibleText(page) });
-        pdfsAndLinks(page, href).pdfs.forEach((p) => pdfs.add(p));
-      } catch {
-        /* one missed contact page should not fail the job */
       }
     }
   }

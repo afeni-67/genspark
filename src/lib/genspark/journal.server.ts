@@ -1,12 +1,12 @@
 /**
- * Instant journal identification + archive/issue discovery.
- * Focused on Open Journal Systems (OJS) and generic academic sites.
- * Results feed the email-extraction matrix workers (one job per issue).
+ * Journal identification + archive/issue discovery.
+ * Optimized for OJS and WordPress journals like IJETRM (?volume=Month~Year + PDF files).
+ * Extraction targets paper PDFs, not editorial-board pages.
  */
 import type { JournalArchive, JournalIssue, JournalProbe } from "./types";
 
 const UA =
-  "Mozilla/5.0 (compatible; GensparkJournalProbe/1.0; +https://github.com/afeni-67/genspark)";
+  "Mozilla/5.0 (compatible; GensparkJournalProbe/1.1; +https://github.com/afeni-67/genspark)";
 
 function hashStr(s: string): number {
   let h = 0;
@@ -65,16 +65,18 @@ function detectPlatform(html: string, url: string): JournalProbe["platform"] {
   if (
     lower.includes("pkp-lib") ||
     lower.includes("ojs-") ||
-    lower.includes("/$$$call$$$/") ||
     lower.includes("open journal systems") ||
-    /\/index\.php\/[^/]+\/issue\//i.test(url) ||
-    host.includes("ojs.")
+    /\/index\.php\/[^/]+\/issue\//i.test(url)
   ) {
     return "ojs";
   }
   if (host.includes("wiley") || lower.includes("onlinelibrary.wiley")) return "wiley";
   if (host.includes("elsevier") || host.includes("sciencedirect")) return "elsevier";
   if (host.includes("springer") || host.includes("link.springer")) return "springer";
+  // WordPress journals with monthly volume query (e.g. ijetrm.com)
+  if (/\?volume=/i.test(html) || /[?&]volume=/i.test(url) || /\/issues\/files\//i.test(html)) {
+    return "generic";
+  }
   if (/journal|issn|editorial board|volume\s+\d+/i.test(html)) return "generic";
   return "unknown";
 }
@@ -86,26 +88,78 @@ function extractLinks(html: string, base: string): { href: string; text: string 
   while ((m = re.exec(html))) {
     const href = abs(base, m[1]!);
     const text = m[2]!.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
-    if (href.startsWith("http")) out.push({ href, text });
+    if (href.startsWith("http") || href.startsWith("?")) {
+      out.push({ href: href.startsWith("?") ? abs(base, href) : href, text });
+    }
   }
   return out;
+}
+
+/** IJETRM-style: ?volume=November~2025 */
+function volumeIssuesFromHtml(html: string, base: string): JournalIssue[] {
+  const issues: JournalIssue[] = [];
+  const seen = new Set<string>();
+  const re = /[?&]volume=([A-Za-z]+)~(20\d{2})/g;
+  let m: RegExpExecArray | null;
+  const origin = (() => {
+    try {
+      const u = new URL(base);
+      return `${u.origin}/issue/`;
+    } catch {
+      return base;
+    }
+  })();
+  while ((m = re.exec(html))) {
+    const month = m[1]!;
+    const year = m[2]!;
+    const key = `${month.toLowerCase()}~${year}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const url = `${origin}?volume=${month}~${year}`;
+    issues.push({
+      id: `vol-${hashStr(key).toString(36)}`,
+      title: `${month} ${year}`,
+      url,
+      year,
+      number: month,
+    });
+  }
+  // Sort newest first (year desc, month approximate)
+  const monthOrder = "january,february,march,april,may,june,july,august,september,october,november,december";
+  issues.sort((a, b) => {
+    const ya = Number(a.year || 0);
+    const yb = Number(b.year || 0);
+    if (ya !== yb) return yb - ya;
+    return monthOrder.indexOf((b.number || "").toLowerCase()) - monthOrder.indexOf((a.number || "").toLowerCase());
+  });
+  return issues;
 }
 
 function issueFromLink(link: { href: string; text: string }, index: number): JournalIssue | null {
   const href = link.href;
   const text = link.text || href;
-  // OJS: /issue/view/123 or /issue/view/12/showToc
+  if (/[?&]volume=/i.test(href)) {
+    const vm = href.match(/[?&]volume=([^&]+)/i);
+    const raw = decodeURIComponent(vm?.[1] || "").replace(/~/g, " ");
+    return {
+      id: `iss-${index}-${Math.abs(hashStr(href)).toString(36)}`,
+      title: raw || text.slice(0, 120),
+      url: href.split("#")[0]!,
+      year: raw.match(/20\d{2}/)?.[0],
+    };
+  }
   if (!/\/issue\/view\//i.test(href) && !/\/issues?\//i.test(href) && !/vol(ume)?[\/_-]?\d+/i.test(href)) {
-    // still accept archive issue labels with volume/number in text
     if (!/\b(vol\.?\s*\d+|volume\s*\d+|issue\s*\d+|no\.?\s*\d+)\b/i.test(text)) return null;
   }
+  // Skip pure editorial / about / contact pages
+  if (/editorial|about-us|contact|board|committee|privacy|terms/i.test(href)) return null;
   const vol = text.match(/\b(?:vol\.?|volume)\s*(\d+)\b/i)?.[1];
   const num = text.match(/\b(?:no\.?|number|issue)\s*(\d+)\b/i)?.[1];
   const year = text.match(/\b(19|20)\d{2}\b/)?.[0];
   return {
-    id: `iss-${index}-${href.length}-${Math.abs(hashStr(href)).toString(36)}`,
+    id: `iss-${index}-${Math.abs(hashStr(href)).toString(36)}`,
     title: text.slice(0, 160) || `Issue ${index + 1}`,
-    url: href.split("?")[0]!,
+    url: href.split("?")[0]!.split("#")[0]!,
     volume: vol,
     number: num,
     year,
@@ -122,6 +176,23 @@ function dedupeIssues(issues: JournalIssue[]): JournalIssue[] {
     out.push(iss);
   }
   return out;
+}
+
+function groupByYear(issues: JournalIssue[]): JournalArchive[] {
+  const map = new Map<string, JournalIssue[]>();
+  for (const iss of issues) {
+    const y = iss.year || "Unknown";
+    if (!map.has(y)) map.set(y, []);
+    map.get(y)!.push(iss);
+  }
+  return [...map.entries()]
+    .sort((a, b) => Number(b[0]) - Number(a[0]))
+    .map(([year, list], i) => ({
+      id: `arch-year-${year}-${i}`,
+      title: `Archive ${year}`,
+      url: list[0]?.url || "",
+      issues: list,
+    }));
 }
 
 export async function probeJournal(rawUrl: string): Promise<JournalProbe> {
@@ -174,53 +245,55 @@ export async function probeJournal(rawUrl: string): Promise<JournalProbe> {
   const platform = detectPlatform(html, finalUrl);
   const links = extractLinks(html, finalUrl);
 
-  // Find archive entry points
+  // Prefer volume=? month archives (IJETRM and similar WP journals)
+  let issues = volumeIssuesFromHtml(html, finalUrl);
+
+  // Also try /issue/ if homepage didn't list volumes
+  if (issues.length < 3) {
+    try {
+      const issueIndex = abs(finalUrl, "/issue/");
+      const arch = await fetchText(issueIndex);
+      const volIssues = volumeIssuesFromHtml(arch.html, arch.finalUrl);
+      issues = dedupeIssues([...issues, ...volIssues]);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  // OJS / generic issue links
+  if (issues.length < 3) {
+    const fromLinks = dedupeIssues(
+      links
+        .map((l, i) => issueFromLink(l, i))
+        .filter((x): x is JournalIssue => Boolean(x)),
+    );
+    issues = dedupeIssues([...issues, ...fromLinks]);
+  }
+
+  // Classic archive pages
   const archiveHrefs = links
     .filter(
       (l) =>
         /\/issue\/archive/i.test(l.href) ||
-        /\/archives?/i.test(l.href) ||
-        /archive/i.test(l.text),
+        (/\/archives?/i.test(l.href) && !/wordpress/i.test(l.href)),
     )
     .map((l) => l.href);
-
-  const uniqueArchiveUrls = [...new Set(archiveHrefs)].slice(0, 4);
-  const archives: JournalArchive[] = [];
-  let issues: JournalIssue[] = [];
-
-  // Issues linked from the homepage
-  issues = dedupeIssues(
-    links
-      .map((l, i) => issueFromLink(l, i))
-      .filter((x): x is JournalIssue => Boolean(x)),
-  ).slice(0, 40);
-
-  // Crawl each archive page for a fuller issue list
-  for (const [ai, archUrl] of uniqueArchiveUrls.entries()) {
+  for (const [ai, archUrl] of [...new Set(archiveHrefs)].slice(0, 3).entries()) {
     try {
       const arch = await fetchText(archUrl);
+      const volIssues = volumeIssuesFromHtml(arch.html, arch.finalUrl);
       const archLinks = extractLinks(arch.html, arch.finalUrl);
-      const archIssues = dedupeIssues(
-        archLinks
-          .map((l, i) => issueFromLink(l, i + ai * 100))
-          .filter((x): x is JournalIssue => Boolean(x)),
-      ).slice(0, 80);
-      archives.push({
-        id: `arch-${ai}`,
-        title: titleOf(arch.html) || `Archive ${ai + 1}`,
-        url: arch.finalUrl,
-        issues: archIssues,
-      });
-      issues = dedupeIssues([...issues, ...archIssues]);
+      const linked = archLinks
+        .map((l, i) => issueFromLink(l, i + (ai + 1) * 200))
+        .filter((x): x is JournalIssue => Boolean(x));
+      issues = dedupeIssues([...issues, ...volIssues, ...linked]);
     } catch {
-      archives.push({
-        id: `arch-${ai}`,
-        title: `Archive ${ai + 1}`,
-        url: archUrl,
-        issues: [],
-      });
+      /* ignore */
     }
   }
+
+  issues = issues.slice(0, 200);
+  const archives = groupByYear(issues);
 
   const paywalled =
     platform === "wiley" ||
@@ -232,21 +305,14 @@ export async function probeJournal(rawUrl: string): Promise<JournalProbe> {
   let reason = "";
   if (paywalled && platform !== "generic" && platform !== "ojs") {
     crawlable = false;
-    reason = `Detected ${platform} — often paywalled / bot-blocked. Public metadata pages may still work; full TOC crawl is limited.`;
-  } else if (platform === "ojs") {
-    crawlable = true;
-    reason =
-      issues.length > 0
-        ? `Open Journal Systems site. Found ${issues.length} issue link${issues.length === 1 ? "" : "s"}.`
-        : "Open Journal Systems site. Open an archive page or paste a direct issue URL if the list is empty.";
+    reason = `Detected ${platform} — often paywalled. Paper PDF crawl is limited.`;
   } else if (issues.length > 0) {
     crawlable = true;
-    reason = `Found ${issues.length} issue/archive link${issues.length === 1 ? "" : "s"} on this site.`;
-  } else if (platform === "generic" || platform === "unknown") {
+    reason = `Found ${issues.length} issue(s) / volume(s). Extraction pulls emails from paper PDFs inside each issue — not from the editorial board.`;
+  } else {
     crawlable = true;
     reason =
-      "Could not list issues automatically. You can still extract from this exact URL (homepage / about / contact pages often list editors).";
-    // Offer the page itself as a synthetic "issue"
+      "Could not list issues automatically. You can still extract from this exact URL if it is an issue page with paper PDFs.";
     issues = [
       {
         id: "page-self",
@@ -254,6 +320,12 @@ export async function probeJournal(rawUrl: string): Promise<JournalProbe> {
         url: finalUrl,
       },
     ];
+    archives.push({
+      id: "arch-self",
+      title: "This page",
+      url: finalUrl,
+      issues,
+    });
   }
 
   return {
@@ -262,8 +334,8 @@ export async function probeJournal(rawUrl: string): Promise<JournalProbe> {
     platform,
     crawlable,
     reason,
-    archives,
-    issues: issues.slice(0, 120),
+    archives: archives.length ? archives : groupByYear(issues),
+    issues,
     homepage: finalUrl,
   };
 }

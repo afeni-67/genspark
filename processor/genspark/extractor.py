@@ -32,6 +32,11 @@ BAD_DOMAIN = re.compile(
     r"wixpress\.com|schema\.org|localhost|yourdomain\.com|company\.com)$",
     re.I,
 )
+EDITORIAL_LOCAL = re.compile(
+    r"^(editor|editors|editorial|office|info|contact|admin|support|noreply|no-reply|"
+    r"submission|submissions|desk|publisher|copyright|help|mailer|newsletter|ijetrm)$",
+    re.I,
+)
 CRAWL_HINT = re.compile(r"contact|about|team|editorial|staff|board|author|people|directory|article|issue|archive|toc", re.I)
 UA = "GensparkExtractor/1.1 (+research)"
 
@@ -91,6 +96,9 @@ def _score(email: str) -> tuple[bool, float, str]:
     labels = domain.split(".")
     tld = labels[-1] if labels else ""
     if len(labels) < 2 or tld in BAD_TLD or len(tld) < 2 or BAD_DOMAIN.search(domain):
+        return False, 0, ""
+    # Drop journal-office / editorial-board addresses — we want paper authors only
+    if EDITORIAL_LOCAL.match(local):
         return False, 0, ""
     confidence = 0.74
     if re.search(r"\.(edu|ac|gov)(\.[a-z]{2})?$", domain) or ".edu." in domain:
@@ -181,6 +189,7 @@ def _pdf_text(data: bytes) -> str:
 
 
 def extract_source(text: str = "", url: str = "", mode: str = "emails-only") -> dict:
+    """Prefer paper PDFs. HTML body is secondary so editorial-board pages do not dominate."""
     blobs: list[tuple[str, str]] = []
     pdfs: list[str] = []
     pages: list[str] = []
@@ -202,49 +211,41 @@ def extract_source(text: str = "", url: str = "", mode: str = "emails-only") -> 
                 tag.decompose()
             if soup.title and soup.title.string:
                 title = soup.title.string.strip()[:180]
-            # Visible text
-            blobs.append((url, soup.get_text(" ", strip=True)))
-            # mailto: links and data-* email attributes (common on team pages)
-            for a in soup.find_all("a", href=True):
-                m = MAILTO_RE.search(a["href"])
-                if m:
-                    blobs.append((url + "#mailto", m.group(1)))
-            for tag in soup.find_all(attrs={"data-email": True}):
-                blobs.append((url + "#data-email", str(tag.get("data-email") or "")))
-            for tag in soup.find_all(attrs={"data-mail": True}):
-                blobs.append((url + "#data-mail", str(tag.get("data-mail") or "")))
             host = urlparse(url).netloc
-            extras = []
+
+            # 1) Collect every paper PDF linked from the issue page first
             for anchor in soup.find_all("a", href=True):
                 href = urljoin(url, anchor["href"]).split("#")[0]
                 if not _public(href):
                     continue
-                if href.lower().split("?")[0].endswith(".pdf") or "citation_pdf_url" in href:
+                path = href.lower().split("?")[0]
+                if path.endswith(".pdf") or "/issues/files/" in path or "citation_pdf_url" in href:
                     pdfs.append(href)
-                elif urlparse(href).netloc == host and CRAWL_HINT.search(urlparse(href).path):
-                    extras.append(href)
-            for href in list(dict.fromkeys(extras))[:4]:
-                try:
-                    extra, extra_type = _fetch(href)
-                except Exception:
-                    continue
-                pages.append(href)
-                if extra[:4] == b"%PDF" or "pdf" in extra_type.lower():
-                    blobs.append((href, _pdf_text(extra)))
+
+            # 2) Also catch bare .pdf URLs in the raw HTML (some themes omit proper anchors)
+            for m in re.finditer(r"https?://[^\s"'<>]+\.pdf", html, re.I):
+                href = m.group(0).rstrip(").,;")
+                if _public(href):
                     pdfs.append(href)
-                else:
-                    extra_soup = BeautifulSoup(extra.decode("utf-8", "ignore"), "html.parser")
-                    for tag in extra_soup(["script", "style"]):
-                        tag.decompose()
-                    blobs.append((href, extra_soup.get_text(" ", strip=True)))
-            for pdf in list(dict.fromkeys(pdfs))[:8]:
-                if pdf in pages:
-                    continue
+
+            pdfs = list(dict.fromkeys(pdfs))
+
+            # 3) Download paper PDFs and extract text (authors live here)
+            for pdf in pdfs[:24]:
                 try:
                     pdata, _ = _fetch(pdf)
                     blobs.append((pdf, _pdf_text(pdata)))
+                    pages.append(pdf)
                 except Exception:
                     continue
+
+            # 4) Only if almost no PDF text was recovered, fall back lightly to HTML
+            #    (still skips pure editorial-looking paths when possible)
+            pdf_text_len = sum(len(b[1]) for b in blobs if b[0].lower().endswith(".pdf") or "/issues/files/" in b[0].lower())
+            if pdf_text_len < 80:
+                path_l = urlparse(url).path.lower()
+                if not re.search(r"editorial|about|board|committee|contact-us", path_l):
+                    blobs.append((url, soup.get_text(" ", strip=True)))
 
     hits: dict[str, dict] = {}
     for source, blob in blobs:
