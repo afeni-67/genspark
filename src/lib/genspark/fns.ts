@@ -11,7 +11,11 @@ import {
 } from "./store.server";
 import { loginUser, registerUser } from "./auth-simple.server";
 
-export const getWorkspace = createServerFn({ method: "GET" }).handler(async () => snapshot());
+export const getWorkspace = createServerFn({ method: "POST" })
+  .validator((input: unknown) =>
+    z.object({ ownerId: z.string().max(64).optional() }).parse(input ?? {}),
+  )
+  .handler(async ({ data }) => snapshot(data?.ownerId));
 
 const enqueueSchema = z.object({
   type: z.enum(["email-extraction", "ai-agent"]),
@@ -21,6 +25,7 @@ const enqueueSchema = z.object({
   sourceUrl: z.string().max(500),
   sourceText: z.string().max(80_000),
   extractMode: z.enum(["emails-only", "full-details"]),
+  ownerId: z.string().max(64).optional(),
 });
 
 export const enqueueWorkspaceJob = createServerFn({ method: "POST" })
@@ -61,6 +66,7 @@ const journalEnqueueSchema = z.object({
     .min(1)
     .max(40),
   extractMode: z.enum(["emails-only", "full-details"]),
+  ownerId: z.string().max(64).optional(),
 });
 
 export const startJournalExtraction = createServerFn({ method: "POST" })

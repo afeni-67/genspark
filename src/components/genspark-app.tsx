@@ -165,7 +165,7 @@ export function GensparkApp() {
     let stop = false;
     const pull = async () => {
       try {
-        const next = await getWorkspace();
+        const next = await getWorkspace({ data: { ownerId: authUser?.id } });
         if (!stop) {
           setState(next);
           setError("");
@@ -180,7 +180,7 @@ export function GensparkApp() {
       stop = true;
       window.clearInterval(id);
     };
-  }, []);
+  }, [authUser?.id]);
 
   useEffect(() => {
     scroller.current?.scrollTo({ top: scroller.current.scrollHeight, behavior: "smooth" });
@@ -1740,7 +1740,7 @@ function JournalExtractPage({
     let cancelled = false;
     const tick = async () => {
       try {
-        const snap = await getWorkspace();
+        const snap = await getWorkspace({ data: { ownerId: ownerId || undefined } });
         if (cancelled) return;
         const jobs = (snap.jobs || []).filter((j) => activeJobIds.includes(j.id));
         const merged = new Map<string, EmailHit>();
@@ -1844,7 +1844,16 @@ function JournalExtractPage({
 
   async function startExtract() {
     if (!probe) return;
-    const issues = probe.issues.filter((iss) => selected[iss.id]);
+    const pool = [
+      ...probe.issues,
+      ...probe.archives.flatMap((a) => a.issues),
+    ];
+    const seen = new Set<string>();
+    const issues = pool.filter((iss) => {
+      if (!selected[iss.id] || seen.has(iss.id)) return false;
+      seen.add(iss.id);
+      return true;
+    });
     if (!issues.length) {
       setError("Pick at least one issue / volume.");
       return;
@@ -1859,6 +1868,7 @@ function JournalExtractPage({
           journalUrl: probe.url,
           issues: issues.map((iss) => ({ title: iss.title, url: iss.url })),
           extractMode: mode,
+          ownerId: ownerId || undefined,
         },
       });
       setNote(result.note);

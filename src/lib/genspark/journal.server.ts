@@ -281,6 +281,7 @@ export async function probeJournal(rawUrl: string): Promise<JournalProbe> {
   const title = titleOf(html) || finalUrl;
   const platform = detectPlatform(html, finalUrl);
   const links = extractLinks(html, finalUrl);
+  const archives: JournalArchive[] = [];
 
   // Prefer volume=? month archives (IJETRM and similar WP journals)
   let issues = volumeIssuesFromHtml(html, finalUrl);
@@ -376,7 +377,9 @@ export async function probeJournal(rawUrl: string): Promise<JournalProbe> {
   }
 
   issues = issues.slice(0, 500);
-  const archives = groupByYear(issues);
+  if (!archives.length) {
+    archives.push(...groupByYear(issues));
+  }
 
   const paywalled =
     platform === "wiley" ||

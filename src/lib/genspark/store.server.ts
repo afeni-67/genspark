@@ -445,6 +445,7 @@ export async function enqueue(input: {
   sourceUrl: string;
   sourceText: string;
   extractMode: ExtractMode;
+  ownerId?: string;
 }): Promise<{ job: Job; note: string }> {
   ensureLoop();
   const cost = input.type === "email-extraction" ? 2 : 1;
@@ -474,6 +475,7 @@ export async function enqueue(input: {
     resultText: "",
     error: "",
     creditsUsed: cost,
+    ownerId: (input.ownerId || "").slice(0, 64),
   };
   await setCredits(credits - cost);
   await writeJob(job);
@@ -502,10 +504,13 @@ export async function cancelJob(id: string) {
   }
 }
 
-export async function snapshot(): Promise<WorkspaceState> {
+export async function snapshot(ownerId?: string): Promise<WorkspaceState> {
   ensureLoop();
   await mongo();
-  const [credits, jobs, workers] = await Promise.all([getCredits(), readJobs(), listWorkers()]);
+  const [credits, allJobs, workers] = await Promise.all([getCredits(), readJobs(), listWorkers()]);
+  const jobs = ownerId
+    ? allJobs.filter((j) => (j.ownerId || "") === ownerId)
+    : allJobs.filter((j) => !j.ownerId); // legacy: only unscoped if no owner asked
   const preview = workers.find((w) => w.id === PREVIEW_ID) || previewWorker();
   const github = workers.find((w) => w.kind === "github" && fresh(w)) || null;
   return {
