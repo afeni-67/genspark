@@ -9,6 +9,7 @@ import {
   refillCredits,
   snapshot,
 } from "./store.server";
+import { loginUser, registerUser } from "./auth-simple.server";
 
 export const getWorkspace = createServerFn({ method: "GET" }).handler(async () => snapshot());
 
@@ -65,3 +66,27 @@ const journalEnqueueSchema = z.object({
 export const startJournalExtraction = createServerFn({ method: "POST" })
   .validator((input: unknown) => journalEnqueueSchema.parse(input))
   .handler(async ({ data }) => enqueueJournalIssues(data));
+
+
+export const registerWorkspaceUser = createServerFn({ method: "POST" })
+  .validator((input: unknown) =>
+    z
+      .object({
+        email: z.string().email().max(120),
+        password: z.string().min(6).max(120),
+        name: z.string().max(80),
+      })
+      .parse(input),
+  )
+  .handler(async ({ data }) => registerUser(data));
+
+export const loginWorkspaceUser = createServerFn({ method: "POST" })
+  .validator((input: unknown) =>
+    z
+      .object({
+        email: z.string().email().max(120),
+        password: z.string().min(6).max(120),
+      })
+      .parse(input),
+  )
+  .handler(async ({ data }) => loginUser(data));

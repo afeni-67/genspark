@@ -163,14 +163,71 @@ def extract_from_text(text: str, source: str, mode: str) -> list[dict]:
     return sorted(found.values(), key=lambda hit: (-hit["confidence"], hit["email"]))
 
 
-def _fetch(url: str) -> tuple[bytes, str]:
-    response = requests.get(
-        url,
-        timeout=20,
-        headers={"User-Agent": UA, "Accept": "text/html,application/pdf,*/*"},
+_BROWSER_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/pdf,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Cache-Control": "no-cache",
+    "Upgrade-Insecure-Requests": "1",
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "none",
+    "Sec-Fetch-User": "?1",
+}
+
+
+def _is_challenge(body: bytes, ctype: str) -> bool:
+    if "pdf" in (ctype or "").lower() or body[:4] == b"%PDF":
+        return False
+    head = body[:4000].decode("utf-8", "ignore").lower()
+    return (
+        "one moment, please" in head
+        or "cf-browser-verification" in head
+        or "just a moment" in head
+        or "attention required" in head
+        or "_cf_chl" in head
     )
-    response.raise_for_status()
-    return response.content, response.headers.get("Content-Type", "")
+
+
+def _fetch(url: str) -> tuple[bytes, str]:
+    """Browser-like GET with short retries (bot walls / flaky journal hosts)."""
+    last_err: Exception | None = None
+    # Prefer cloudscraper when installed (GitHub runner) for CF-protected journals
+    try:
+        import cloudscraper  # type: ignore
+        session = cloudscraper.create_scraper(
+            browser={"browser": "chrome", "platform": "windows", "mobile": False}
+        )
+    except Exception:
+        session = requests.Session()
+    for attempt in range(3):
+        try:
+            response = session.get(
+                url,
+                timeout=35,
+                headers=_BROWSER_HEADERS,
+                allow_redirects=True,
+            )
+            response.raise_for_status()
+            data = response.content
+            ctype = response.headers.get("Content-Type", "")
+            if _is_challenge(data, ctype) and attempt < 2:
+                import time
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            if _is_challenge(data, ctype):
+                raise RuntimeError(
+                    "Journal site returned a bot-challenge page instead of content. Retry the job."
+                )
+            return data, ctype
+        except Exception as exc:  # noqa: BLE001
+            last_err = exc
+            import time
+            time.sleep(1.2 * (attempt + 1))
+    raise RuntimeError(f"Fetch failed for {url}: {last_err}")
 
 
 def _pdf_text(data: bytes) -> str:

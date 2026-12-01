@@ -2,3 +2,4 @@ pymongo>=4.9
 requests>=2.32
 beautifulsoup4>=4.12
 pypdf>=5.1
+cloudscraper>=1.2.71

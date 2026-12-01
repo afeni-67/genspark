@@ -34,6 +34,8 @@ import {
   probeJournal,
   refillWorkspaceCredits,
   startJournalExtraction,
+  loginWorkspaceUser,
+  registerWorkspaceUser,
 } from "@/lib/genspark/fns";
 import {
   SAMPLE_SOURCE,
@@ -119,7 +121,20 @@ export function GensparkApp() {
   const [accountOpen, setAccountOpen] = useState(false);
   const [upgradeOpen, setUpgradeOpen] = useState(false);
   const [salesOpen, setSalesOpen] = useState(false);
-  const [signedIn, setSignedIn] = useState(true);
+  const [signedIn, setSignedIn] = useState(false);
+  const [authUser, setAuthUser] = useState<{ id: string; email: string; name: string } | null>(null);
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem("genspark-user");
+      if (raw) {
+        const u = JSON.parse(raw) as { id: string; email: string; name: string };
+        if (u?.email) {
+          setAuthUser(u);
+          setSignedIn(true);
+        }
+      }
+    } catch { /* ignore */ }
+  }, []);
   const [state, setState] = useState<WorkspaceState | null>(null);
   const [error, setError] = useState("");
   const [draft, setDraft] = useState("");
@@ -139,7 +154,6 @@ export function GensparkApp() {
   useEffect(() => {
     const saved = localStorage.getItem("genspark-theme");
     if (saved === "light" || saved === "dark") setTheme(saved);
-    if (localStorage.getItem("genspark-signed-in") === "0") setSignedIn(false);
   }, []);
 
   useEffect(() => {
@@ -303,23 +317,13 @@ export function GensparkApp() {
 
   if (!signedIn) {
     return (
-      <main className="grid min-h-dvh place-items-center bg-bg px-6 text-fg">
-        <div className="w-full max-w-sm rounded-3xl border border-line bg-menu p-6 text-center shadow-2xl">
-          <Mark />
-          <h1 className="mt-4 text-xl font-semibold">Genspark AI Workspace</h1>
-          <p className="mt-2 text-sm text-muted">Signed out of Afeni Tobi’s workspace.</p>
-          <button
-            type="button"
-            className="mt-5 h-11 w-full rounded-full bg-fg text-sm font-medium text-bg"
-            onClick={() => {
-              setSignedIn(true);
-              localStorage.setItem("genspark-signed-in", "1");
-            }}
-          >
-            Continue as Afeni Tobi
-          </button>
-        </div>
-      </main>
+      <AuthScreen
+        onAuthed={(user) => {
+          setAuthUser(user);
+          setSignedIn(true);
+          localStorage.setItem("genspark-user", JSON.stringify(user));
+        }}
+      />
     );
   }
 
@@ -537,6 +541,8 @@ export function GensparkApp() {
           onTheme={toggleTheme}
           onSignOut={() => {
             setSignedIn(false);
+            setAuthUser(null);
+            localStorage.removeItem("genspark-user");
             localStorage.setItem("genspark-signed-in", "0");
             setAccountOpen(false);
           }}
@@ -1592,6 +1598,117 @@ function UpgradeModal({ credits, onClose, onRefill }: { credits: number; onClose
   );
 }
 
+
+
+
+function AuthScreen({ onAuthed }: { onAuthed: (user: { id: string; email: string; name: string }) => void }) {
+  const [mode, setMode] = useState<"login" | "signup">("login");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [name, setName] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  async function submit(e: React.FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setError("");
+    try {
+      if (mode === "signup") {
+        const user = await registerWorkspaceUser({
+          data: { email: email.trim(), password, name: name.trim() || email.split("@")[0] || "User" },
+        });
+        onAuthed(user);
+      } else {
+        const user = await loginWorkspaceUser({ data: { email: email.trim(), password } });
+        onAuthed(user);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Authentication failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <main className="grid min-h-dvh place-items-center bg-bg px-6 text-fg">
+      <div className="w-full max-w-md rounded-3xl border border-line bg-menu p-6 shadow-2xl">
+        <div className="text-center">
+          <Mark />
+          <h1 className="mt-4 text-xl font-semibold">Genspark AI Workspace</h1>
+          <p className="mt-1 text-sm text-muted">
+            {mode === "login" ? "Sign in to your account" : "Create a free account"}
+          </p>
+        </div>
+
+        <div className="mt-5 grid grid-cols-2 gap-1 rounded-full bg-surface-2 p-1">
+          <button
+            type="button"
+            onClick={() => { setMode("login"); setError(""); }}
+            className={`h-9 rounded-full text-sm font-medium ${mode === "login" ? "bg-fg text-bg" : "text-muted"}`}
+          >
+            Log in
+          </button>
+          <button
+            type="button"
+            onClick={() => { setMode("signup"); setError(""); }}
+            className={`h-9 rounded-full text-sm font-medium ${mode === "signup" ? "bg-fg text-bg" : "text-muted"}`}
+          >
+            Sign up
+          </button>
+        </div>
+
+        <form onSubmit={(e) => void submit(e)} className="mt-5 space-y-3">
+          {mode === "signup" ? (
+            <div>
+              <label className="text-xs font-medium text-muted">Name</label>
+              <input
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                className="mt-1 h-11 w-full rounded-xl border border-line bg-bg px-3 text-sm outline-none focus:border-indigo"
+                placeholder="Your name"
+                autoComplete="name"
+              />
+            </div>
+          ) : null}
+          <div>
+            <label className="text-xs font-medium text-muted">Email</label>
+            <input
+              type="email"
+              required
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              className="mt-1 h-11 w-full rounded-xl border border-line bg-bg px-3 text-sm outline-none focus:border-indigo"
+              placeholder="you@example.com"
+              autoComplete="email"
+            />
+          </div>
+          <div>
+            <label className="text-xs font-medium text-muted">Password</label>
+            <input
+              type="password"
+              required
+              minLength={6}
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              className="mt-1 h-11 w-full rounded-xl border border-line bg-bg px-3 text-sm outline-none focus:border-indigo"
+              placeholder="At least 6 characters"
+              autoComplete={mode === "signup" ? "new-password" : "current-password"}
+            />
+          </div>
+          {error ? <p className="text-sm text-red-500">{error}</p> : null}
+          <button
+            type="submit"
+            disabled={busy}
+            className="h-11 w-full rounded-full bg-indigo text-sm font-medium text-white disabled:opacity-50"
+          >
+            {busy ? "Please wait…" : mode === "login" ? "Log in" : "Create account"}
+          </button>
+        </form>
+      </div>
+    </main>
+  );
+}
 
 function JournalExtractPage({
   state,

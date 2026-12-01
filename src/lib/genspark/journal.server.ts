@@ -47,6 +47,17 @@ async function fetchText(url: string): Promise<{ html: string; finalUrl: string;
   return { html, finalUrl: res.url || url, status: res.status };
 }
 
+function isChallenge(html: string): boolean {
+  const h = html.slice(0, 4000).toLowerCase();
+  return (
+    h.includes("one moment, please") ||
+    h.includes("just a moment") ||
+    h.includes("cf-browser-verification") ||
+    h.includes("attention required") ||
+    h.includes("_cf_chl")
+  );
+}
+
 function titleOf(html: string): string {
   const m = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
   if (!m) return "";
@@ -255,6 +266,18 @@ export async function probeJournal(rawUrl: string): Promise<JournalProbe> {
     };
   }
 
+  if (isChallenge(html)) {
+    return {
+      url: finalUrl,
+      title: "",
+      platform: "unknown",
+      crawlable: false,
+      reason: "The journal site returned a bot-check page. Wait a moment and try Identify again.",
+      archives: [],
+      issues: [],
+    };
+  }
+
   const title = titleOf(html) || finalUrl;
   const platform = detectPlatform(html, finalUrl);
   const links = extractLinks(html, finalUrl);
@@ -284,29 +307,49 @@ export async function probeJournal(rawUrl: string): Promise<JournalProbe> {
     issues = dedupeIssues([...issues, ...fromLinks]);
   }
 
-  // OJS archive is the source of truth for issue lists
+  // OJS archive is the source of truth — walk archive, archive/2, archive/3…
   const ojsArchive = links.find((l) => /\/issue\/archive/i.test(l.href));
-  if (ojsArchive || /\/issue\/view\//i.test(html)) {
-    const archUrl = ojsArchive?.href || abs(finalUrl, "issue/archive");
-    try {
-      const arch = await fetchText(archUrl);
-      const archLinks = extractLinks(arch.html, arch.finalUrl);
-      const ojsIssues = dedupeIssues(
-        archLinks
-          .map((l, i) => issueFromLink(l, i + 500))
-          .filter((x): x is JournalIssue => Boolean(x) && /\/issue\/view\//i.test(x!.url)),
-      );
-      issues = dedupeIssues([...ojsIssues, ...issues]);
-      if (ojsIssues.length) {
+  if (ojsArchive || /\/issue\/view\//i.test(html) || /pkp|open journal systems/i.test(html)) {
+    const archBase = (ojsArchive?.href || abs(finalUrl, "issue/archive")).replace(/\/+$/, "");
+    const allOjs: JournalIssue[] = [];
+    for (let page = 1; page <= 25; page++) {
+      const archUrl = page === 1 ? archBase : `${archBase}/${page}`;
+      try {
+        const arch = await fetchText(archUrl);
+        if (isChallenge(arch.html) || arch.status >= 400) break;
+        const archLinks = extractLinks(arch.html, arch.finalUrl);
+        const pageIssues = dedupeIssues(
+          archLinks
+            .map((l, i) => issueFromLink(l, i + page * 500))
+            .filter((x): x is JournalIssue => Boolean(x) && /\/issue\/view\//i.test(x!.url)),
+        );
+        if (!pageIssues.length) break;
+        const before = allOjs.length;
+        for (const iss of pageIssues) {
+          if (!allOjs.some((x) => x.url === iss.url)) allOjs.push(iss);
+        }
+        if (allOjs.length === before) break; // no new issues
+      } catch {
+        break;
+      }
+    }
+    issues = dedupeIssues([...allOjs, ...issues]);
+    if (allOjs.length) {
+      // Group by year for the left panel (Archive 2026, Archive 2025, …)
+      const byYear = new Map<string, JournalIssue[]>();
+      for (const iss of allOjs) {
+        const y = iss.year || "Unknown";
+        if (!byYear.has(y)) byYear.set(y, []);
+        byYear.get(y)!.push(iss);
+      }
+      for (const [year, list] of [...byYear.entries()].sort((a, b) => Number(b[0]) - Number(a[0]))) {
         archives.push({
-          id: "ojs-archive",
-          title: titleOf(arch.html) || "Archives",
-          url: arch.finalUrl,
-          issues: ojsIssues,
+          id: `ojs-${year}`,
+          title: `Archive ${year}`,
+          url: archBase,
+          issues: list,
         });
       }
-    } catch {
-      /* ignore */
     }
   }
 
@@ -332,7 +375,7 @@ export async function probeJournal(rawUrl: string): Promise<JournalProbe> {
     }
   }
 
-  issues = issues.slice(0, 200);
+  issues = issues.slice(0, 500);
   const archives = groupByYear(issues);
 
   const paywalled =
