@@ -296,7 +296,7 @@ export async function extractSource(input: {
 
   return {
     hits: [...hits.values()].sort((a, b) => b.confidence - a.confidence || a.email.localeCompare(b.email)),
-    pdfs: [...pdfs].slice(0, 40),
+    pdfs: [...pdfs],
     pages,
     title,
   };

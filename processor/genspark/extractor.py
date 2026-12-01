@@ -180,7 +180,7 @@ def _pdf_text(data: bytes) -> str:
     except Exception:
         return ""
     parts = []
-    for page in reader.pages[:6]:
+    for page in reader.pages[:40]:
         try:
             parts.append(page.extract_text() or "")
         except Exception:
@@ -231,7 +231,7 @@ def extract_source(text: str = "", url: str = "", mode: str = "emails-only") -> 
             pdfs = list(dict.fromkeys(pdfs))
 
             # 3) Download paper PDFs and extract text (authors live here)
-            for pdf in pdfs[:24]:
+            for pdf in pdfs:
                 try:
                     pdata, _ = _fetch(pdf)
                     blobs.append((pdf, _pdf_text(pdata)))
@@ -256,7 +256,7 @@ def extract_source(text: str = "", url: str = "", mode: str = "emails-only") -> 
     ordered = sorted(hits.values(), key=lambda hit: (-hit["confidence"], hit["email"]))
     return {
         "hits": ordered,
-        "pdfs": list(dict.fromkeys(pdfs))[:40],
+        "pdfs": list(dict.fromkeys(pdfs)),
         "pages": pages,
         "title": title,
     }
