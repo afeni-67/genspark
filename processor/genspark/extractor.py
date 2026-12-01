@@ -188,6 +188,78 @@ def _pdf_text(data: bytes) -> str:
     return "\n".join(parts)
 
 
+
+def _issue_pdf_urls(start_url: str, html: str) -> list[str]:
+    """Collect every paper PDF on an issue page, following pg=/page= pagination."""
+    found: list[str] = []
+    seen_pages: set[str] = set()
+    queue = [start_url]
+    pages_html = {start_url: html}
+
+    def pdfs_in(blob: str, base: str) -> list[str]:
+        out: list[str] = []
+        soup = BeautifulSoup(blob, "html.parser")
+        for anchor in soup.find_all("a", href=True):
+            href = urljoin(base, anchor["href"]).split("#")[0]
+            if not _public(href):
+                continue
+            path = href.lower().split("?")[0]
+            if path.endswith(".pdf") or "/issues/files/" in path or "citation_pdf_url" in href:
+                out.append(href)
+        for m in re.finditer(r"https?://[^\s<>"']+\.pdf", blob, re.I):
+            href = m.group(0).rstrip(").,;")
+            if _public(href):
+                out.append(href)
+        return out
+
+    def page_links(blob: str, base: str) -> list[str]:
+        links: list[str] = []
+        # ?pg=2 / &pg=2 / page=2 / paged=2
+        for m in re.finditer(r"""(?:href=["'])([^"']*(?:[?&](?:pg|page|paged)=\d+)[^"']*)["']""", blob, re.I):
+            href = urljoin(base, m.group(1).replace("&amp;", "&")).split("#")[0]
+            if _public(href):
+                links.append(href)
+        for m in re.finditer(r"""[?&]((?:pg|page|paged)=\d+)""", blob, re.I):
+            # build from start_url
+            from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
+            u = urlparse(base)
+            q = parse_qs(u.query)
+            key, val = m.group(1).split("=", 1)
+            q[key] = [val]
+            # drop other page keys
+            for k in list(q):
+                if k.lower() in {"pg", "page", "paged"} and k != key:
+                    q.pop(k, None)
+            new_q = urlencode({k: v[0] for k, v in q.items()})
+            links.append(urlunparse((u.scheme, u.netloc, u.path, u.params, new_q, "")))
+        return list(dict.fromkeys(links))
+
+    while queue and len(seen_pages) < 30:
+        page_url = queue.pop(0)
+        key = page_url.replace("http://", "https://").rstrip("/").lower()
+        if key in seen_pages:
+            continue
+        seen_pages.add(key)
+        if page_url in pages_html:
+            blob = pages_html[page_url]
+        else:
+            try:
+                data, ctype = _fetch(page_url)
+            except Exception:
+                continue
+            if data[:4] == b"%PDF" or "pdf" in (ctype or "").lower():
+                found.append(page_url)
+                continue
+            blob = data.decode("utf-8", "ignore")
+        found.extend(pdfs_in(blob, page_url))
+        for link in page_links(blob, page_url):
+            k2 = link.replace("http://", "https://").rstrip("/").lower()
+            if k2 not in seen_pages:
+                queue.append(link)
+
+    return list(dict.fromkeys(found))
+
+
 def extract_source(text: str = "", url: str = "", mode: str = "emails-only") -> dict:
     """Prefer paper PDFs. HTML body is secondary so editorial-board pages do not dominate."""
     blobs: list[tuple[str, str]] = []
@@ -213,24 +285,10 @@ def extract_source(text: str = "", url: str = "", mode: str = "emails-only") -> 
                 title = soup.title.string.strip()[:180]
             host = urlparse(url).netloc
 
-            # 1) Collect every paper PDF linked from the issue page first
-            for anchor in soup.find_all("a", href=True):
-                href = urljoin(url, anchor["href"]).split("#")[0]
-                if not _public(href):
-                    continue
-                path = href.lower().split("?")[0]
-                if path.endswith(".pdf") or "/issues/files/" in path or "citation_pdf_url" in href:
-                    pdfs.append(href)
+            # 1) Every paper PDF on this issue, including pg=/page= pagination
+            pdfs = _issue_pdf_urls(url, html)
 
-            # 2) Also catch bare .pdf URLs in the raw HTML (some themes omit proper anchors)
-            for m in re.finditer(r"https?://[^\s<>\"\']+\.pdf", html, re.I):
-                href = m.group(0).rstrip(").,;")
-                if _public(href):
-                    pdfs.append(href)
-
-            pdfs = list(dict.fromkeys(pdfs))
-
-            # 3) Download paper PDFs and extract text (authors live here)
+            # 2) Download paper PDFs and extract text (authors live here)
             for pdf in pdfs:
                 try:
                     pdata, _ = _fetch(pdf)
