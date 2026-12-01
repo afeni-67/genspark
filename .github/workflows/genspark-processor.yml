@@ -63,6 +63,8 @@ jobs:
           MONGODB_URI: ${{ secrets.MONGODB_URI }}
           MONGODB_DB: ${{ secrets.MONGODB_DB }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_API_KEYS: ${{ secrets.GEMINI_API_KEYS }}
+          GEMINI_MODEL: ${{ secrets.GEMINI_MODEL }}
           GEMINI_CLI_TRUST_WORKSPACE: "true"
           GITHUB_RUN_ID: ${{ github.run_id }}
           MAX_HOURS: "5.75"

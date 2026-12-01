@@ -10,6 +10,13 @@ import {
   snapshot,
 } from "./store.server";
 import { loginUser, registerUser } from "./auth-simple.server";
+import {
+  addGeminiKey,
+  listGeminiKeysPublic,
+  listGeminiModels,
+  removeGeminiKey,
+  setGeminiKeyEnabled,
+} from "./gemini-keys.server";
 
 export const getWorkspace = createServerFn({ method: "GET" }).handler(async () => snapshot());
 
@@ -92,3 +99,24 @@ export const loginWorkspaceUser = createServerFn({ method: "POST" })
       .parse(input),
   )
   .handler(async ({ data }) => loginUser(data));
+
+
+export const getGeminiModels = createServerFn({ method: "GET" }).handler(async () => listGeminiModels());
+
+export const getGeminiKeys = createServerFn({ method: "GET" }).handler(async () => listGeminiKeysPublic());
+
+export const addWorkspaceGeminiKey = createServerFn({ method: "POST" })
+  .validator((input: unknown) =>
+    z.object({ key: z.string().min(20).max(200), label: z.string().max(60).optional() }).parse(input),
+  )
+  .handler(async ({ data }) => addGeminiKey(data));
+
+export const removeWorkspaceGeminiKey = createServerFn({ method: "POST" })
+  .validator((input: unknown) => z.object({ id: z.string().min(4).max(40) }).parse(input))
+  .handler(async ({ data }) => removeGeminiKey(data.id));
+
+export const toggleWorkspaceGeminiKey = createServerFn({ method: "POST" })
+  .validator((input: unknown) =>
+    z.object({ id: z.string().min(4).max(40), enabled: z.boolean() }).parse(input),
+  )
+  .handler(async ({ data }) => setGeminiKeyEnabled(data.id, data.enabled));

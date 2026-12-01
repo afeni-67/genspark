@@ -36,6 +36,11 @@ import {
   startJournalExtraction,
   loginWorkspaceUser,
   registerWorkspaceUser,
+  getGeminiKeys,
+  getGeminiModels,
+  addWorkspaceGeminiKey,
+  removeWorkspaceGeminiKey,
+  toggleWorkspaceGeminiKey,
 } from "@/lib/genspark/fns";
 import {
   SAMPLE_SOURCE,
@@ -188,8 +193,8 @@ export function GensparkApp() {
 
   const myJobs = useMemo(() => {
     const jobs = state?.jobs ?? [];
-    if (!authUser?.id) return jobs.filter((j) => !j.ownerId);
-    return jobs.filter((j) => j.ownerId === authUser.id);
+    if (!authUser?.id) return [];
+    return jobs.filter((j) => !j.ownerId || j.ownerId === authUser.id);
   }, [state, authUser?.id]);
   const openJob = useMemo(() => myJobs[0] ?? null, [myJobs]);
 
@@ -216,7 +221,7 @@ export function GensparkApp() {
     setBusy(true);
     setError("");
     try {
-      const result = await enqueueWorkspaceJob({ data: input });
+      const result = await enqueueWorkspaceJob({ data: { ...input, ownerId: authUser?.id } });
       setTitle(input.title);
       return result.note;
     } catch (err) {
@@ -1289,6 +1294,35 @@ function SettingsPanel({ state, theme, onTheme, onBack }: { state: WorkspaceStat
   const [mongoUri, setMongoUri] = useState("");
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
+  const [geminiKeys, setGeminiKeys] = useState<
+    {
+      id: string;
+      label: string;
+      tail: string;
+      enabled: boolean;
+      totalTokens: number;
+      models: { id: string; name: string; dailyTokenLimit: number; usedToday: number; callsToday: number; remaining: number }[];
+    }[]
+  >([]);
+  const [geminiModels, setGeminiModels] = useState<{ id: string; name: string; dailyTokenLimit: number; contextWindow: number }[]>([]);
+  const [newKey, setNewKey] = useState("");
+  const [newKeyLabel, setNewKeyLabel] = useState("");
+  const [keyNote, setKeyNote] = useState("");
+  const [keyBusy, setKeyBusy] = useState(false);
+
+  async function refreshGemini() {
+    try {
+      const [keys, models] = await Promise.all([getGeminiKeys(), getGeminiModels()]);
+      setGeminiKeys(keys as typeof geminiKeys);
+      setGeminiModels(models as typeof geminiModels);
+    } catch {
+      /* ignore until deploy */
+    }
+  }
+
+  useEffect(() => {
+    void refreshGemini();
+  }, []);
   const due = relay?.nextLaunchAt ? new Date(relay.nextLaunchAt).getTime() : 0;
   const left = useCountdown(due || Date.now());
 
@@ -1319,6 +1353,122 @@ function SettingsPanel({ state, theme, onTheme, onBack }: { state: WorkspaceStat
       <div className="mx-auto flex w-full max-w-2xl flex-col gap-5">
         <div className="flex items-center justify-between">
           <h1 className="text-2xl font-semibold">Settings</h1>
+
+          <section className="mt-6 rounded-3xl border border-line bg-surface p-4">
+            <h2 className="text-sm font-semibold">Gemini API keys · multi-key rotation</h2>
+            <p className="mt-1 text-xs text-muted">
+              Add multiple keys. The agent rotates to the key with the most remaining daily tokens for the selected model.
+              Usage is tracked per key × model.
+            </p>
+            <div className="mt-3 flex flex-col gap-2 sm:flex-row">
+              <input
+                type="password"
+                value={newKey}
+                onChange={(e) => setNewKey(e.target.value)}
+                placeholder="AIza… API key"
+                className="h-11 flex-1 rounded-xl border border-line bg-bg px-3 text-sm outline-none"
+              />
+              <input
+                value={newKeyLabel}
+                onChange={(e) => setNewKeyLabel(e.target.value)}
+                placeholder="Label (optional)"
+                className="h-11 w-full rounded-xl border border-line bg-bg px-3 text-sm outline-none sm:w-40"
+              />
+              <button
+                type="button"
+                disabled={keyBusy || newKey.trim().length < 20}
+                onClick={() => {
+                  void (async () => {
+                    setKeyBusy(true);
+                    setKeyNote("");
+                    try {
+                      await addWorkspaceGeminiKey({ data: { key: newKey.trim(), label: newKeyLabel.trim() || undefined } });
+                      setNewKey("");
+                      setNewKeyLabel("");
+                      setKeyNote("Key added.");
+                      await refreshGemini();
+                    } catch (err) {
+                      setKeyNote(err instanceof Error ? err.message : "Could not add key");
+                    } finally {
+                      setKeyBusy(false);
+                    }
+                  })();
+                }}
+                className="h-11 rounded-full bg-fg px-4 text-sm font-medium text-bg disabled:opacity-40"
+              >
+                {keyBusy ? "Saving…" : "Add key"}
+              </button>
+            </div>
+            {keyNote ? <p className="mt-2 text-xs text-muted">{keyNote}</p> : null}
+
+            <div className="mt-4 space-y-3">
+              {geminiKeys.length === 0 ? (
+                <p className="text-sm text-muted">No keys yet. Add at least one Gemini API key.</p>
+              ) : (
+                geminiKeys.map((k) => (
+                  <div key={k.id} className="rounded-2xl border border-line bg-bg p-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <p className="text-sm font-medium">{k.label} <span className="text-muted">({k.tail})</span></p>
+                        <p className="text-xs text-muted">{k.totalTokens.toLocaleString()} tokens tracked · {k.enabled ? "enabled" : "disabled"}</p>
+                      </div>
+                      <div className="flex gap-2">
+                        <button
+                          type="button"
+                          className="rounded-full border border-line px-3 py-1 text-xs"
+                          onClick={() => {
+                            void (async () => {
+                              await toggleWorkspaceGeminiKey({ data: { id: k.id, enabled: !k.enabled } });
+                              await refreshGemini();
+                            })();
+                          }}
+                        >
+                          {k.enabled ? "Disable" : "Enable"}
+                        </button>
+                        <button
+                          type="button"
+                          className="rounded-full border border-line px-3 py-1 text-xs text-red-500"
+                          onClick={() => {
+                            void (async () => {
+                              await removeWorkspaceGeminiKey({ data: { id: k.id } });
+                              await refreshGemini();
+                            })();
+                          }}
+                        >
+                          Remove
+                        </button>
+                      </div>
+                    </div>
+                    <ul className="mt-2 grid gap-1 sm:grid-cols-2">
+                      {k.models.map((m) => (
+                        <li key={m.id} className="rounded-xl bg-surface-2 px-2 py-1.5 text-[11px]">
+                          <span className="font-medium">{m.name}</span>
+                          <span className="mt-0.5 block text-muted">
+                            {m.usedToday.toLocaleString()} / {m.dailyTokenLimit.toLocaleString()} tokens today · {m.callsToday} calls · {m.remaining.toLocaleString()} left
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                ))
+              )}
+            </div>
+
+            <div className="mt-4">
+              <h3 className="text-xs font-semibold uppercase tracking-wide text-muted">Available Gemini models</h3>
+              <ul className="mt-2 grid gap-1 sm:grid-cols-2">
+                {(geminiModels.length ? geminiModels : [
+                  { id: "gemini-2.5-flash", name: "Gemini 2.5 Flash", dailyTokenLimit: 2000000, contextWindow: 1048576 },
+                  { id: "gemini-2.5-pro", name: "Gemini 2.5 Pro", dailyTokenLimit: 1000000, contextWindow: 1048576 },
+                ]).map((m) => (
+                  <li key={m.id} className="rounded-xl border border-line px-3 py-2 text-xs">
+                    <span className="font-medium">{m.name}</span>
+                    <span className="mt-0.5 block text-muted">{m.id} · ctx {(m.contextWindow / 1000).toFixed(0)}k · soft cap {m.dailyTokenLimit.toLocaleString()} tok/day</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </section>
           <button type="button" onClick={onBack} className="text-sm text-muted">
             Back
           </button>

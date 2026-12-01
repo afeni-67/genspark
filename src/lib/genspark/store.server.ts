@@ -840,6 +840,7 @@ export async function enqueueJournalIssues(input: {
   journalUrl: string;
   issues: { title: string; url: string }[];
   extractMode: ExtractMode;
+  ownerId?: string;
 }): Promise<{ jobs: Job[]; note: string }> {
   ensureLoop();
   const issues = input.issues.slice(0, 40);
@@ -869,6 +870,7 @@ export async function enqueueJournalIssues(input: {
       sourceUrl: issue.url,
       sourceText: "",
       extractMode: input.extractMode,
+      ownerId: input.ownerId,
     });
     created.push(job);
   }
