@@ -138,6 +138,20 @@ function volumeIssuesFromHtml(html: string, base: string): JournalIssue[] {
 function issueFromLink(link: { href: string; text: string }, index: number): JournalIssue | null {
   const href = link.href;
   const text = link.text || href;
+  // OJS: /issue/view/123 with "Vol. 11 No. 4 (2026)"
+  if (/\/issue\/view\/\d+/i.test(href)) {
+    const vol = text.match(/\bVol\.?\s*(\d+)/i)?.[1];
+    const num = text.match(/\bNo\.?\s*([\dA-Za-z]+)/i)?.[1];
+    const year = text.match(/\b(19|20)\d{2}\b/)?.[0];
+    return {
+      id: `ojs-${Math.abs(hashStr(href)).toString(36)}`,
+      title: text.slice(0, 160) || `Issue ${index + 1}`,
+      url: href.split("?")[0]!.split("#")[0]!,
+      volume: vol,
+      number: num,
+      year,
+    };
+  }
   if (/[?&]volume=/i.test(href)) {
     const vm = href.match(/[?&]volume=([^&]+)/i);
     const raw = decodeURIComponent(vm?.[1] || "").replace(/~/g, " ");
@@ -268,6 +282,32 @@ export async function probeJournal(rawUrl: string): Promise<JournalProbe> {
         .filter((x): x is JournalIssue => Boolean(x)),
     );
     issues = dedupeIssues([...issues, ...fromLinks]);
+  }
+
+  // OJS archive is the source of truth for issue lists
+  const ojsArchive = links.find((l) => /\/issue\/archive/i.test(l.href));
+  if (ojsArchive || /\/issue\/view\//i.test(html)) {
+    const archUrl = ojsArchive?.href || abs(finalUrl, "issue/archive");
+    try {
+      const arch = await fetchText(archUrl);
+      const archLinks = extractLinks(arch.html, arch.finalUrl);
+      const ojsIssues = dedupeIssues(
+        archLinks
+          .map((l, i) => issueFromLink(l, i + 500))
+          .filter((x): x is JournalIssue => Boolean(x) && /\/issue\/view\//i.test(x!.url)),
+      );
+      issues = dedupeIssues([...ojsIssues, ...issues]);
+      if (ojsIssues.length) {
+        archives.push({
+          id: "ojs-archive",
+          title: titleOf(arch.html) || "Archives",
+          url: arch.finalUrl,
+          issues: ojsIssues,
+        });
+      }
+    } catch {
+      /* ignore */
+    }
   }
 
   // Classic archive pages

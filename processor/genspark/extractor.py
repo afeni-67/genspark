@@ -9,6 +9,7 @@ import io
 import re
 from html import unescape
 from typing import Iterable
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urljoin, urlparse
 
 import requests
@@ -285,21 +286,110 @@ def extract_source(text: str = "", url: str = "", mode: str = "emails-only") -> 
                 title = soup.title.string.strip()[:180]
             host = urlparse(url).netloc
 
-            # 1) Every paper PDF on this issue, including pg=/page= pagination
+            # 1) Direct PDFs on the issue page (WordPress journals, some OJS galleys)
             pdfs = _issue_pdf_urls(url, html)
 
-            # 2) Download paper PDFs and extract text (authors live here)
-            for pdf in pdfs:
+            # 2) OJS / PKP: issue TOC lists article/view/ID — resolve each article PDF
+            article_ids: list[str] = []
+            for a in soup.find_all("a", href=True):
+                href = urljoin(url, a["href"]).split("#")[0]
+                m = re.search(r"/article/view/(\d+)", href)
+                if m and urlparse(href).netloc == host:
+                    article_ids.append(m.group(1))
+            article_ids = list(dict.fromkeys(article_ids))
+
+            for aid in article_ids[:80]:
+                art_url = urljoin(url, f"../article/view/{aid}")
+                # Prefer absolute journal article URL
                 try:
-                    pdata, _ = _fetch(pdf)
-                    blobs.append((pdf, _pdf_text(pdata)))
-                    pages.append(pdf)
+                    base = f"{urlparse(url).scheme}://{host}"
+                    # recover journal path prefix e.g. /index.php/journal/
+                    prefix_m = re.search(r"(https?://[^/]+/index\.php/[^/]+/)", url)
+                    if prefix_m:
+                        art_url = prefix_m.group(1) + f"article/view/{aid}"
+                    else:
+                        art_url = f"{base}/index.php/journal/article/view/{aid}"
+                except Exception:
+                    pass
+                try:
+                    adata, _ = _fetch(art_url)
                 except Exception:
                     continue
+                if adata[:4] == b"%PDF":
+                    pdfs.append(art_url)
+                    continue
+                ahtml = adata.decode("utf-8", "ignore")
+                pages.append(art_url)
+                # citation_pdf_url meta
+                meta = re.search(
+                    r'citation_pdf_url"\s+content="([^"]+)"', ahtml, re.I
+                )
+                if meta:
+                    pdfs.append(urljoin(art_url, meta.group(1)))
+                # article/download/ID/GALLEY[/FILE]
+                for dm in re.finditer(
+                    r'href=["\']([^"\']*article/download/' + re.escape(aid) + r'[^"\']*)["\']',
+                    ahtml,
+                    re.I,
+                ):
+                    pdfs.append(urljoin(art_url, dm.group(1).replace("&amp;", "&")))
+                for dm in re.finditer(
+                    rf"article/download/{aid}/\d+(?:/\d+)?", ahtml, re.I
+                ):
+                    pdfs.append(urljoin(art_url, dm.group(0)))
+                # fallback: any .pdf on article page except site-wide forms
+                for pm in re.finditer(r'href=["\']([^"\']+\.pdf[^"\']*)["\']', ahtml, re.I):
+                    href = urljoin(art_url, pm.group(1))
+                    if re.search(r"copyright|template|form|guide", href, re.I):
+                        continue
+                    pdfs.append(href)
 
-            # 4) Only if almost no PDF text was recovered, fall back lightly to HTML
-            #    (still skips pure editorial-looking paths when possible)
-            pdf_text_len = sum(len(b[1]) for b in blobs if b[0].lower().endswith(".pdf") or "/issues/files/" in b[0].lower())
+            pdfs = [
+                p
+                for p in dict.fromkeys(pdfs)
+                if not re.search(r"copyright_form|paper_template|author_guide", p, re.I)
+            ]
+
+            # 3) Download paper PDFs in parallel and extract text
+            def _load_pdf(pdf: str) -> tuple[str, str] | None:
+                try:
+                    pdata, ctype = _fetch(pdf)
+                    if pdata[:4] != b"%PDF" and "pdf" not in (ctype or "").lower():
+                        wrap = pdata.decode("utf-8", "ignore")
+                        m = re.search(r'citation_pdf_url"\s+content="([^"]+)"', wrap, re.I)
+                        if m:
+                            pdata, ctype = _fetch(urljoin(pdf, m.group(1)))
+                        else:
+                            m2 = re.search(
+                                r'href=["\']([^"\']*article/download/[^"\']+)["\']',
+                                wrap,
+                                re.I,
+                            )
+                            if m2:
+                                pdata, ctype = _fetch(urljoin(pdf, m2.group(1)))
+                    if pdata[:4] == b"%PDF" or "pdf" in (ctype or "").lower():
+                        return pdf, _pdf_text(pdata)
+                except Exception:
+                    return None
+                return None
+
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                futs = [pool.submit(_load_pdf, pdf) for pdf in pdfs]
+                for fut in as_completed(futs):
+                    item = fut.result()
+                    if item:
+                        pdf, body = item
+                        blobs.append((pdf, body))
+                        pages.append(pdf)
+
+            # 4) Light HTML fallback only if no PDF text recovered
+            pdf_text_len = sum(
+                len(b[1])
+                for b in blobs
+                if ".pdf" in b[0].lower()
+                or "/download/" in b[0].lower()
+                or "/article/" in b[0].lower()
+            )
             if pdf_text_len < 80:
                 path_l = urlparse(url).path.lower()
                 if not re.search(r"editorial|about|board|committee|contact-us", path_l):
