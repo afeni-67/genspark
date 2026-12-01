@@ -165,7 +165,7 @@ export function GensparkApp() {
     let stop = false;
     const pull = async () => {
       try {
-        const next = await getWorkspace({ data: { ownerId: authUser?.id } });
+        const next = await getWorkspace();
         if (!stop) {
           setState(next);
           setError("");
@@ -186,7 +186,12 @@ export function GensparkApp() {
     scroller.current?.scrollTo({ top: scroller.current.scrollHeight, behavior: "smooth" });
   }, [messages, view]);
 
-  const openJob = useMemo(() => state?.jobs[0] ?? null, [state]);
+  const myJobs = useMemo(() => {
+    const jobs = state?.jobs ?? [];
+    if (!authUser?.id) return jobs.filter((j) => !j.ownerId);
+    return jobs.filter((j) => j.ownerId === authUser.id);
+  }, [state, authUser?.id]);
+  const openJob = useMemo(() => myJobs[0] ?? null, [myJobs]);
 
   function toggleTheme() {
     const next = theme === "dark" ? "light" : "dark";
@@ -452,7 +457,9 @@ export function GensparkApp() {
 
         {view === "library" ? (
           <Library
-            state={state}
+            jobs={myJobs}
+            queue={state?.queue}
+            remoteAlive={Boolean(state?.remoteAlive)}
             onOpen={() => setView("chat")}
             onDownload={downloadCsv}
             onCancel={(id) => void cancelWorkspaceJob({ data: { id } })}
@@ -461,9 +468,9 @@ export function GensparkApp() {
 
         {view === "journal" ? (
           <JournalExtractPage
-            state={state}
             onBack={() => setView("home")}
             onOpenLibrary={() => setView("library")}
+            ownerId={authUser?.id}
           />
         ) : null}
 
@@ -1223,23 +1230,26 @@ function JobCard({ job, onDownload, onCancel }: { job: Job; onDownload: () => vo
 }
 
 function Library({
-  state,
+  jobs,
+  queue,
+  remoteAlive,
   onOpen,
   onDownload,
   onCancel,
 }: {
-  state: WorkspaceState | null;
+  jobs: Job[];
+  queue?: string;
+  remoteAlive?: boolean;
   onOpen: () => void;
   onDownload: (job: Job) => void;
   onCancel: (id: string) => void;
 }) {
-  const jobs = state?.jobs ?? [];
   return (
     <div className="min-h-0 flex-1 overflow-y-auto px-4 py-6 pb-24 sm:px-8">
       <div className="mx-auto w-full max-w-3xl">
         <h1 className="text-2xl font-semibold">My Library</h1>
         <p className="mt-1 text-sm text-muted">
-          {state?.queue === "mongodb" ? "MongoDB queue" : "Preview queue"} · {state?.remoteAlive ? "GitHub processor is live" : "Preview processor is listening"}
+          {queue === "mongodb" ? "MongoDB queue" : "Preview queue"} · {remoteAlive ? "GitHub processor is live" : "Preview processor is listening"}
         </p>
         <ul className="mt-5 flex flex-col gap-3">
           {jobs.length === 0 ? <li className="rounded-2xl border border-dashed border-line px-4 py-8 text-sm text-muted">Nothing saved yet. Ask GenMail to extract addresses.</li> : null}
@@ -1711,13 +1721,13 @@ function AuthScreen({ onAuthed }: { onAuthed: (user: { id: string; email: string
 }
 
 function JournalExtractPage({
-  state,
   onBack,
   onOpenLibrary,
+  ownerId,
 }: {
-  state: WorkspaceState | null;
   onBack: () => void;
   onOpenLibrary: () => void;
+  ownerId?: string;
 }) {
   const [url, setUrl] = useState("");
   const [probing, setProbing] = useState(false);
@@ -1740,7 +1750,7 @@ function JournalExtractPage({
     let cancelled = false;
     const tick = async () => {
       try {
-        const snap = await getWorkspace({ data: { ownerId: ownerId || undefined } });
+        const snap = await getWorkspace();
         if (cancelled) return;
         const jobs = (snap.jobs || []).filter((j) => activeJobIds.includes(j.id));
         const merged = new Map<string, EmailHit>();
@@ -1817,7 +1827,14 @@ function JournalExtractPage({
         setError(result.reason || "This journal does not look crawlable.");
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Probe failed");
+      const raw = err instanceof Error ? err.message : "Probe failed";
+      const clean =
+        /<!DOCTYPE|<html|Bad Gateway|502/i.test(raw)
+          ? "Server is restarting or timed out. Wait a few seconds and try Identify again."
+          : raw.length > 280
+            ? raw.slice(0, 280) + "…"
+            : raw;
+      setError(clean);
     } finally {
       setProbing(false);
     }

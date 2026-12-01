@@ -504,13 +504,10 @@ export async function cancelJob(id: string) {
   }
 }
 
-export async function snapshot(ownerId?: string): Promise<WorkspaceState> {
+export async function snapshot(): Promise<WorkspaceState> {
   ensureLoop();
   await mongo();
-  const [credits, allJobs, workers] = await Promise.all([getCredits(), readJobs(), listWorkers()]);
-  const jobs = ownerId
-    ? allJobs.filter((j) => (j.ownerId || "") === ownerId)
-    : allJobs.filter((j) => !j.ownerId); // legacy: only unscoped if no owner asked
+  const [credits, jobs, workers] = await Promise.all([getCredits(), readJobs(), listWorkers()]);
   const preview = workers.find((w) => w.id === PREVIEW_ID) || previewWorker();
   const github = workers.find((w) => w.kind === "github" && fresh(w)) || null;
   return {

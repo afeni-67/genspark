@@ -41,7 +41,7 @@ async function fetchText(url: string): Promise<{ html: string; finalUrl: string;
       "User-Agent": UA,
       Accept: "text/html,application/xhtml+xml,*/*;q=0.8",
     },
-    signal: AbortSignal.timeout(18_000),
+    signal: AbortSignal.timeout(12_000),
   });
   const html = await res.text();
   return { html, finalUrl: res.url || url, status: res.status };
@@ -313,7 +313,7 @@ export async function probeJournal(rawUrl: string): Promise<JournalProbe> {
   if (ojsArchive || /\/issue\/view\//i.test(html) || /pkp|open journal systems/i.test(html)) {
     const archBase = (ojsArchive?.href || abs(finalUrl, "issue/archive")).replace(/\/+$/, "");
     const allOjs: JournalIssue[] = [];
-    for (let page = 1; page <= 25; page++) {
+    for (let page = 1; page <= 8; page++) {
       const archUrl = page === 1 ? archBase : `${archBase}/${page}`;
       try {
         const arch = await fetchText(archUrl);

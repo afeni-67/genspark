@@ -38,7 +38,7 @@ export type Job = {
   resultText: string;
   error: string;
   creditsUsed: number;
-  ownerId: string;
+  ownerId?: string;
 };
 
 export type WorkerBeat = {
