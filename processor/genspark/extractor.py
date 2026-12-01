@@ -223,7 +223,7 @@ def extract_source(text: str = "", url: str = "", mode: str = "emails-only") -> 
                     pdfs.append(href)
 
             # 2) Also catch bare .pdf URLs in the raw HTML (some themes omit proper anchors)
-            for m in re.finditer(r"https?://[^\s"'<>]+\.pdf", html, re.I):
+            for m in re.finditer(r"https?://[^\s'"<>]+\.pdf", html, re.I):
                 href = m.group(0).rstrip(").,;")
                 if _public(href):
                     pdfs.append(href)
