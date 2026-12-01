@@ -206,7 +206,7 @@ def _issue_pdf_urls(start_url: str, html: str) -> list[str]:
             path = href.lower().split("?")[0]
             if path.endswith(".pdf") or "/issues/files/" in path or "citation_pdf_url" in href:
                 out.append(href)
-        for m in re.finditer(r"https?://[^\s<>"']+\.pdf", blob, re.I):
+        for m in re.finditer(r"https?://[^\s<>'\"]+\.pdf", blob, re.I):
             href = m.group(0).rstrip(").,;")
             if _public(href):
                 out.append(href)
