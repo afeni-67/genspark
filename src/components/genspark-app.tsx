@@ -1613,7 +1613,11 @@ function JournalExtractPage({
   const [liveEmails, setLiveEmails] = useState<EmailHit[]>([]);
   const [activeJobIds, setActiveJobIds] = useState<string[]>([]);
 
-  // Poll workspace so the right panel fills with emails as matrix workers finish
+  // Full set known from the queue (may jump); we reveal one-by-one on the right.
+  const knownEmailsRef = useRef<EmailHit[]>([]);
+  const revealTimerRef = useRef<number | null>(null);
+
+  // Poll workspace so new emails from matrix workers enter the known pool
   useEffect(() => {
     if (!activeJobIds.length) return;
     let cancelled = false;
@@ -1629,16 +1633,49 @@ function JournalExtractPage({
             if (!prev || prev.confidence < hit.confidence) merged.set(hit.email, hit);
           }
         }
-        setLiveEmails([...merged.values()].sort((a, b) => b.confidence - a.confidence || a.email.localeCompare(b.email)));
+        const sorted = [...merged.values()].sort(
+          (a, b) => b.confidence - a.confidence || a.email.localeCompare(b.email),
+        );
+        knownEmailsRef.current = sorted;
       } catch {
         /* ignore */
       }
     };
     void tick();
-    const id = window.setInterval(() => void tick(), 2500);
+    const id = window.setInterval(() => void tick(), 2000);
     return () => {
       cancelled = true;
       window.clearInterval(id);
+    };
+  }, [activeJobIds]);
+
+  // Reveal emails one-by-one (fast ChatGPT-style stream), not in big chunks
+  useEffect(() => {
+    if (!activeJobIds.length && knownEmailsRef.current.length === 0) return;
+
+    const pump = () => {
+      const known = knownEmailsRef.current;
+      setLiveEmails((prev) => {
+        if (prev.length >= known.length) return prev;
+        // Append the next single address
+        const next = known[prev.length];
+        if (!next) return prev;
+        // Avoid dup if sort order shifted
+        if (prev.some((e) => e.email === next.email)) {
+          // skip ahead to first not-yet-shown
+          const shown = new Set(prev.map((e) => e.email));
+          const missing = known.find((e) => !shown.has(e.email));
+          if (!missing) return prev;
+          return [...prev, missing];
+        }
+        return [...prev, next];
+      });
+    };
+
+    // ~12–18 items/sec feel snappy like a stream
+    revealTimerRef.current = window.setInterval(pump, 55);
+    return () => {
+      if (revealTimerRef.current) window.clearInterval(revealTimerRef.current);
     };
   }, [activeJobIds]);
 
@@ -1655,6 +1692,7 @@ function JournalExtractPage({
     setNote("");
     setLiveEmails([]);
     setActiveJobIds([]);
+    knownEmailsRef.current = [];
     try {
       const result = await probeJournal({ data: { url: trimmed } });
       setProbe(result);
@@ -1675,7 +1713,11 @@ function JournalExtractPage({
   function selectAllIssues() {
     if (!probe) return;
     const next: Record<string, boolean> = {};
+    // Every issue across every archive + flat list
     for (const iss of probe.issues) next[iss.id] = true;
+    for (const arch of probe.archives) {
+      for (const iss of arch.issues) next[iss.id] = true;
+    }
     setSelected(next);
   }
 
@@ -1703,6 +1745,8 @@ function JournalExtractPage({
         },
       });
       setNote(result.note);
+      setLiveEmails([]);
+      knownEmailsRef.current = [];
       setActiveJobIds(result.jobs.map((j) => j.id));
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not queue extraction");
@@ -1798,8 +1842,8 @@ function JournalExtractPage({
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <h3 className="text-sm font-semibold">Archive × Issue</h3>
                     <div className="flex gap-2">
-                      <button type="button" onClick={selectAllIssues} className="rounded-lg border border-line px-2.5 py-1 text-xs">
-                        Select all
+                      <button type="button" onClick={selectAllIssues} className="rounded-lg border border-line px-2.5 py-1 text-xs font-medium">
+                        Select all issues
                       </button>
                       <button type="button" onClick={clearSelection} className="rounded-lg border border-line px-2.5 py-1 text-xs">
                         Clear
@@ -1890,7 +1934,7 @@ function JournalExtractPage({
                 {liveEmails.length
                   ? `${liveEmails.length} unique from paper PDFs`
                   : activeJobIds.length
-                    ? "Workers running — results appear here"
+                    ? "Workers running — streaming addresses…"
                     : "Results show here after extraction starts"}
               </p>
             </div>
@@ -1902,16 +1946,23 @@ function JournalExtractPage({
           </div>
           <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3">
             {liveEmails.length ? (
-              <ul className="space-y-2">
-                {liveEmails.map((hit) => (
-                  <li key={hit.email} className="rounded-xl border border-line bg-menu px-3 py-2">
+              <ul className="space-y-1.5">
+                {liveEmails.map((hit, index) => (
+                  <li
+                    key={hit.email}
+                    className="animate-in fade-in slide-in-from-bottom-1 rounded-xl border border-line bg-menu px-3 py-2 duration-200"
+                  >
                     <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <p className="truncate font-mono text-sm font-medium">{hit.email}</p>
-                        <p className="mt-0.5 text-xs text-muted">
-                          {[hit.name, hit.role].filter(Boolean).join(" · ") || "author"}
-                          {hit.source ? ` · ${hit.source.replace(/^https?:\/\//, "").slice(0, 48)}` : ""}
-                        </p>
+                      <div className="flex min-w-0 items-start gap-2">
+                        <span className="mt-0.5 w-6 shrink-0 text-right font-mono text-[11px] text-muted">
+                          {index + 1}
+                        </span>
+                        <div className="min-w-0">
+                          <p className="truncate font-mono text-sm font-medium">{hit.email}</p>
+                          <p className="mt-0.5 text-xs text-muted">
+                            {[hit.name, hit.role].filter(Boolean).join(" · ") || "author"}
+                          </p>
+                        </div>
                       </div>
                       <span className="shrink-0 rounded-full bg-surface-2 px-2 py-0.5 text-[10px] text-muted">
                         {Math.round(hit.confidence * 100)}%
