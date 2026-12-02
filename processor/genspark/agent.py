@@ -39,7 +39,10 @@ def run_gemini(prompt: str, workspace: Path, model: str | None = None) -> str:
     if not keys or not binary:
         return _draft(prompt)
     workspace.mkdir(parents=True, exist_ok=True)
-    model = model or os.environ.get("GEMINI_MODEL") or "gemini-2.5-flash"
+    if model is None:
+        import re
+        m = re.search(r"\[model:([a-z0-9._-]+)\]", prompt or "", re.I)
+        model = (m.group(1) if m else None) or os.environ.get("GEMINI_MODEL") or "gemini-2.5-flash"
     last_err = ""
     for idx, key in enumerate(keys):
         env = os.environ.copy()
