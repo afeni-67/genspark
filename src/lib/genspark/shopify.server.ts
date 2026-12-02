@@ -202,9 +202,29 @@ async function fetchPage(url: string): Promise<string> {
   throw new Error(lastErr);
 }
 
+function stripPopups(html: string): string {
+  const keywords = [
+    "cookie", "consent", "gdpr", "newsletter", "popup", "pop-up", "modal",
+    "overlay", "campaign", "promo", "discount", "klaviyo", "privy", "optin",
+    "subscribe", "exit-intent", "age-gate", "announcement", "wisepops",
+  ];
+  // Lightweight tag strip via regex (no DOM on server edge)
+  let out = html;
+  for (const k of keywords) {
+    const re = new RegExp(
+      `<[^>]+(?:id|class)=["'][^"']*${k}[^"']*["'][^>]*>[\\s\\S]*?<\\/[^>]+>`,
+      "gi",
+    );
+    out = out.replace(re, " ");
+  }
+  out = out.replace(/<script[\\s\\S]*?<\\/script>/gi, " ");
+  out = out.replace(/<style[\\s\\S]*?<\\/style>/gi, " ");
+  return out;
+}
+
 function emailsFromHtml(html: string, source: string, country: string): EmailHit[] {
   const found = new Map<string, EmailHit>();
-  const cleaned = html
+  const cleaned = stripPopups(html)
     .replace(/[a-zA-Z0-9._%+\-]+\s*\[\s*at\s*\]\s*[a-zA-Z0-9.\-]+\s*\[\s*dot\s*\]\s*[a-zA-Z]{2,}/gi, (m) =>
       m.replace(/\s*\[\s*at\s*\]\s*/i, "@").replace(/\s*\[\s*dot\s*\]\s*/gi, "."),
     )
@@ -236,7 +256,20 @@ function emailsFromHtml(html: string, source: string, country: string): EmailHit
 }
 
 /** Paths commonly exposing contact emails on Shopify stores */
-const EXTRA_PATHS = ["/", "/pages/contact", "/pages/contact-us", "/pages/about", "/pages/about-us", "/contact", "/policies/contact-information"];
+const CONTACT_PATHS = [
+  "/pages/contact",
+  "/pages/contact-us",
+  "/contact",
+  "/pages/support",
+  "/pages/customer-service",
+  "/pages/about",
+  "/pages/about-us",
+  "/policies/contact-information",
+  "/pages/help",
+  "/policies/privacy-policy",
+];
+const HOME_PATHS = ["/"];
+const EXTRA_PATHS = [...CONTACT_PATHS, ...HOME_PATHS];
 
 export async function extractShopifyStore(baseUrl: string): Promise<{
   url: string;
@@ -256,7 +289,10 @@ export async function extractShopifyStore(baseUrl: string): Promise<{
   let shopifyLikely = root.hostname.includes("myshopify.com");
   const merged = new Map<string, EmailHit>();
 
-  for (const path of EXTRA_PATHS) {
+  const pathsToTry = [...CONTACT_PATHS];
+  // homepage only as fallback when contact pages yield nothing
+  let usedHome = false;
+  for (const path of pathsToTry) {
     const url = path === "/" ? origin : `${origin}${path}`;
     try {
       const html = await fetchPage(url);

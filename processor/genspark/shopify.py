@@ -13,22 +13,23 @@ UA = (
     "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
 )
 
-# Contact-heavy paths first so we can short-circuit when enough emails found
-PATHS = [
-    "/",
+# Contact / policy first — homepage is last (most promo/cookie modals).
+CONTACT_PATHS = [
     "/pages/contact",
     "/pages/contact-us",
     "/contact",
-    "/pages/about",
-    "/pages/about-us",
     "/pages/support",
     "/pages/customer-service",
-    "/policies/contact-information",
     "/pages/help",
+    "/policies/contact-information",
+    "/pages/about",
+    "/pages/about-us",
     "/pages/faq",
-    "/pages/privacy-policy",
     "/policies/privacy-policy",
+    "/pages/privacy-policy",
 ]
+HOME_PATHS = ["/"]
+PATHS = CONTACT_PATHS + HOME_PATHS
 
 TLD_COUNTRY = {
     "uk": "United Kingdom", "gb": "United Kingdom", "us": "United States",
@@ -152,8 +153,47 @@ def _deobfuscate(html: str) -> str:
     return html
 
 
+
+def strip_popups(html: str) -> str:
+    """Remove cookie banners, newsletter modals, campaign overlays from HTML.
+    These rarely hold store contact emails and add noise / false paths.
+    """
+    try:
+        from bs4 import BeautifulSoup
+    except Exception:
+        return html
+    soup = BeautifulSoup(html, "html.parser")
+    # id/class keywords used by Shopify apps + consent tools
+    keywords = (
+        "cookie", "consent", "gdpr", "privacy-banner", "cc-banner",
+        "newsletter", "popup", "pop-up", "modal", "overlay", "drawer",
+        "campaign", "promo", "promotion", "discount", "klaviyo",
+        "privy", "justuno", "optin", "subscribe", "exit-intent",
+        "age-gate", "announcement-bar", "needsclick", "wisepops",
+        "smile-", "attn-", "pepperjam", "shopify-section-popup",
+    )
+    for tag in list(soup.find_all(True)):
+        try:
+            cid = " ".join(tag.get("id") if isinstance(tag.get("id"), list) else [tag.get("id") or ""]).lower()
+            cls = " ".join(tag.get("class") or []).lower()
+            role = (tag.get("role") or "").lower()
+            aria = (tag.get("aria-label") or "").lower()
+            blob = f"{cid} {cls} {role} {aria}"
+            if any(k in blob for k in keywords):
+                # Keep footer/header shells that might include real contact lines
+                if tag.name in ("footer", "header", "main", "body", "html"):
+                    continue
+                tag.decompose()
+        except Exception:
+            continue
+    # Also drop script/style (not needed for emails)
+    for tag in soup(["script", "style", "noscript", "svg"]):
+        tag.decompose()
+    return str(soup)
+
+
 def _emails_from_html(html: str, source: str, country: str) -> list[dict[str, Any]]:
-    cleaned = _deobfuscate(html)
+    cleaned = _deobfuscate(strip_popups(html))
     found: dict[str, dict[str, Any]] = {}
 
     # mailto + plain emails
@@ -215,22 +255,33 @@ def extract_store(base_url: str) -> dict[str, Any]:
         except Exception:
             return None
 
-    # Parallel page fetches per store (fast)
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        futs = [pool.submit(fetch_path, p) for p in PATHS]
+    def ingest(url: str, html: str) -> None:
+        nonlocal country, shopify
+        if re.search(r"cdn\.shopify\.com|Shopify\.theme|myshopify\.com", html, re.I):
+            shopify = True
+        country = _country_html(html, country)
+        for hit in _emails_from_html(html, url, country):
+            prev = merged.get(hit["email"])
+            if not prev or prev["confidence"] < hit["confidence"]:
+                hit["country"] = country
+                merged[hit["email"]] = hit
+
+    # 1) Contact / about / policy pages first (few promo popups vs homepage)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futs = [pool.submit(fetch_path, p) for p in CONTACT_PATHS]
         for fut in as_completed(futs):
             item = fut.result()
-            if not item:
-                continue
-            url, html = item
-            if re.search(r"cdn\.shopify\.com|Shopify\.theme|myshopify\.com", html, re.I):
-                shopify = True
-            country = _country_html(html, country)
-            for hit in _emails_from_html(html, url, country):
-                prev = merged.get(hit["email"])
-                if not prev or prev["confidence"] < hit["confidence"]:
-                    hit["country"] = country
-                    merged[hit["email"]] = hit
+            if item:
+                ingest(item[0], item[1])
+
+    # 2) Homepage only if we still have weak coverage (promo-heavy)
+    if len(merged) < 1:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futs = [pool.submit(fetch_path, p) for p in HOME_PATHS]
+            for fut in as_completed(futs):
+                item = fut.result()
+                if item:
+                    ingest(item[0], item[1])
 
     return {
         "url": origin,
