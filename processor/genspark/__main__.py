@@ -67,44 +67,102 @@ def handle(job: dict, wid: str) -> None:
         return
 
     if kind == "email-extraction":
-        queue.patch(job_id, stage="Extracting addresses", progress=45)
-        try:
-            result = extract_source(
-                text=job.get("sourceText") or "",
-                url=job.get("sourceUrl") or "",
-                mode=job.get("extractMode") or "emails-only",
+        queue.patch(job_id, stage="Extracting addresses", progress=10)
+        mode = job.get("extractMode") or "emails-only"
+        target = int(job.get("targetEmails") or 0)
+        raw_text = (job.get("sourceText") or "").strip()
+        single_url = (job.get("sourceUrl") or "").strip()
+
+        # Bulk mode: many issue URLs in sourceText, one library job, run until target
+        urls: list[str] = []
+        if target > 0 and raw_text:
+            for line in raw_text.replace(",", "\n").splitlines():
+                line = line.strip()
+                if line.startswith("http"):
+                    urls.append(line)
+            # unique preserve order
+            seen_u: set[str] = set()
+            urls = [u for u in urls if not (u in seen_u or seen_u.add(u))]  # type: ignore
+        elif single_url:
+            urls = [single_url]
+        elif raw_text.startswith("http"):
+            urls = [raw_text.split()[0]]
+
+        merged: dict[str, dict] = {}
+        pdfs_all: list[str] = []
+        issues_done = 0
+
+        def _merge(hits: list) -> None:
+            for h in hits or []:
+                if not isinstance(h, dict):
+                    continue
+                email = str(h.get("email") or "").strip().lower()
+                if not email:
+                    continue
+                prev = merged.get(email)
+                if not prev or float(prev.get("confidence") or 0) < float(h.get("confidence") or 0):
+                    merged[email] = h
+
+        # Process issues in parallel batches for speed
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        batch_size = 4 if target > 0 else 1
+        i = 0
+        while i < len(urls):
+            if target > 0 and len(merged) >= target:
+                break
+            batch = urls[i : i + batch_size]
+            i += batch_size
+            with ThreadPoolExecutor(max_workers=batch_size) as pool:
+                futs = {
+                    pool.submit(extract_source, "", u, mode): u for u in batch
+                }
+                for fut in as_completed(futs):
+                    u = futs[fut]
+                    try:
+                        result = fut.result()
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"[{wid}] issue fail {u}: {exc}", flush=True)
+                        continue
+                    _merge(result.get("hits") or [])
+                    for p in result.get("pdfs") or []:
+                        if p not in pdfs_all:
+                            pdfs_all.append(p)
+                    issues_done += 1
+            # Live progress into Mongo so the UI streams
+            hits_now = list(merged.values())
+            if target > 0:
+                pct = min(99, int(100 * len(hits_now) / max(target, 1)))
+                queue.patch(
+                    job_id,
+                    stage=f"Bulk {len(hits_now)}/{target} unique · {issues_done} issues · {len(pdfs_all)} PDFs",
+                    progress=max(5, pct),
+                    emails=hits_now,
+                    pdfs=pdfs_all[:500],
+                )
+                print(f"[{wid}] bulk {job_id}: {len(hits_now)}/{target} after {issues_done} issues", flush=True)
+            if target > 0 and len(merged) >= target:
+                break
+
+        hits = list(merged.values())
+        if target > 0:
+            hits = hits[:target]
+            summary = (
+                f"Done — {len(hits)} unique emails (target {target}) from {issues_done} issues, "
+                f"{len(pdfs_all)} PDFs."
             )
-        except Exception as exc:  # noqa: BLE001
-            print(traceback.format_exc(), flush=True)
-            queue.complete(
-                job_id,
-                stage=f"Extraction error (soft): {str(exc)[:180]}",
-                emails=[],
-                pdfs=[],
-                resultText=str(exc)[:800],
+        else:
+            summary = (
+                f"Done — {len(hits)} address{'es' if len(hits) != 1 else ''} kept"
+                + (f", {len(pdfs_all)} PDFs opened." if pdfs_all else ".")
             )
-            return
-        hits = result.get("hits") or []
-        err = (result.get("error") or "").strip()
-        summary = (
-            f"Done — {len(hits)} address{'es' if len(hits) != 1 else ''} kept"
-            + (f", {len(result.get('pdfs') or [])} PDFs opened." if result.get("pdfs") else ".")
-        )
-        if err and not hits:
-            summary = f"No emails — {err}"
-        if result.get("title"):
-            summary = f"{result['title']}\n{summary}"
         queue.complete(
             job_id,
-            stage=summary.split("\n")[-1][:240],
+            stage=summary[:240],
             emails=hits,
-            pdfs=result.get("pdfs") or [],
+            pdfs=pdfs_all[:500],
             resultText=summary,
         )
-        try:
-            queue.maybe_stop_bulk(job)
-        except Exception:
-            print(traceback.format_exc(), flush=True)
         print(f"[{wid}] extracted {len(hits)} from {job_id}", flush=True)
         return
 

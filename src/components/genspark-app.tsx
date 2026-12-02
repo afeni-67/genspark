@@ -2617,7 +2617,7 @@ function JournalExtractPage({
                       ))}
                     </div>
                     <p className="mt-1.5 text-[11px] text-muted">
-                      Walks every listed issue from the current date backward across archives until ~that many unique emails are kept, then stops.
+                      One library job. Walks newest→oldest across all listed issues until the target unique count is reached (does not stop early).
                     </p>
                   </div>
 

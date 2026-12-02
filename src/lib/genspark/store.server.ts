@@ -909,26 +909,43 @@ export async function enqueueJournalIssues(input: {
   issues: { title: string; url: string; year?: string }[];
   extractMode: ExtractMode;
   ownerId?: string;
-  /** Walk newest→oldest until this many unique emails (bulk mode) */
+  /** Walk newest→oldest until this many unique emails (single bulk job) */
   targetEmails?: number;
 }): Promise<{ jobs: Job[]; note: string }> {
   ensureLoop();
   const target = input.targetEmails && input.targetEmails > 0 ? Math.min(5000, Math.floor(input.targetEmails)) : 0;
-  // Bulk can queue many issues; manual pick stays smaller
-  const maxIssues = target ? 200 : 60;
-  const issues = sortIssuesNewestFirst(input.issues).slice(0, maxIssues);
+  const issues = sortIssuesNewestFirst(input.issues).slice(0, target ? 500 : 60);
   if (!issues.length) throw new Error("Pick at least one issue.");
 
+  // ---- BULK: one job in the library, walks all issues until target ----
+  if (target > 0) {
+    const bulkId = `bulk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+    const urlBlock = issues.map((iss) => iss.url).join("\n");
+    const { job } = await enqueue({
+      type: "email-extraction",
+      title: `Bulk ${target.toLocaleString()} · ${(input.journalTitle || "Journal").slice(0, 48)}`.slice(0, 96),
+      prompt: `Extract unique author emails from paper PDFs until ${target} unique addresses. Newest issues first.`,
+      sourceType: "text",
+      sourceUrl: input.journalUrl || issues[0]!.url,
+      sourceText: urlBlock,
+      extractMode: input.extractMode,
+      ownerId: input.ownerId,
+      bulkId,
+      targetEmails: target,
+    });
+    const wake = await wakeEmailMatrix();
+    const note = `Queued 1 bulk job toward ${target} unique emails across ${issues.length} issues (newest→oldest). ${wake}`;
+    pushLog(note);
+    return { jobs: [job], note };
+  }
+
+  // ---- Manual: one job per selected issue (still fine for small picks) ----
   const existing = await readJobs();
   const seenUrls = new Set(
     existing
       .filter((j) => j.type === "email-extraction" && j.sourceUrl)
       .map((j) => j.sourceUrl.replace(/\/$/, "").toLowerCase()),
   );
-
-  const bulkId = target
-    ? `bulk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`
-    : undefined;
 
   const created: Job[] = [];
   const skipped: string[] = [];
@@ -942,26 +959,19 @@ export async function enqueueJournalIssues(input: {
     const { job } = await enqueue({
       type: "email-extraction",
       title: `${(input.journalTitle || "Journal").slice(0, 40)} — ${(issue.title || "Issue").slice(0, 50)}`.slice(0, 96),
-      prompt: target
-        ? `Bulk extract toward ${target} unique author emails. Newest issues first.`
-        : `Extract every public author/editor email from this journal issue. No duplicates.`,
+      prompt: `Extract every public author/editor email from this journal issue. No duplicates.`,
       sourceType: "url",
       sourceUrl: issue.url,
       sourceText: "",
       extractMode: input.extractMode,
       ownerId: input.ownerId,
-      bulkId,
-      targetEmails: target || undefined,
     });
     created.push(job);
   }
 
-  const matrixNote = created.length ? await wakeEmailMatrix() : "No new issues to queue (all already extracted or queued).";
-  const skipNote = skipped.length ? ` Skipped ${skipped.length} already-queued/done issue(s).` : "";
-  const bulkNote = target
-    ? ` Bulk target ${target} emails — processing newest→oldest across ${created.length} issue(s); remaining issues cancel once the target is hit.`
-    : "";
-  const note = `Queued ${created.length} issue job(s).${skipNote}${bulkNote} ${matrixNote}`;
+  const matrixNote = created.length ? await wakeEmailMatrix() : "No new issues to queue.";
+  const skipNote = skipped.length ? ` Skipped ${skipped.length} already-queued/done.` : "";
+  const note = `Queued ${created.length} issue job(s).${skipNote} ${matrixNote}`;
   pushLog(note);
   return { jobs: created, note };
 }
