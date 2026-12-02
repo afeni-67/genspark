@@ -102,8 +102,8 @@ def _score(email: str) -> tuple[bool, float, str]:
     tld = labels[-1] if labels else ""
     if len(labels) < 2 or tld in BAD_TLD or len(tld) < 2 or BAD_DOMAIN.search(domain):
         return False, 0, ""
-    # Drop journal-office / editorial-board addresses — we want paper authors only
-    if EDITORIAL_LOCAL.match(local):
+    # Drop pure journal-office addresses; keep person-like locals even on journal domains
+    if EDITORIAL_LOCAL.match(local) and not re.search(r"[._-][a-z]", local):
         return False, 0, ""
     confidence = 0.74
     if re.search(r"\.(edu|ac|gov)(\.[a-z]{2})?$", domain) or ".edu." in domain:
@@ -527,18 +527,10 @@ def extract_source(text: str = "", url: str = "", mode: str = "emails-only") -> 
                         blobs.append((pdf, body))
                         pages.append(pdf)
 
-            # 4) Light HTML fallback only if no PDF text recovered
-            pdf_text_len = sum(
-                len(b[1])
-                for b in blobs
-                if ".pdf" in b[0].lower()
-                or "/download/" in b[0].lower()
-                or "/article/" in b[0].lower()
-            )
-            if pdf_text_len < 80:
-                path_l = urlparse(url).path.lower()
-                if not re.search(r"editorial|about|board|committee|contact-us", path_l):
-                    blobs.append((url, soup.get_text(" ", strip=True)))
+            # 4) Always keep issue/article HTML (author blocks + mailto) in addition to PDFs
+            path_l = urlparse(url).path.lower()
+            if not re.search(r"editorial|about|board|committee|contact-us$", path_l):
+                blobs.append((url, soup.get_text(" ", strip=True)))
 
     hits: dict[str, dict] = {}
     for source, blob in blobs:

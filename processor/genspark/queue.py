@@ -100,6 +100,13 @@ def patch(job_id: str, **fields: Any) -> None:
     db().jobs.update_one({"id": job_id}, {"$set": fields})
 
 
+def _clean_text(s: str, n: int = 240) -> str:
+    import re
+    s = re.sub(r"<[^>]+>", " ", s or "")
+    s = re.sub(r"\s+", " ", s).strip()
+    return s[:n]
+
+
 def complete(job_id: str, **fields: Any) -> None:
     fields.update({"status": "completed", "progress": 100, "updatedAt": iso(), "error": ""})
     db().jobs.update_one({"id": job_id}, {"$set": fields})

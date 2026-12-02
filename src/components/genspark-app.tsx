@@ -2461,6 +2461,86 @@ function ShopifyExtractPage({
 }
 
 
+
+function stripHtml(s: string): string {
+  return (s || "")
+    .replace(/<[^>]*>/g, " ")
+    .replace(/&nbsp;/g, " ")
+    .replace(/&amp;/g, "&")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 240);
+}
+
+/** Collapse issue rows that share bulkId into one job card. */
+function groupExtractionJobs(jobs: Job[]): (Job & { memberCount?: number })[] {
+  const bulkMap = new Map<string, Job & { memberCount: number }>();
+  const standalone: (Job & { memberCount?: number })[] = [];
+  for (const j of jobs) {
+    if (j.bulkId) {
+      const prev = bulkMap.get(j.bulkId);
+      if (!prev) {
+        bulkMap.set(j.bulkId, { ...j, memberCount: 1, emails: [...(j.emails || [])] });
+      } else {
+        prev.memberCount += 1;
+        // Prefer bulk parent title (targetEmails / Bulk …)
+        if ((j.targetEmails || 0) > (prev.targetEmails || 0) || /^Bulk\b/i.test(j.title || "")) {
+          prev.title = j.title;
+          prev.targetEmails = j.targetEmails || prev.targetEmails;
+          prev.sourceUrl = j.sourceUrl || prev.sourceUrl;
+        }
+        // Merge statuses: any live wins
+        if (j.status === "running" || (j.status === "queued" && prev.status !== "running")) {
+          prev.status = j.status;
+          prev.stage = j.stage;
+          prev.progress = j.progress;
+        } else if (j.status === "failed" && prev.status === "completed") {
+          /* keep completed */
+        } else if (prev.status === "completed" || prev.status === "failed") {
+          if (j.status === "completed" && (j.emails || []).length > (prev.emails || []).length) {
+            prev.stage = j.stage;
+          }
+        }
+        const merged = new Map<string, EmailHit>();
+        for (const h of [...(prev.emails || []), ...(j.emails || [])]) {
+          const p = merged.get(h.email);
+          if (!p || p.confidence < h.confidence) merged.set(h.email, h);
+        }
+        prev.emails = [...merged.values()];
+        if ((j.createdAt || "") > (prev.createdAt || "")) prev.createdAt = j.createdAt;
+      }
+    } else {
+      // Skip tiny per-issue noise when a Bulk job exists for same host? keep for now
+      standalone.push({ ...j, memberCount: 1 });
+    }
+  }
+  const grouped = [...bulkMap.values()];
+  // Prefer showing bulk cards; hide standalone issue rows for same journal if bulk exists
+  const bulkHosts = new Set(
+    grouped
+      .map((j) => {
+        try {
+          return new URL(j.sourceUrl || "").hostname;
+        } catch {
+          return "";
+        }
+      })
+      .filter(Boolean),
+  );
+  const filteredStandalone = standalone.filter((j) => {
+    try {
+      const host = new URL(j.sourceUrl || "").hostname;
+      if (host && bulkHosts.has(host)) return false; // covered by bulk card
+    } catch {
+      /* keep */
+    }
+    return true;
+  });
+  return [...grouped, ...filteredStandalone].sort((a, b) =>
+    (a.createdAt || "") < (b.createdAt || "") ? 1 : -1,
+  );
+}
+
 function EmailHistoryPanel({
   onClose,
   ownerId,
@@ -2469,7 +2549,7 @@ function EmailHistoryPanel({
   ownerId?: string;
 }) {
   const [filter, setFilter] = useState<"all" | "running" | "queued" | "completed" | "failed">("all");
-  const [jobs, setJobs] = useState<Job[]>([]);
+  const [jobs, setJobs] = useState<(Job & { memberCount?: number })[]>([]);
   const [openId, setOpenId] = useState<string>("");
   const [error, setError] = useState("");
 
@@ -2479,12 +2559,16 @@ function EmailHistoryPanel({
       try {
         const snap = await getWorkspace({ data: { ownerId } });
         if (stop) return;
-        const list = (snap.jobs || [])
-          .filter((j) => j.type === "email-extraction" || j.type === "shopify-extraction")
-          .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
-        setJobs(list);
+        const list = (snap.jobs || []).filter(
+          (j) => j.type === "email-extraction" || j.type === "shopify-extraction",
+        );
+        setJobs(groupExtractionJobs(list));
+        setError("");
       } catch (err) {
-        if (!stop) setError(err instanceof Error ? err.message : "Could not load history");
+        if (!stop) {
+          const msg = stripHtml(err instanceof Error ? err.message : "Could not load history");
+          setError(msg.slice(0, 160) || "Could not load history");
+        }
       }
     };
     void tick();
@@ -2515,7 +2599,7 @@ function EmailHistoryPanel({
         <div className="flex items-center justify-between border-b border-line px-4 py-3">
           <div>
             <h2 className="text-base font-semibold">Email extraction history</h2>
-            <p className="text-[11px] text-muted">Jobs only · live every 1.5s · not per-issue spam</p>
+            <p className="text-[11px] text-muted">Grouped by job · live 1.5s · bulk over issues</p>
           </div>
           <button type="button" onClick={onClose} className="rounded-full border border-line px-3 py-1 text-sm">
             Close
@@ -2539,14 +2623,14 @@ function EmailHistoryPanel({
                 filter === id ? "bg-fg text-bg" : "border border-line text-muted"
               }`}
             >
-              {label}
+              {label}{" "}
               {id === "all"
-                ? ` ${counts.all}`
+                ? counts.all
                 : id === "running"
-                  ? ` ${counts.running}`
+                  ? counts.running
                   : id === "completed"
-                    ? ` ${counts.completed}`
-                    : ` ${counts.failed}`}
+                    ? counts.completed
+                    : counts.failed}
             </button>
           ))}
         </div>
@@ -2559,14 +2643,17 @@ function EmailHistoryPanel({
           ) : null}
           {filtered.map((job) => {
             const n = (job.emails || []).length;
-            const open = openId === job.id;
+            const key = job.bulkId || job.id;
+            const open = openId === key;
             const live = job.status === "running" || job.status === "queued";
+            const title = stripHtml(job.title || "Untitled job");
+            const stage = stripHtml(job.stage || "");
             return (
-              <div key={job.id} className="rounded-2xl border border-line bg-menu">
+              <div key={key} className="rounded-2xl border border-line bg-menu">
                 <button
                   type="button"
                   className="flex w-full items-start gap-3 px-3 py-3 text-left"
-                  onClick={() => setOpenId(open ? "" : job.id)}
+                  onClick={() => setOpenId(open ? "" : key)}
                 >
                   <span
                     className={`mt-1 inline-flex h-2 w-2 shrink-0 rounded-full ${
@@ -2581,17 +2668,18 @@ function EmailHistoryPanel({
                   />
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2">
-                      <span className="truncate text-sm font-medium">{job.title}</span>
+                      <span className="truncate text-sm font-medium">{title}</span>
                       <span className="shrink-0 text-[10px] uppercase tracking-wide text-muted">
-                        {job.type === "shopify-extraction" ? "shopify" : "journal"}
+                        {job.type === "shopify-extraction" ? "shopify" : job.targetEmails || job.bulkId ? "bulk" : "job"}
                       </span>
                     </div>
                     <p className="mt-0.5 text-[11px] text-muted">
                       {job.status}
-                      {job.stage ? ` · ${job.stage}` : ""}
+                      {stage ? ` · ${stage}` : ""}
                       {job.targetEmails ? ` · target ${job.targetEmails}` : ""}
+                      {job.memberCount && job.memberCount > 1 ? ` · ${job.memberCount} parts` : ""}
                     </p>
-                    <p className="mt-0.5 text-[11px] text-muted">
+                    <p className="mt-0.5 text-[11px] font-medium text-fg">
                       {n} email{n === 1 ? "" : "s"}
                       {job.progress ? ` · ${job.progress}%` : ""}
                     </p>
@@ -2602,11 +2690,11 @@ function EmailHistoryPanel({
                   <div className="border-t border-line px-3 py-2">
                     {n === 0 ? (
                       <p className="py-2 text-xs text-muted">
-                        {live ? "Collecting…" : "No emails stored on this job."}
+                        {live ? "Collecting…" : "No emails stored on this job yet."}
                       </p>
                     ) : (
                       <ul className="max-h-56 space-y-1 overflow-y-auto py-1">
-                        {(job.emails || []).slice(0, 200).map((hit) => (
+                        {(job.emails || []).slice(0, 300).map((hit) => (
                           <li
                             key={hit.email}
                             className="flex items-center justify-between gap-2 rounded-lg bg-bg px-2 py-1 text-xs"
@@ -2615,8 +2703,8 @@ function EmailHistoryPanel({
                             <span className="shrink-0 text-muted">{hit.role || ""}</span>
                           </li>
                         ))}
-                        {n > 200 ? (
-                          <li className="text-[11px] text-muted">…and {n - 200} more</li>
+                        {n > 300 ? (
+                          <li className="text-[11px] text-muted">…and {n - 300} more</li>
                         ) : null}
                       </ul>
                     )}
@@ -2636,7 +2724,7 @@ function EmailHistoryPanel({
                           const blob = new Blob([csv], { type: "text/csv" });
                           const a = document.createElement("a");
                           a.href = URL.createObjectURL(blob);
-                          a.download = `${(job.title || "emails").slice(0, 40).replace(/\W+/g, "_")}.csv`;
+                          a.download = `${title.slice(0, 40).replace(/\W+/g, "_") || "emails"}.csv`;
                           a.click();
                         }}
                       >
@@ -2653,6 +2741,7 @@ function EmailHistoryPanel({
     </div>
   );
 }
+
 
 function JournalExtractPage({
   onBack,
