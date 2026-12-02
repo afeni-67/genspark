@@ -37,6 +37,8 @@ import {
   startShopifyExtraction,
   parseShopifyWebsites,
   startEmailMatrixWorkers,
+  chatWithGemini,
+  listLiveGeminiModels,
   loginWorkspaceUser,
   registerWorkspaceUser,
   getGeminiKeys,
@@ -1922,117 +1924,156 @@ function AuthScreen({ onAuthed }: { onAuthed: (user: { id: string; email: string
 
 
 function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: string }) {
-  const [prompt, setPrompt] = useState("");
-  const [model, setModel] = useState("gemini-2.5-flash");
+  const [models, setModels] = useState<{ id: string; displayName: string; description: string }[]>([]);
+  const [model, setModel] = useState("");
+  const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
-  const [note, setNote] = useState("");
   const [error, setError] = useState("");
-  const [jobId, setJobId] = useState("");
-  const [answer, setAnswer] = useState("");
-  const models = ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash", "gemini-1.5-pro", "gemini-1.5-flash"];
+  const [loadingModels, setLoadingModels] = useState(true);
+  const [messages, setMessages] = useState<{ role: "user" | "model"; text: string }[]>([]);
+  const bottomRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (!jobId) return;
-    let stop = false;
-    const tick = async () => {
+    void (async () => {
+      setLoadingModels(true);
+      setError("");
       try {
-        const snap = await getWorkspace();
-        if (stop) return;
-        const job = (snap.jobs || []).find((j) => j.id === jobId);
-        if (!job) return;
-        if (job.status === "completed") {
-          setAnswer(job.resultText || "Done.");
-          setNote(job.stage || "Agent finished");
-          setBusy(false);
-        } else if (job.status === "failed") {
-          setError(job.error || job.stage || "Agent failed");
-          setBusy(false);
-        } else {
-          setNote(job.stage || job.status);
-        }
-      } catch {
-        /* ignore */
+        const list = await listLiveGeminiModels();
+        setModels(list.map((m) => ({ id: m.id, displayName: m.displayName, description: m.description })));
+        const preferred =
+          list.find((m) => /flash/i.test(m.id) && !/lite/i.test(m.id))?.id ||
+          list[0]?.id ||
+          "";
+        setModel(preferred);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Could not load models from Gemini API");
+      } finally {
+        setLoadingModels(false);
       }
-    };
-    void tick();
-    const id = window.setInterval(() => void tick(), 2000);
-    return () => {
-      stop = true;
-      window.clearInterval(id);
-    };
-  }, [jobId]);
+    })();
+  }, []);
 
-  async function run() {
-    const text = prompt.trim();
-    if (!text) return;
-    setBusy(true);
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages, busy]);
+
+  async function send() {
+    const text = input.trim();
+    if (!text || busy) return;
+    setInput("");
     setError("");
-    setNote("Queueing Gemini harness…");
-    setAnswer("");
+    const nextHistory = [...messages, { role: "user" as const, text }];
+    setMessages(nextHistory);
+    setBusy(true);
     try {
-      await enqueueWorkspaceJob({
+      const result = await chatWithGemini({
         data: {
-          type: "ai-agent",
-          title: `AI Studio · ${model}`,
-          prompt: `[model:${model}]\n${text}`.slice(0, 4000),
-          sourceType: "text",
-          sourceUrl: "",
-          sourceText: "",
-          extractMode: "emails-only",
-          ownerId: ownerId || undefined,
+          prompt: text,
+          model: model || undefined,
+          history: messages.slice(-20),
         },
       });
-      const snap = await getWorkspace();
-      const mine = (snap.jobs || [])
-        .filter((j) => j.type === "ai-agent")
-        .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))[0];
-      if (mine) setJobId(mine.id);
-      setNote("Queued — single processor + multi-key Gemini harness will claim it.");
+      setMessages((prev) => [...prev, { role: "model", text: result.text }]);
+      if (result.model && result.model !== model) setModel(result.model);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not queue agent job");
+      setError(err instanceof Error ? err.message : "Gemini request failed");
+    } finally {
       setBusy(false);
     }
   }
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-      <div className="border-b border-line px-4 py-3">
-        <button type="button" onClick={onBack} className="text-xs text-muted hover:text-fg">← Back</button>
-        <h1 className="text-lg font-semibold">AI Studio · Gemini harness</h1>
-        <p className="text-xs text-muted">Multi-key rotation · pick a model · long-running single processor</p>
-      </div>
-      <div className="grid min-h-0 flex-1 lg:grid-cols-2">
-        <div className="min-h-0 overflow-y-auto border-r border-line p-4">
-          <label className="text-xs font-medium text-muted">Model</label>
-          <div className="mt-1 flex flex-wrap gap-1.5">
-            {models.map((m) => (
-              <button key={m} type="button" onClick={() => setModel(m)}
-                className={`rounded-full border px-3 py-1 text-xs ${model === m ? "border-indigo bg-indigo text-white" : "border-line"}`}>{m}</button>
-            ))}
-          </div>
-          <label className="mt-4 block text-xs font-medium text-muted">Prompt</label>
-          <textarea value={prompt} onChange={(e) => setPrompt(e.target.value)} rows={12}
-            placeholder="Ask the Gemini CLI harness… Keys rotate on quota."
-            className="mt-1 w-full rounded-2xl border border-line bg-menu px-3 py-3 text-sm outline-none focus:border-indigo" />
-          <button type="button" disabled={busy || prompt.trim().length < 2} onClick={() => void run()}
-            className="mt-3 h-11 w-full rounded-xl bg-fg text-sm font-medium text-bg disabled:opacity-40">
-            {busy ? "Running…" : "Run with Gemini harness"}
+      <div className="flex items-center justify-between border-b border-line px-4 py-3">
+        <div>
+          <button type="button" onClick={onBack} className="text-xs text-muted hover:text-fg">
+            ← Back
           </button>
-          {note ? <p className="mt-2 text-sm text-muted">{note}</p> : null}
-          {error ? <p className="mt-2 text-sm text-red-500">{error}</p> : null}
+          <h1 className="text-lg font-semibold">AI Studio</h1>
+          <p className="text-xs text-muted">
+            Live Gemini API · models loaded from your keys · multi-key rotation
+          </p>
         </div>
-        <div className="min-h-0 overflow-y-auto p-4">
-          <h2 className="text-sm font-semibold">Output</h2>
-          {answer ? (
-            <pre className="mt-3 whitespace-pre-wrap rounded-2xl border border-line bg-menu p-4 text-sm leading-relaxed">{answer}</pre>
-          ) : (
-            <p className="mt-6 text-center text-sm text-muted">Results appear when the single processor claims the job.</p>
-          )}
+        <div className="max-w-[min(20rem,55vw)]">
+          <label className="text-[10px] font-medium uppercase tracking-wide text-muted">Model</label>
+          <select
+            value={model}
+            onChange={(e) => setModel(e.target.value)}
+            disabled={loadingModels || !models.length}
+            className="mt-0.5 h-9 w-full rounded-xl border border-line bg-menu px-2 text-xs outline-none"
+          >
+            {loadingModels ? <option>Loading models…</option> : null}
+            {!loadingModels && !models.length ? <option>No models — add API keys</option> : null}
+            {models.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.displayName}
+              </option>
+            ))}
+          </select>
+        </div>
+      </div>
+
+      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-4">
+        {messages.length === 0 ? (
+          <div className="grid h-full min-h-[200px] place-items-center text-center text-sm text-muted">
+            <div>
+              <p className="text-base font-medium text-fg">Chat with Gemini</p>
+              <p className="mt-1">Say hi — replies come from the live API, not a local draft.</p>
+            </div>
+          </div>
+        ) : null}
+        {messages.map((m, i) => (
+          <div
+            key={i}
+            className={`flex ${m.role === "user" ? "justify-end" : "justify-start"}`}
+          >
+            <div
+              className={`max-w-[min(36rem,90%)] rounded-2xl px-4 py-2.5 text-sm leading-relaxed ${
+                m.role === "user" ? "bg-fg text-bg" : "border border-line bg-menu"
+              }`}
+            >
+              <p className="whitespace-pre-wrap">{m.text}</p>
+            </div>
+          </div>
+        ))}
+        {busy ? (
+          <div className="flex justify-start">
+            <div className="rounded-2xl border border-line bg-menu px-4 py-2 text-sm text-muted">Thinking…</div>
+          </div>
+        ) : null}
+        <div ref={bottomRef} />
+      </div>
+
+      {error ? <p className="px-4 text-sm text-red-500">{error}</p> : null}
+
+      <div className="border-t border-line p-3">
+        <div className="mx-auto flex max-w-3xl gap-2">
+          <input
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                void send();
+              }
+            }}
+            placeholder="Message Gemini…"
+            className="h-11 flex-1 rounded-full border border-line bg-menu px-4 text-sm outline-none focus:border-indigo"
+          />
+          <button
+            type="button"
+            disabled={busy || !input.trim()}
+            onClick={() => void send()}
+            className="h-11 rounded-full bg-fg px-5 text-sm font-medium text-bg disabled:opacity-40"
+          >
+            Send
+          </button>
         </div>
       </div>
     </div>
   );
 }
+
 
 function ShopifyExtractPage({
   onBack,

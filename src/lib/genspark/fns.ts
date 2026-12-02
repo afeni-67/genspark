@@ -20,6 +20,7 @@ import {
   removeGeminiKey,
   setGeminiKeyEnabled,
 } from "./gemini-keys.server";
+import { fetchGeminiModels, generateGeminiReply } from "./gemini-api.server";
 
 export const getWorkspace = createServerFn({ method: "GET" }).handler(async () => snapshot());
 
@@ -149,3 +150,23 @@ export const startShopifyExtraction = createServerFn({ method: "POST" })
 export const startEmailMatrixWorkers = createServerFn({ method: "POST" })
   .validator((input: unknown) => z.object({}).parse(input ?? {}))
   .handler(async () => startEmailMatrix());
+
+
+export const listLiveGeminiModels = createServerFn({ method: "GET" }).handler(async () => {
+  return fetchGeminiModels();
+});
+
+export const chatWithGemini = createServerFn({ method: "POST" })
+  .validator((input: unknown) =>
+    z
+      .object({
+        prompt: z.string().min(1).max(8000),
+        model: z.string().max(120).optional(),
+        history: z
+          .array(z.object({ role: z.enum(["user", "model"]), text: z.string().max(8000) }))
+          .max(40)
+          .optional(),
+      })
+      .parse(input),
+  )
+  .handler(async ({ data }) => generateGeminiReply(data));
