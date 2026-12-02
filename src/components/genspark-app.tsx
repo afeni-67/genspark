@@ -1924,29 +1924,34 @@ function AuthScreen({ onAuthed }: { onAuthed: (user: { id: string; email: string
 
 
 function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: string }) {
-  const [models, setModels] = useState<{ id: string; displayName: string; description: string }[]>([]);
+  const [models, setModels] = useState<{ id: string; displayName: string }[]>([]);
   const [model, setModel] = useState("");
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [loadingModels, setLoadingModels] = useState(true);
-  const [messages, setMessages] = useState<{ role: "user" | "model"; text: string }[]>([]);
+  const [messages, setMessages] = useState<
+    { role: "user" | "model" | "system"; text: string; kind?: "chat" | "harness"; jobId?: string }[]
+  >([]);
+  const [harness, setHarness] = useState<{
+    jobId: string;
+    stage: string;
+    status: string;
+    resultText: string;
+  } | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     void (async () => {
       setLoadingModels(true);
-      setError("");
       try {
         const list = await listLiveGeminiModels();
-        setModels(list.map((m) => ({ id: m.id, displayName: m.displayName, description: m.description })));
+        setModels(list.map((m) => ({ id: m.id, displayName: m.displayName || m.id })));
         const preferred =
-          list.find((m) => /flash/i.test(m.id) && !/lite/i.test(m.id))?.id ||
-          list[0]?.id ||
-          "";
+          list.find((m) => /flash/i.test(m.id) && !/lite/i.test(m.id))?.id || list[0]?.id || "";
         setModel(preferred);
       } catch (err) {
-        setError(err instanceof Error ? err.message : "Could not load models from Gemini API");
+        setError(err instanceof Error ? err.message : "Could not load Gemini models");
       } finally {
         setLoadingModels(false);
       }
@@ -1955,26 +1960,140 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, busy]);
+  }, [messages, busy, harness?.stage]);
+
+  // Poll harness job ~every 0.5s until done
+  useEffect(() => {
+    if (!harness?.jobId) return;
+    if (harness.status === "completed" || harness.status === "failed") return;
+    let stop = false;
+    const tick = async () => {
+      try {
+        const snap = await getWorkspace();
+        if (stop) return;
+        const job = (snap.jobs || []).find((j) => j.id === harness.jobId);
+        if (!job) return;
+        setHarness({
+          jobId: job.id,
+          stage: job.stage || job.status,
+          status: job.status,
+          resultText: job.resultText || "",
+        });
+        if (job.status === "completed" || job.status === "failed") {
+          setMessages((prev) => {
+            const without = prev.filter((m) => !(m.kind === "harness" && m.jobId === job.id));
+            return [
+              ...without,
+              {
+                role: "model",
+                kind: "harness",
+                jobId: job.id,
+                text:
+                  job.status === "completed"
+                    ? job.resultText || "Harness finished."
+                    : job.error || job.stage || "Harness failed.",
+              },
+            ];
+          });
+          setBusy(false);
+        }
+      } catch {
+        /* ignore */
+      }
+    };
+    void tick();
+    const id = window.setInterval(() => void tick(), 500);
+    return () => {
+      stop = true;
+      window.clearInterval(id);
+    };
+  }, [harness?.jobId, harness?.status]);
+
+  function isBuildPrompt(text: string): boolean {
+    return /\b(build|create|make|generate|scaffold|code|website|web site|app|project|landing page|html|react|next\.?js)\b/i.test(
+      text,
+    );
+  }
 
   async function send() {
     const text = input.trim();
     if (!text || busy) return;
     setInput("");
     setError("");
-    const nextHistory = [...messages, { role: "user" as const, text }];
-    setMessages(nextHistory);
+    setMessages((prev) => [...prev, { role: "user", text, kind: "chat" }]);
     setBusy(true);
+
+    // Heavy build → processor Gemini harness (single worker)
+    if (isBuildPrompt(text)) {
+      try {
+        setMessages((prev) => [
+          ...prev,
+          {
+            role: "system",
+            text: "Queued on the Gemini processor harness. Stages will update here…",
+            kind: "harness",
+          },
+        ]);
+        await enqueueWorkspaceJob({
+          data: {
+            type: "ai-agent",
+            title: `AI Studio · ${model || "gemini"} · build`,
+            prompt: [
+              `[model:${model || "gemini-2.0-flash"}]`,
+              "You are the Genspark Gemini CLI harness.",
+              "The user wants a real deliverable (website/app/project).",
+              "Produce complete, ready-to-use source files in the response.",
+              "Structure output with clear file separators like:",
+              "=== FILE: index.html ===",
+              "...content...",
+              "=== FILE: styles.css ===",
+              "Do not refuse. Do not only give advice — generate the files.",
+              "",
+              "User request:",
+              text,
+            ].join("\n"),
+            sourceType: "text",
+            sourceUrl: "",
+            sourceText: "",
+            extractMode: "emails-only",
+            ownerId: ownerId || undefined,
+          },
+        });
+        const snap = await getWorkspace();
+        const mine = (snap.jobs || [])
+          .filter((j) => j.type === "ai-agent")
+          .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))[0];
+        if (mine) {
+          setHarness({
+            jobId: mine.id,
+            stage: mine.stage || "queued",
+            status: mine.status,
+            resultText: "",
+          });
+        } else {
+          setError("Job queued but id not found yet — open Library in a moment.");
+          setBusy(false);
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Could not queue harness job");
+        setBusy(false);
+      }
+      return;
+    }
+
+    // Light chat → live Gemini API
     try {
       const result = await chatWithGemini({
         data: {
           prompt: text,
           model: model || undefined,
-          history: messages.slice(-20),
+          history: messages
+            .filter((m) => m.role === "user" || m.role === "model")
+            .slice(-16)
+            .map((m) => ({ role: m.role as "user" | "model", text: m.text })),
         },
       });
-      setMessages((prev) => [...prev, { role: "model", text: result.text }]);
-      if (result.model && result.model !== model) setModel(result.model);
+      setMessages((prev) => [...prev, { role: "model", text: result.text, kind: "chat" }]);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Gemini request failed");
     } finally {
@@ -1982,28 +2101,65 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
     }
   }
 
+  function renderBody(text: string) {
+    // Split FILE markers for nicer project view
+    if (/===\s*FILE:/i.test(text)) {
+      const parts = text.split(/(?====\s*FILE:)/i);
+      return (
+        <div className="space-y-3">
+          {parts.map((part, i) => {
+            const m = part.match(/===\s*FILE:\s*([^\s=]+)\s*===([\s\S]*)/i);
+            if (!m) {
+              return (
+                <p key={i} className="whitespace-pre-wrap text-sm leading-relaxed">
+                  {part.trim()}
+                </p>
+              );
+            }
+            return (
+              <div key={i} className="overflow-hidden rounded-xl border border-line">
+                <div className="flex items-center justify-between bg-bg/80 px-3 py-1.5 text-[11px] font-medium text-muted">
+                  <span>{m[1]}</span>
+                  <button
+                    type="button"
+                    className="text-indigo"
+                    onClick={() => void navigator.clipboard.writeText(m[2]!.trim())}
+                  >
+                    Copy
+                  </button>
+                </div>
+                <pre className="max-h-80 overflow-auto bg-menu p-3 text-[12px] leading-relaxed">{m[2]!.trim()}</pre>
+              </div>
+            );
+          })}
+        </div>
+      );
+    }
+    return <p className="whitespace-pre-wrap text-sm leading-relaxed">{text}</p>;
+  }
+
   return (
-    <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-      <div className="flex items-center justify-between border-b border-line px-4 py-3">
-        <div>
+    <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-bg">
+      {/* Top bar */}
+      <div className="flex items-center justify-between gap-3 border-b border-line px-4 py-3">
+        <div className="min-w-0">
           <button type="button" onClick={onBack} className="text-xs text-muted hover:text-fg">
             ← Back
           </button>
-          <h1 className="text-lg font-semibold">AI Studio</h1>
-          <p className="text-xs text-muted">
-            Live Gemini API · models loaded from your keys · multi-key rotation
+          <h1 className="text-lg font-semibold tracking-tight">AI Studio</h1>
+          <p className="text-[11px] text-muted">
+            Chat is live API · builds run on the Gemini processor harness · multi-key rotation
           </p>
         </div>
-        <div className="max-w-[min(20rem,55vw)]">
+        <div className="flex shrink-0 flex-col items-end gap-1">
           <label className="text-[10px] font-medium uppercase tracking-wide text-muted">Model</label>
           <select
             value={model}
             onChange={(e) => setModel(e.target.value)}
             disabled={loadingModels || !models.length}
-            className="mt-0.5 h-9 w-full rounded-xl border border-line bg-menu px-2 text-xs outline-none"
+            className="h-9 max-w-[14rem] rounded-full border border-line bg-menu px-3 text-xs outline-none"
           >
             {loadingModels ? <option>Loading models…</option> : null}
-            {!loadingModels && !models.length ? <option>No models — add API keys</option> : null}
             {models.map((m) => (
               <option key={m.id} value={m.id}>
                 {m.displayName}
@@ -2013,30 +2169,63 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
         </div>
       </div>
 
-      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-4">
+      {/* Harness status strip */}
+      {harness && harness.status !== "completed" && harness.status !== "failed" ? (
+        <div className="flex items-center gap-3 border-b border-indigo/20 bg-indigo/5 px-4 py-2 text-xs">
+          <span className="inline-flex h-2 w-2 animate-pulse rounded-full bg-indigo" />
+          <span className="font-medium text-fg">Harness</span>
+          <span className="text-muted">{harness.status}</span>
+          <span className="truncate text-muted">· {harness.stage}</span>
+        </div>
+      ) : null}
+
+      {/* Messages */}
+      <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-5">
         {messages.length === 0 ? (
-          <div className="grid h-full min-h-[200px] place-items-center text-center text-sm text-muted">
-            <div>
-              <p className="text-base font-medium text-fg">Chat with Gemini</p>
-              <p className="mt-1">Say hi — replies come from the live API, not a local draft.</p>
+          <div className="mx-auto flex max-w-lg flex-col items-center gap-3 pt-16 text-center">
+            <div className="grid h-14 w-14 place-items-center rounded-2xl bg-fg text-bg text-lg font-semibold">G</div>
+            <h2 className="text-xl font-semibold">What do you want to build?</h2>
+            <p className="text-sm text-muted">
+              Chat for ideas. Ask to <span className="text-fg">build a website or app</span> and the processor harness generates project files.
+            </p>
+            <div className="mt-2 flex flex-wrap justify-center gap-2">
+              {["Build a high-end restaurant site", "Scaffold a landing page", "Explain email extraction"].map((s) => (
+                <button
+                  key={s}
+                  type="button"
+                  onClick={() => setInput(s)}
+                  className="rounded-full border border-line px-3 py-1.5 text-xs hover:border-indigo"
+                >
+                  {s}
+                </button>
+              ))}
             </div>
           </div>
         ) : null}
+
         {messages.map((m, i) => (
-          <div
-            key={i}
-            className={`flex ${m.role === "user" ? "justify-end" : "justify-start"}`}
-          >
+          <div key={i} className={`flex ${m.role === "user" ? "justify-end" : "justify-start"}`}>
             <div
-              className={`max-w-[min(36rem,90%)] rounded-2xl px-4 py-2.5 text-sm leading-relaxed ${
-                m.role === "user" ? "bg-fg text-bg" : "border border-line bg-menu"
+              className={`max-w-[min(42rem,92%)] rounded-2xl px-4 py-3 ${
+                m.role === "user"
+                  ? "bg-fg text-bg"
+                  : m.role === "system"
+                    ? "border border-dashed border-line bg-transparent text-muted"
+                    : "border border-line bg-menu"
               }`}
             >
-              <p className="whitespace-pre-wrap">{m.text}</p>
+              {m.role === "model" && m.kind === "harness" ? (
+                <div className="mb-2 text-[10px] font-semibold uppercase tracking-wide text-indigo">Harness output</div>
+              ) : null}
+              {m.role === "user" ? (
+                <p className="text-sm leading-relaxed">{m.text}</p>
+              ) : (
+                renderBody(m.text)
+              )}
             </div>
           </div>
         ))}
-        {busy ? (
+        {busy && !(harness && harness.status !== "completed") ? (
           <div className="flex justify-start">
             <div className="rounded-2xl border border-line bg-menu px-4 py-2 text-sm text-muted">Thinking…</div>
           </div>
@@ -2044,11 +2233,12 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
         <div ref={bottomRef} />
       </div>
 
-      {error ? <p className="px-4 text-sm text-red-500">{error}</p> : null}
+      {error ? <p className="px-4 pb-1 text-sm text-red-500">{error}</p> : null}
 
+      {/* Composer */}
       <div className="border-t border-line p-3">
-        <div className="mx-auto flex max-w-3xl gap-2">
-          <input
+        <div className="mx-auto flex max-w-3xl items-end gap-2">
+          <textarea
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => {
@@ -2057,18 +2247,22 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
                 void send();
               }
             }}
-            placeholder="Message Gemini…"
-            className="h-11 flex-1 rounded-full border border-line bg-menu px-4 text-sm outline-none focus:border-indigo"
+            rows={1}
+            placeholder="Message Gemini — or ask to build a website / app…"
+            className="max-h-32 min-h-[2.75rem] flex-1 resize-none rounded-2xl border border-line bg-menu px-4 py-3 text-sm outline-none focus:border-indigo"
           />
           <button
             type="button"
             disabled={busy || !input.trim()}
             onClick={() => void send()}
-            className="h-11 rounded-full bg-fg px-5 text-sm font-medium text-bg disabled:opacity-40"
+            className="h-11 shrink-0 rounded-full bg-fg px-5 text-sm font-medium text-bg disabled:opacity-40"
           >
-            Send
+            {busy ? "…" : "Send"}
           </button>
         </div>
+        <p className="mx-auto mt-1.5 max-w-3xl text-[10px] text-muted">
+          Builds queue to the long-running Gemini harness on GitHub Actions. Status refreshes every 0.5s.
+        </p>
       </div>
     </div>
   );

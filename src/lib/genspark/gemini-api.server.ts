@@ -133,10 +133,22 @@ export async function generateGeminiReply(input: {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          systemInstruction: {
+            parts: [
+              {
+                text:
+                  "You are Gemini inside Genspark AI Studio. Be concise and helpful. " +
+                  "For casual chat, reply naturally in short paragraphs. " +
+                  "When the user asks to build a website or app, do NOT dump a giant HTML file in chat. " +
+                  "Instead outline a short plan and say the Processor Harness will generate project files. " +
+                  "Never claim you cannot host — the platform queues a harness job for builds.",
+              },
+            ],
+          },
           contents,
           generationConfig: {
-            temperature: 0.8,
-            maxOutputTokens: 2048,
+            temperature: 0.75,
+            maxOutputTokens: 4096,
           },
         }),
         signal: AbortSignal.timeout(45_000),

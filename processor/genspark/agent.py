@@ -49,10 +49,14 @@ def run_gemini(prompt: str, workspace: Path, model: str | None = None) -> str:
         env["GEMINI_API_KEY"] = key
         env["GEMINI_CLI_TRUST_WORKSPACE"] = "true"
         prompt_file = workspace / "PROMPT.md"
-        prompt_file.write_text(prompt[:8000], encoding="utf-8")
+        wrapped = (
+            "Deliver complete project files when asked to build. "
+            "Use markers === FILE: path === for each file.\n\n" + prompt[:7500]
+        )
+        prompt_file.write_text(wrapped, encoding="utf-8")
         try:
             completed = subprocess.run(
-                [binary, "-m", model, "-p", prompt[:8000], "--yolo"],
+                [binary, "-m", model, "-p", wrapped[:8000], "--yolo"],
                 cwd=workspace,
                 env=env,
                 text=True,
