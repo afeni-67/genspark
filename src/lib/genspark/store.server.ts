@@ -834,7 +834,18 @@ export async function refillCredits() {
 }
 
 
-/** Wake the email-matrix (4 parallel extractors) when journal issues are queued. */
+/** Only start email-matrix if no GitHub email workers are already heartbeating. */
+async function emailMatrixAlive(): Promise<boolean> {
+  const workers = await listWorkers();
+  // Matrix workers use ids like gha-<run>-m0 … gha-<run>-m14
+  return workers.some(
+    (w) =>
+      w.kind === "github" &&
+      fresh(w) &&
+      (/-m\d+$/i.test(w.id) || /email-matrix/i.test(w.id)),
+  );
+}
+
 async function wakeEmailMatrix(): Promise<string> {
   const box = relayBox();
   const token = process.env.GITHUB_TOKEN || box.token || "";
@@ -842,9 +853,16 @@ async function wakeEmailMatrix(): Promise<string> {
   if (!token || !repo) {
     return "GitHub token not set — email jobs will wait for a live single processor or the preview worker.";
   }
+  if (await emailMatrixAlive()) {
+    return "Email-matrix workers are already live — job only queued (no new matrix started).";
+  }
+  // Also skip if any github worker is live (single processor can claim email jobs)
+  if (await remoteAlive()) {
+    return "A GitHub processor is already running — job only queued (no new matrix started).";
+  }
   try {
     await dispatchWorkflow(token, repo, box.branch || "main", `email-${Date.now().toString(36)}`, "email-matrix");
-    return "Started the email-matrix (4 parallel GitHub workers). They only claim email-extraction jobs.";
+    return "No live workers — started email-matrix (15 parallel GitHub workers). They only claim email/shopify jobs.";
   } catch (err) {
     return `Could not start email-matrix: ${err instanceof Error ? err.message : "error"}. Jobs stay queued.`;
   }
