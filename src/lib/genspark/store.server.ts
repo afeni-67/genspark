@@ -147,10 +147,20 @@ async function upsertWorker(worker: WorkerBeat) {
   await database.collection("workers").updateOne({ id: worker.id }, { $set: worker }, { upsert: true });
 }
 
-async function readJobs(): Promise<Job[]> {
+async function readJobs(ownerId?: string): Promise<Job[]> {
   const database = await db();
-  if (!database) return [...mem().jobs].sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
-  const rows = await database.collection<Job & { _id?: unknown }>("jobs").find({}).sort({ createdAt: -1 }).limit(40).toArray();
+  if (!database) {
+    let rows = [...mem().jobs];
+    if (ownerId) rows = rows.filter((j) => !j.ownerId || j.ownerId === ownerId);
+    return rows.sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1)).slice(0, 300);
+  }
+  const filter = ownerId ? { ownerId } : {};
+  const rows = await database
+    .collection<Job & { _id?: unknown }>("jobs")
+    .find(filter)
+    .sort({ createdAt: -1 })
+    .limit(300)
+    .toArray();
   return rows.map((row) => withoutMongoId(row));
 }
 
@@ -530,10 +540,10 @@ export async function cancelJob(id: string) {
   }
 }
 
-export async function snapshot(): Promise<WorkspaceState> {
+export async function snapshot(ownerId?: string): Promise<WorkspaceState> {
   ensureLoop();
   await mongo();
-  const [credits, jobs, workers] = await Promise.all([getCredits(), readJobs(), listWorkers()]);
+  const [credits, jobs, workers] = await Promise.all([getCredits(), readJobs(ownerId), listWorkers()]);
   const preview = workers.find((w) => w.id === PREVIEW_ID) || previewWorker();
   const github = workers.find((w) => w.kind === "github" && fresh(w)) || null;
   return {

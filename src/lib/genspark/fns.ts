@@ -22,7 +22,12 @@ import {
 } from "./gemini-keys.server";
 import { fetchGeminiModels, generateGeminiReply } from "./gemini-api.server";
 
-export const getWorkspace = createServerFn({ method: "GET" }).handler(async () => snapshot());
+export const getWorkspace = createServerFn({ method: "GET" })
+  .validator((input: unknown) => {
+    if (input == null || input === undefined) return {};
+    return z.object({ ownerId: z.string().max(64).optional() }).parse(input);
+  })
+  .handler(async ({ data }) => snapshot(data?.ownerId));
 
 const enqueueSchema = z.object({
   type: z.enum(["email-extraction", "ai-agent", "shopify-extraction"]),

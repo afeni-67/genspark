@@ -175,7 +175,7 @@ export function GensparkApp() {
     let stop = false;
     const pull = async () => {
       try {
-        const next = await getWorkspace();
+        const next = await getWorkspace({ data: { ownerId: authUser?.id } });
         if (!stop) {
           setState(next);
           setError("");
@@ -1969,7 +1969,7 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
     let stop = false;
     const tick = async () => {
       try {
-        const snap = await getWorkspace();
+        const snap = await getWorkspace({ data: { ownerId } });
         if (stop) return;
         const job = (snap.jobs || []).find((j) => j.id === harness.jobId);
         if (!job) return;
@@ -2057,7 +2057,7 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
         },
       });
 
-      const snap = await getWorkspace();
+      const snap = await getWorkspace({ data: { ownerId } });
       const mine = (snap.jobs || [])
         .filter((j) => j.type === "ai-agent")
         .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))[0];
@@ -2252,7 +2252,7 @@ function ShopifyExtractPage({
     let stop = false;
     const tick = async () => {
       try {
-        const snap = await getWorkspace();
+        const snap = await getWorkspace({ data: { ownerId } });
         if (stop) return;
         const jobs = (snap.jobs || []).filter((j) => activeJobIds.includes(j.id));
         const merged = new Map<string, EmailHit>();
@@ -2477,11 +2477,10 @@ function EmailHistoryPanel({
     let stop = false;
     const tick = async () => {
       try {
-        const snap = await getWorkspace();
+        const snap = await getWorkspace({ data: { ownerId } });
         if (stop) return;
         const list = (snap.jobs || [])
           .filter((j) => j.type === "email-extraction" || j.type === "shopify-extraction")
-          .filter((j) => !ownerId || !j.ownerId || j.ownerId === ownerId)
           .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
         setJobs(list);
       } catch (err) {
@@ -2687,7 +2686,7 @@ function JournalExtractPage({
     let cancelled = false;
     const tick = async () => {
       try {
-        const snap = await getWorkspace();
+        const snap = await getWorkspace({ data: { ownerId } });
         if (cancelled) return;
         const jobs = (snap.jobs || []).filter((j) => activeJobIds.includes(j.id));
         const merged = new Map<string, EmailHit>();
