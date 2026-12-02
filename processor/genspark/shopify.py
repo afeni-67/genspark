@@ -1,73 +1,84 @@
-"""Extract public contact emails from storefront websites (Shopify-oriented)."""
-from __future__ import annotations
+"""Fast parallel extraction of public emails from storefront websites (Shopify-oriented)."""
+from __future__
 
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urlparse
 
 import requests
-from bs4 import BeautifulSoup
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
 )
 
+# Contact-heavy paths first so we can short-circuit when enough emails found
 PATHS = [
     "/",
     "/pages/contact",
     "/pages/contact-us",
+    "/contact",
     "/pages/about",
     "/pages/about-us",
-    "/contact",
     "/pages/support",
-    "/policies/contact-information",
     "/pages/customer-service",
+    "/policies/contact-information",
+    "/pages/help",
+    "/pages/faq",
+    "/pages/privacy-policy",
+    "/policies/privacy-policy",
 ]
 
 TLD_COUNTRY = {
-    "uk": "United Kingdom",
-    "gb": "United Kingdom",
-    "us": "United States",
-    "ca": "Canada",
-    "au": "Australia",
-    "de": "Germany",
-    "fr": "France",
-    "es": "Spain",
-    "it": "Italy",
-    "nl": "Netherlands",
-    "in": "India",
-    "ng": "Nigeria",
-    "za": "South Africa",
-    "br": "Brazil",
-    "mx": "Mexico",
-    "sg": "Singapore",
-    "ae": "United Arab Emirates",
-    "nz": "New Zealand",
-    "ie": "Ireland",
-    "se": "Sweden",
-    "no": "Norway",
-    "dk": "Denmark",
-    "jp": "Japan",
-    "ph": "Philippines",
-    "pk": "Pakistan",
+    "uk": "United Kingdom", "gb": "United Kingdom", "us": "United States",
+    "ca": "Canada", "au": "Australia", "de": "Germany", "fr": "France",
+    "es": "Spain", "it": "Italy", "nl": "Netherlands", "in": "India",
+    "ng": "Nigeria", "za": "South Africa", "br": "Brazil", "mx": "Mexico",
+    "sg": "Singapore", "ae": "United Arab Emirates", "nz": "New Zealand",
+    "ie": "Ireland", "se": "Sweden", "no": "Norway", "dk": "Denmark",
+    "jp": "Japan", "ph": "Philippines", "pk": "Pakistan", "bd": "Bangladesh",
+    "my": "Malaysia", "id": "Indonesia", "th": "Thailand", "vn": "Vietnam",
+    "pl": "Poland", "pt": "Portugal", "be": "Belgium", "ch": "Switzerland",
+    "at": "Austria", "tr": "Turkey", "il": "Israel", "kr": "South Korea",
+    "hk": "Hong Kong", "tw": "Taiwan", "ar": "Argentina", "cl": "Chile",
+    "co": "Colombia", "pe": "Peru", "ke": "Kenya", "eg": "Egypt",
 }
 
 EMAIL_RE = re.compile(
-    r"(?:mailto:)?([a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,})",
+    r"(?:mailto:)?([a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,24})",
     re.I,
 )
 
 SKIP = re.compile(
-    r"noreply|no-reply|donotreply|sentry\.|wixpress|example\.com|domain\.com|"
-    r"email\.com|test@|placeholder|your@|cdn\.shopify|myshopify\.com$",
+    r"noreply|no-reply|donotreply|do-not-reply|sentry\.|wixpress|example\.com|"
+    r"domain\.com|email\.com|test@|placeholder|your@|cdn\.shopify|"
+    r"myshopify\.com$|webpack|sentry\.io|github\.com|schema\.org|"
+    r"w3\.org|googleapis|gstatic|cloudflare|jquery",
     re.I,
 )
 
+_session = None
+
+
+def _session_get():
+    global _session
+    if _session is not None:
+        return _session
+    try:
+        import cloudscraper  # type: ignore
+
+        _session = cloudscraper.create_scraper(
+            browser={"browser": "chrome", "platform": "windows", "mobile": False}
+        )
+    except Exception:
+        _session = requests.Session()
+        _session.headers.update({"User-Agent": UA})
+    return _session
+
 
 def _country_host(host: str) -> str:
-    host = host.lower()
+    host = (host or "").lower()
     if host.endswith(".myshopify.com"):
         return "Shopify-hosted"
     parts = host.split(".")
@@ -95,8 +106,11 @@ def _country_html(html: str, fallback: str) -> str:
         (r"mexico|m[eé]xico", "Mexico"),
         (r"singapore", "Singapore"),
         (r"united arab emirates|\buae\b", "United Arab Emirates"),
+        (r"netherlands|holland", "Netherlands"),
+        (r"pakistan", "Pakistan"),
+        (r"bangladesh", "Bangladesh"),
     ]
-    sample = html[:80_000]
+    sample = html[:60_000]
     for pat, name in patterns:
         if re.search(pat, sample, re.I):
             return name
@@ -106,26 +120,21 @@ def _country_html(html: str, fallback: str) -> str:
 def _score(email: str) -> float:
     e = email.lower()
     if SKIP.search(e):
-        return 0.1
-    if re.search(r"\.(png|jpg|jpeg|gif|svg|webp|css|js)$", e):
+        return 0.05
+    if re.search(r"\.(png|jpg|jpeg|gif|svg|webp|css|js|map)$", e):
         return 0.0
-    if re.search(r"support@|hello@|info@|contact@|sales@|orders@|help@|service@", e):
-        return 0.95
-    return 0.78
+    if len(e) > 80 or e.count("@") != 1:
+        return 0.0
+    if re.search(r"support@|hello@|info@|contact@|sales@|orders@|help@|service@|team@|mail@", e):
+        return 0.96
+    return 0.8
 
 
-def _fetch(url: str) -> str:
-    try:
-        import cloudscraper  # type: ignore
-
-        session = cloudscraper.create_scraper(
-            browser={"browser": "chrome", "platform": "windows", "mobile": False}
-        )
-    except Exception:
-        session = requests.Session()
-    r = session.get(
+def _fetch(url: str, timeout: float = 12.0) -> str:
+    sess = _session_get()
+    r = sess.get(
         url,
-        timeout=18,
+        timeout=timeout,
         headers={
             "User-Agent": UA,
             "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
@@ -135,32 +144,42 @@ def _fetch(url: str) -> str:
     )
     if r.status_code >= 400:
         raise RuntimeError(f"HTTP {r.status_code}")
-    return r.text
+    # Cap body size for speed
+    return r.text[:400_000]
 
 
-def _emails_from_html(html: str, source: str, country: str) -> list[dict[str, Any]]:
-    # deobfuscate [at] / [dot]
-    cleaned = re.sub(
+def _deobfuscate(html: str) -> str:
+    html = re.sub(
         r"([a-zA-Z0-9._%+\-]+)\s*\[\s*at\s*\]\s*([a-zA-Z0-9.\-]+)\s*\[\s*dot\s*\]\s*([a-zA-Z]{2,})",
         r"\1@\2.\3",
         html,
         flags=re.I,
     )
-    cleaned = re.sub(
+    html = re.sub(
         r"([a-zA-Z0-9._%+\-]+)\s+at\s+([a-zA-Z0-9.\-]+)\s+dot\s+([a-zA-Z]{2,})",
         r"\1@\2.\3",
-        cleaned,
+        html,
         flags=re.I,
     )
+    html = re.sub(r"&#64;|%40", "@", html)
+    return html
+
+
+def _emails_from_html(html: str, source: str, country: str) -> list[dict[str, Any]]:
+    cleaned = _deobfuscate(html)
     found: dict[str, dict[str, Any]] = {}
+
+    # mailto + plain emails
     for m in EMAIL_RE.finditer(cleaned):
-        email = (m.group(1) or "").lower().strip()
-        if not email or len(email) > 80:
-            continue
+        email = (m.group(1) or "").lower().strip().rstrip(".")
         conf = _score(email)
         if conf < 0.5:
             continue
-        role = "store-contact" if re.search(r"support|help|contact|info|hello|sales|orders|service", email) else "public"
+        role = (
+            "store-contact"
+            if re.search(r"support|help|contact|info|hello|sales|orders|service|team", email)
+            else "public"
+        )
         prev = found.get(email)
         if not prev or prev["confidence"] < conf:
             found[email] = {
@@ -172,6 +191,22 @@ def _emails_from_html(html: str, source: str, country: str) -> list[dict[str, An
                 "name": "",
                 "country": country,
             }
+
+    # JSON-LD / meta email fields
+    for m in re.finditer(r'"email"\s*:\s*"([^"]+@[^"]+)"', cleaned, re.I):
+        email = m.group(1).lower().strip()
+        conf = _score(email)
+        if conf >= 0.5 and (email not in found or found[email]["confidence"] < conf):
+            found[email] = {
+                "email": email,
+                "confidence": conf,
+                "role": "store-contact",
+                "context": country,
+                "source": source,
+                "name": "",
+                "country": country,
+            }
+
     return list(found.values())
 
 
@@ -181,39 +216,34 @@ def extract_store(base_url: str) -> dict[str, Any]:
         raw = "https://" + raw
     parsed = urlparse(raw)
     origin = f"{parsed.scheme}://{parsed.netloc}"
-    host_country = _country_host(parsed.hostname or "")
-    country = host_country
+    country = _country_host(parsed.hostname or "")
     merged: dict[str, dict[str, Any]] = {}
     shopify = "myshopify.com" in (parsed.hostname or "")
 
-    for path in PATHS:
+    def fetch_path(path: str) -> tuple[str, str] | None:
         url = origin if path == "/" else origin + path
         try:
             html = _fetch(url)
+            return url, html
         except Exception:
-            continue
-        if re.search(r"cdn\.shopify\.com|Shopify\.theme|myshopify\.com", html, re.I):
-            shopify = True
-        country = _country_html(html, country)
-        for hit in _emails_from_html(html, url, country):
-            prev = merged.get(hit["email"])
-            if not prev or prev["confidence"] < hit["confidence"]:
-                hit["country"] = country
-                merged[hit["email"]] = hit
-        # JSON-LD / meta
-        for m in re.finditer(r'"email"\s*:\s*"([^"]+@[^"]+)"', html, re.I):
-            email = m.group(1).lower()
-            conf = _score(email)
-            if conf >= 0.5 and (email not in merged or merged[email]["confidence"] < conf):
-                merged[email] = {
-                    "email": email,
-                    "confidence": conf,
-                    "role": "store-contact",
-                    "context": country,
-                    "source": url,
-                    "name": "",
-                    "country": country,
-                }
+            return None
+
+    # Parallel page fetches per store (fast)
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futs = [pool.submit(fetch_path, p) for p in PATHS]
+        for fut in as_completed(futs):
+            item = fut.result()
+            if not item:
+                continue
+            url, html = item
+            if re.search(r"cdn\.shopify\.com|Shopify\.theme|myshopify\.com", html, re.I):
+                shopify = True
+            country = _country_html(html, country)
+            for hit in _emails_from_html(html, url, country):
+                prev = merged.get(hit["email"])
+                if not prev or prev["confidence"] < hit["confidence"]:
+                    hit["country"] = country
+                    merged[hit["email"]] = hit
 
     return {
         "url": origin,
@@ -223,8 +253,13 @@ def extract_store(base_url: str) -> dict[str, Any]:
     }
 
 
-def extract_batch(urls: list[str]) -> dict[str, Any]:
-    list_urls = urls[:40]
+def extract_batch(
+    urls: list[str],
+    store_workers: int = 16,
+    on_progress: Any = None,
+) -> dict[str, Any]:
+    """Extract many stores in parallel. on_progress(merged_hits, stores_done, failures)."""
+    list_urls = urls[:80]
     merged: dict[str, dict[str, Any]] = {}
     by_country: dict[str, int] = {}
     failures: list[str] = []
@@ -233,7 +268,7 @@ def extract_batch(urls: list[str]) -> dict[str, Any]:
     def one(u: str):
         return extract_store(u)
 
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    with ThreadPoolExecutor(max_workers=store_workers) as pool:
         futs = {pool.submit(one, u): u for u in list_urls}
         for fut in as_completed(futs):
             u = futs[fut]
@@ -247,6 +282,11 @@ def extract_batch(urls: list[str]) -> dict[str, Any]:
                         merged[e] = hit
             except Exception as exc:  # noqa: BLE001
                 failures.append(f"{u}: {exc}")
+            if on_progress and (stores + len(failures)) % 3 == 0:
+                try:
+                    on_progress(list(merged.values()), stores, failures)
+                except Exception:
+                    pass
 
     for hit in merged.values():
         c = hit.get("country") or "Unknown"
@@ -260,7 +300,7 @@ def extract_batch(urls: list[str]) -> dict[str, Any]:
         "hits": hits,
         "byCountry": by_country,
         "stores": stores,
-        "failures": failures[:30],
+        "failures": failures[:40],
     }
 
 
@@ -287,9 +327,8 @@ def parse_urls(raw: str) -> list[str]:
                 out.append(norm)
             except Exception:
                 continue
-    # unique preserve order
-    seen = set()
-    uniq = []
+    seen: set[str] = set()
+    uniq: list[str] = []
     for u in out:
         k = u.lower()
         if k not in seen:

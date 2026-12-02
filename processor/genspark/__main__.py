@@ -26,11 +26,22 @@ def handle(job: dict, wid: str) -> None:
     kind = job.get("type") or "ai-agent"
     queue.patch(job_id, stage="Reading the claimed job", progress=20)
     if kind == "shopify-extraction":
-        queue.patch(job_id, stage="Shopify store crawl", progress=40)
+        queue.patch(job_id, stage="Shopify store crawl", progress=5)
         raw = job.get("sourceText") or ""
         urls = parse_urls(raw)
+        total = max(len(urls), 1)
+
+        def on_progress(hits, stores_done, failures):
+            pct = min(95, int(100 * stores_done / total))
+            queue.patch(
+                job_id,
+                stage=f"Shopify {stores_done}/{total} stores · {len(hits)} emails",
+                progress=max(5, pct),
+                emails=hits,
+            )
+
         try:
-            result = extract_batch(urls)
+            result = extract_batch(urls, store_workers=16, on_progress=on_progress)
         except Exception as exc:  # noqa: BLE001
             print(traceback.format_exc(), flush=True)
             queue.complete(

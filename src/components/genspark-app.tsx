@@ -2152,7 +2152,7 @@ function ShopifyExtractPage({
             ← Back
           </button>
           <h1 className="text-lg font-semibold">Shopify Extract</h1>
-          <p className="text-xs text-muted">Paste store URLs · any format · country tags · up to 1,000 sites</p>
+          <p className="text-xs text-muted">Paste up to 1,000 store URLs · parallel matrix · every public contact email · country tags</p>
         </div>
         <button type="button" onClick={onOpenLibrary} className="rounded-full border border-line px-3 py-1.5 text-sm">
           Library

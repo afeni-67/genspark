@@ -986,7 +986,7 @@ export async function enqueueShopifyStores(input: {
   if (!urls.length) throw new Error("No valid website URLs found in the paste.");
 
   // Chunk for matrix workers (40 stores per job)
-  const chunkSize = 40;
+  const chunkSize = 70;
   const chunks: string[][] = [];
   for (let i = 0; i < urls.length; i += chunkSize) {
     chunks.push(urls.slice(i, i + chunkSize));
@@ -997,7 +997,7 @@ export async function enqueueShopifyStores(input: {
     const chunk = chunks[i]!;
     const { job } = await enqueue({
       type: "shopify-extraction",
-      title: `Shopify extract · batch ${i + 1}/${chunks.length} · ${chunk.length} stores`,
+      title: `Shopify · ${chunk.length} stores · batch ${i + 1}/${chunks.length}`,
       prompt: `Extract public contact emails from these store websites. Categorize by country.`,
       sourceType: "text",
       sourceUrl: "",
