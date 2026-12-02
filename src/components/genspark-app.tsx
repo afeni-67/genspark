@@ -36,6 +36,7 @@ import {
   startJournalExtraction,
   startShopifyExtraction,
   parseShopifyWebsites,
+  startEmailMatrixWorkers,
   loginWorkspaceUser,
   registerWorkspaceUser,
   getGeminiKeys,
@@ -1547,6 +1548,29 @@ function SettingsPanel({ state, theme, onTheme, onBack }: { state: WorkspaceStat
           >
             {busy ? "Starting…" : "Start processor and arm the 3-hour overlap"}
           </button>
+          <button
+            type="button"
+            className="mt-2 h-11 w-full rounded-full border border-line px-4 text-sm font-medium"
+            onClick={() => {
+              void (async () => {
+                setBusy(true);
+                setNote("");
+                try {
+                  const r = await startEmailMatrixWorkers({ data: {} });
+                  setNote(r.detail);
+                } catch (err) {
+                  setNote(err instanceof Error ? err.message : "Could not start matrix");
+                } finally {
+                  setBusy(false);
+                }
+              })();
+            }}
+          >
+            Start 15 email-matrix workers (6 hours)
+          </button>
+          <p className="mt-1 text-[11px] text-muted">
+            Starts the long-running matrix once. Queueing jobs only inserts into MongoDB — it does not spawn new workers.
+          </p>
           {note ? <p className="mt-3 text-sm text-muted">{note}</p> : null}
           <div className="mt-4 grid gap-2 text-sm sm:grid-cols-2">
             <p className="rounded-2xl bg-bg px-3 py-3">

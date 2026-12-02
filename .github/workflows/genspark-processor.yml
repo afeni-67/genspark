@@ -39,7 +39,7 @@ jobs:
   process:
     if: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.mode != 'email-matrix' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 360
+    timeout-minutes: 370
     steps:
       - uses: actions/checkout@v4
 
@@ -67,7 +67,7 @@ jobs:
           GEMINI_MODEL: ${{ secrets.GEMINI_MODEL }}
           GEMINI_CLI_TRUST_WORKSPACE: "true"
           GITHUB_RUN_ID: ${{ github.run_id }}
-          MAX_HOURS: "5.75"
+          MAX_HOURS: "6"
           RELAY_SLOT: ${{ github.event.inputs.slot || 'scheduled' }}
           # Empty JOB_TYPES = claim any job (AI agent + email)
         run: |
@@ -82,7 +82,7 @@ jobs:
   email-matrix:
     if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'email-matrix' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 370
     strategy:
       fail-fast: false
       matrix:
@@ -105,7 +105,7 @@ jobs:
           GITHUB_RUN_ID: ${{ github.run_id }}
           MATRIX_INDEX: ${{ matrix.worker }}
           JOB_TYPES: email-extraction,shopify-extraction
-          MAX_HOURS: "1.75"
+          MAX_HOURS: "6"
           RELAY_SLOT: email-matrix-${{ matrix.worker }}
         run: |
           test -n "$MONGODB_URI" || { echo "Add the MONGODB_URI secret (same URL the website uses)."; exit 1; }

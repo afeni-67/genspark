@@ -847,26 +847,38 @@ async function emailMatrixAlive(): Promise<boolean> {
 }
 
 async function wakeEmailMatrix(): Promise<string> {
+  // Jobs are only inserted into MongoDB. Long-running matrix workers (15 x 6h)
+  // claim them. We do NOT dispatch a new matrix on every queue.
+  if (await emailMatrixAlive()) {
+    return "Queued only — live email-matrix workers will claim this job (no new matrix).";
+  }
+  if (await remoteAlive()) {
+    return "Queued only — a GitHub processor is live and will claim this job (no new matrix).";
+  }
+  return "Queued in MongoDB. Start the 15-worker matrix once from Settings (or Actions) if no workers are running.";
+}
+
+/** Explicit one-shot start of the 15 x 6h email matrix (Settings / admin only). */
+export async function startEmailMatrix(): Promise<{ ok: boolean; detail: string }> {
+  ensureLoop();
+  if (await emailMatrixAlive()) {
+    return { ok: true, detail: "Email-matrix already live — not starting another." };
+  }
   const box = relayBox();
   const token = process.env.GITHUB_TOKEN || box.token || "";
   const repo = process.env.GITHUB_REPO || box.repo || "";
   if (!token || !repo) {
-    return "GitHub token not set — email jobs will wait for a live single processor or the preview worker.";
-  }
-  if (await emailMatrixAlive()) {
-    return "Email-matrix workers are already live — job only queued (no new matrix started).";
-  }
-  // Also skip if any github worker is live (single processor can claim email jobs)
-  if (await remoteAlive()) {
-    return "A GitHub processor is already running — job only queued (no new matrix started).";
+    return { ok: false, detail: "GitHub token/repo not configured in Settings." };
   }
   try {
-    await dispatchWorkflow(token, repo, box.branch || "main", `email-${Date.now().toString(36)}`, "email-matrix");
-    return "No live workers — started email-matrix (15 parallel GitHub workers). They only claim email/shopify jobs.";
+    await dispatchWorkflow(token, repo, box.branch || "main", `email-6h-${Date.now().toString(36)}`, "email-matrix");
+    pushLog("Started 15-worker email-matrix (6h). Jobs are claimed from Mongo only.");
+    return { ok: true, detail: "Started 15 matrix workers for ~6 hours. Queue jobs anytime — they will not spawn more workers." };
   } catch (err) {
-    return `Could not start email-matrix: ${err instanceof Error ? err.message : "error"}. Jobs stay queued.`;
+    return { ok: false, detail: err instanceof Error ? err.message : "Dispatch failed" };
   }
 }
+
 
 export async function probeJournalUrl(url: string) {
   ensureLoop();

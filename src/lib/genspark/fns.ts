@@ -7,6 +7,7 @@ import {
   enqueueJournalIssues,
   enqueueShopifyStores,
   probeJournalUrl,
+  startEmailMatrix,
   refillCredits,
   snapshot,
 } from "./store.server";
@@ -143,3 +144,8 @@ export const startShopifyExtraction = createServerFn({ method: "POST" })
     z.object({ raw: z.string().min(3).max(500_000), ownerId: z.string().max(64).optional() }).parse(input),
   )
   .handler(async ({ data }) => enqueueShopifyStores(data));
+
+
+export const startEmailMatrixWorkers = createServerFn({ method: "POST" })
+  .validator((input: unknown) => z.object({}).parse(input ?? {}))
+  .handler(async () => startEmailMatrix());

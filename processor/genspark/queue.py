@@ -60,7 +60,7 @@ def reclaim_stale() -> int:
 
 
 def claim_next(worker_id: str, job_types: list[str] | None = None) -> dict[str, Any] | None:
-    """Claim the oldest queued job.
+    """Atomically claim the oldest queued job (one worker only — findOneAndUpdate).
 
     job_types:
       - None / empty  → any job (default single processor / AI-agent friendly)
