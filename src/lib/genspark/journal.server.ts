@@ -264,8 +264,25 @@ function groupByYear(issues: JournalIssue[]): JournalArchive[] {
     }));
 }
 
+function normalizeJournalUrl(raw: string): string {
+  const trimmed = raw.trim();
+  try {
+    const u = new URL(trimmed.includes("://") ? trimmed : `https://${trimmed}`);
+    const host = u.hostname.toLowerCase();
+    // User often types rael.ua.es; live OJS is raei.ua.es (Alicante Journal of English Studies)
+    if (host === "rael.ua.es" || host === "www.rael.ua.es") {
+      u.hostname = "raei.ua.es";
+      return u.toString();
+    }
+    return u.toString();
+  } catch {
+    return trimmed;
+  }
+}
+
 export async function probeJournal(rawUrl: string): Promise<JournalProbe> {
-  const url = rawUrl.trim();
+  const url = normalizeJournalUrl(rawUrl);
+
   if (!isPublicHttp(url)) {
     return {
       url,
