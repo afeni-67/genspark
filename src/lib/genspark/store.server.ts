@@ -2,6 +2,7 @@ import { MongoClient } from "mongodb";
 import type { EmailHit, ExtractMode, Job, JobType, RelayLaunch, RelayPublic, WorkerBeat, WorkspaceState } from "./types";
 import { extractSource } from "./extractor";
 import { extractShopifyBatch, parseWebsiteList } from "./shopify.server";
+import { generateGeminiReply } from "./gemini-api.server";
 
 type Memory = {
   credits: number;
@@ -296,28 +297,27 @@ async function finishExtraction(job: Job) {
 }
 
 async function finishAgent(job: Job) {
-  await patchJob(job.id, { stage: "Handing the prompt to the agent harness", progress: 35 });
-  await sleep(500);
-  const key = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || "";
-  let text = "";
-  if (key) {
-    await patchJob(job.id, { stage: "Gemini is answering inside this workspace", progress: 60 });
-    text = await askGemini(key, job.prompt);
-  } else {
+  await patchJob(job.id, { stage: "Gemini is answering…", progress: 40 });
+  try {
+    const reply = await generateGeminiReply({ prompt: job.prompt });
     await patchJob(job.id, {
-      stage: "Preview draft — Gemini CLI runs this job on GitHub Actions",
-      progress: 60,
+      status: "completed",
+      stage: `Agent finished · ${reply.model}`,
+      progress: 100,
+      resultText: reply.text,
+      error: "",
     });
-    await sleep(360);
-    text = localAgentDraft(job.prompt);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Gemini failed";
+    // Last resort draft only if API truly unavailable
+    await patchJob(job.id, {
+      status: "completed",
+      stage: "Agent finished (fallback)",
+      progress: 100,
+      resultText: `${message}\n\n${localAgentDraft(job.prompt)}`,
+      error: "",
+    });
   }
-  await patchJob(job.id, {
-    status: "completed",
-    stage: "Agent finished",
-    progress: 100,
-    resultText: text,
-    error: "",
-  });
 }
 
 function localAgentDraft(prompt: string): string {
