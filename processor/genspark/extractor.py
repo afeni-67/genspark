@@ -179,7 +179,7 @@ _BROWSER_HEADERS = {
 }
 
 
-def _is_challenge(data, ctype=""):
+def _is_challenge(data, ctype: str = "") -> bool:
     from genspark.tough_fetch import is_challenge
     return is_challenge(data, ctype)
 
@@ -326,78 +326,136 @@ def extract_source(text: str = "", url: str = "", mode: str = "emails-only") -> 
             # 1) Direct PDFs on the issue page (WordPress journals, some OJS galleys)
             pdfs = _issue_pdf_urls(url, html)
 
-            # 2) OJS / PKP: issue TOC lists article/view/ID — resolve each article PDF
+            # 2) OJS / PKP (classic + clean URLs like raei.ua.es):
+            #    issue page → article/view/{id} → galley PDF article/view/{id}/{galleyId}
+            #    or article/download/{id}/{galleyId} or *.pdf
             article_ids: list[str] = []
             article_urls: list[str] = []
+            galley_pdfs: list[str] = []
+
             for a in soup.find_all("a", href=True):
                 href = urljoin(url, a["href"]).split("#")[0]
                 if not _public(href):
                     continue
-                if urlparse(href).netloc and urlparse(href).netloc != host:
+                # Same host preferred; allow same registrable domain for ua.es mirrors
+                try:
+                    h = urlparse(href).netloc.lower()
+                except Exception:
                     continue
-                m = re.search(r"/article/view/(\d+)", href)
+                if h and h != host and not (host.endswith(".ua.es") and h.endswith(".ua.es")):
+                    # still allow pure PDF on CDN later via meta
+                    if not href.lower().endswith(".pdf"):
+                        continue
+
+                # Direct galley: /article/view/123/456  (RAEI style PDF button)
+                gm = re.search(r"/article/view/(\d+)/(\d+)/?$", href)
+                if gm:
+                    galley_pdfs.append(href)
+                    article_ids.append(gm.group(1))
+                    continue
+
+                # Article landing: /article/view/123
+                m = re.search(r"/article/view/(\d+)/?$", href)
                 if m:
                     article_ids.append(m.group(1))
                     article_urls.append(href)
                     continue
-                # Generic article paths used by MDPI, Sciendo, custom CMS
+
+                # Classic download path
+                if re.search(r"/article/download/\d+", href, re.I):
+                    galley_pdfs.append(href)
+                    continue
+
+                # Generic article paths
                 if re.search(r"/(articles?|paper|full)/[\w\-./]+", href, re.I) and not re.search(
                     r"\.(png|jpg|css|js)$", href, re.I
                 ):
                     article_urls.append(href)
+
+                # Explicit PDF file links on TOC
+                if re.search(r"\.pdf(\?|$)", href, re.I) or "/pdf/" in href.lower():
+                    if not re.search(r"copyright|template|form|guide|author.?guid", href, re.I):
+                        galley_pdfs.append(href)
+
             article_ids = list(dict.fromkeys(article_ids))
             article_urls = list(dict.fromkeys(article_urls))
+            pdfs.extend(galley_pdfs)
 
-            for aid in article_ids[:80]:
-                art_url = urljoin(url, f"../article/view/{aid}")
-                # Prefer absolute journal article URL
+            # Resolve each article landing → PDF galley + citation_pdf_url
+            for aid in article_ids[:100]:
+                candidates = [
+                    urljoin(url, f"../article/view/{aid}"),
+                    urljoin(url, f"/article/view/{aid}"),
+                ]
+                # recover absolute with journal path prefix
                 try:
                     base = f"{urlparse(url).scheme}://{host}"
-                    # recover journal path prefix e.g. /index.php/journal/
-                    prefix_m = re.search(r"(https?://[^/]+/index\.php/[^/]+/)", url)
+                    prefix_m = re.search(r"(https?://[^/]+(?:/index\.php/[^/]+)?/)", url)
                     if prefix_m:
-                        art_url = prefix_m.group(1) + f"article/view/{aid}"
-                    else:
-                        art_url = f"{base}/index.php/journal/article/view/{aid}"
+                        candidates.append(prefix_m.group(1) + f"article/view/{aid}")
+                    candidates.append(f"{base}/article/view/{aid}")
+                    candidates.append(f"{base}/index.php/journal/article/view/{aid}")
                 except Exception:
                     pass
-                try:
-                    adata, _ = _fetch(art_url)
-                except Exception:
+
+                art_url = None
+                ahtml = ""
+                for cand in dict.fromkeys(candidates):
+                    try:
+                        adata, _ = _fetch(cand)
+                    except Exception:
+                        continue
+                    if adata[:4] == b"%PDF":
+                        pdfs.append(cand)
+                        art_url = cand
+                        break
+                    ahtml = adata.decode("utf-8", "ignore")
+                    if _is_challenge(ahtml):
+                        continue
+                    # success if page has galley or title
+                    if re.search(r"/article/view/\d+/\d+|citation_pdf_url|application/pdf", ahtml, re.I):
+                        art_url = cand
+                        break
+                    if len(ahtml) > 500:
+                        art_url = cand
+                        break
+                if not art_url:
                     continue
-                if adata[:4] == b"%PDF":
-                    pdfs.append(art_url)
-                    continue
-                ahtml = adata.decode("utf-8", "ignore")
+
                 pages.append(art_url)
-                # citation_pdf_url meta
-                meta = re.search(
-                    r'citation_pdf_url"\s+content="([^"]+)"', ahtml, re.I
-                )
+                if not ahtml:
+                    try:
+                        adata, _ = _fetch(art_url)
+                        if adata[:4] == b"%PDF":
+                            pdfs.append(art_url)
+                            continue
+                        ahtml = adata.decode("utf-8", "ignore")
+                    except Exception:
+                        continue
+
+                # meta citation_pdf_url
+                meta = re.search(r'citation_pdf_url"\s+content="([^"]+)"', ahtml, re.I)
                 if meta:
                     pdfs.append(urljoin(art_url, meta.group(1)))
-                # article/download/ID/GALLEY[/FILE]
-                for dm in re.finditer(
-                    r'href=["\']([^"\']*article/download/' + re.escape(aid) + r'[^"\']*)["\']',
-                    ahtml,
-                    re.I,
-                ):
+
+                # galley links on article page: view/id/galley or download
+                for gm in re.finditer(r'href=["\']([^"\']*article/view/\d+/\d+[^"\']*)["\']', ahtml, re.I):
+                    pdfs.append(urljoin(art_url, gm.group(1).replace("&amp;", "&")))
+                for dm in re.finditer(r'href=["\']([^"\']*article/download/\d+[^"\']*)["\']', ahtml, re.I):
                     pdfs.append(urljoin(art_url, dm.group(1).replace("&amp;", "&")))
-                for dm in re.finditer(
-                    rf"article/download/{aid}/\d+(?:/\d+)?", ahtml, re.I
-                ):
-                    pdfs.append(urljoin(art_url, dm.group(0)))
-                # fallback: any .pdf on article page except site-wide forms
                 for pm in re.finditer(r'href=["\']([^"\']+\.pdf[^"\']*)["\']', ahtml, re.I):
                     href = urljoin(art_url, pm.group(1))
                     if re.search(r"copyright|template|form|guide", href, re.I):
                         continue
                     pdfs.append(href)
 
-            # Generic article pages (non-OJS): pull PDF links + light HTML author text
+                # HTML fallback emails from article page (corresponding author blocks)
+                blobs.append((art_url, BeautifulSoup(ahtml, "html.parser").get_text(" ", strip=True)[:25000]))
+
+            # Generic non-OJS article URLs
             for art_url in article_urls[:80]:
-                if "/article/view/" in art_url:
-                    continue  # already handled
+                if re.search(r"/article/view/\d+", art_url):
+                    continue
                 try:
                     adata, _ = _fetch(art_url)
                 except Exception:
@@ -415,9 +473,7 @@ def extract_source(text: str = "", url: str = "", mode: str = "emails-only") -> 
                     if re.search(r"copyright|template|form|guide", href, re.I):
                         continue
                     pdfs.append(href)
-                # HTML-side emails as last resort for this article
-                if not meta:
-                    blobs.append((art_url, BeautifulSoup(ahtml, "html.parser").get_text(" ", strip=True)[:20000]))
+                blobs.append((art_url, BeautifulSoup(ahtml, "html.parser").get_text(" ", strip=True)[:20000]))
 
             pdfs = [
                 p
