@@ -57,7 +57,7 @@ import {
 
 type Phase = "idle" | "need-source" | "need-mode";
 type ChatMsg = { role: "user" | "assistant"; text: string };
-type View = "home" | "chat" | "library" | "settings" | "journal" | "shopify";
+type View = "home" | "chat" | "library" | "settings" | "journal" | "shopify" | "aistudio";
 
 const SALE_END = Date.parse("2026-12-02T23:59:59Z");
 
@@ -491,6 +491,10 @@ export function GensparkApp() {
           />
         ) : null}
 
+        {view === "aistudio" ? (
+          <AiStudioPage onBack={() => setView("home")} ownerId={authUser?.id} />
+        ) : null}
+
         {view === "settings" ? (
           <SettingsPanel
             state={state}
@@ -531,6 +535,10 @@ export function GensparkApp() {
             }
             if (prompt === "__OPEN_SHOPIFY_EXTRACT__") {
               setView("shopify");
+              return;
+            }
+            if (prompt === "__OPEN_AI_STUDIO__") {
+              setView("aistudio");
               return;
             }
             void handleUtterance(prompt);
@@ -1650,8 +1658,8 @@ function AppsPanel({
         onClick={(event) => event.stopPropagation()}
       >
         <Section label="RECOMMENDED">
-          <AppTile label="AI SUPER TEAM" onClick={() => onPick("Super agent: draft the extraction plan")} />
-          <AppTile label="AI MEDIA STUDIO" onClick={() => onPick("Media studio: storyboard the findings")} />
+          <AppTile label="AI SUPER TEAM" onClick={() => onPick("__OPEN_AI_STUDIO__")} />
+          <AppTile label="AI MEDIA STUDIO" onClick={() => onPick("__OPEN_AI_STUDIO__")} />
           <AppTile label="EXTRACT EMAIL" onClick={() => onPick("__OPEN_JOURNAL_EXTRACT__")} />
           <AppTile label="SHOPIFY EXTRACT" onClick={() => onPick("__OPEN_SHOPIFY_EXTRACT__")} />
         </Section>
@@ -1911,6 +1919,120 @@ function AuthScreen({ onAuthed }: { onAuthed: (user: { id: string; email: string
 }
 
 
+
+
+function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: string }) {
+  const [prompt, setPrompt] = useState("");
+  const [model, setModel] = useState("gemini-2.5-flash");
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState("");
+  const [error, setError] = useState("");
+  const [jobId, setJobId] = useState("");
+  const [answer, setAnswer] = useState("");
+  const models = ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash", "gemini-1.5-pro", "gemini-1.5-flash"];
+
+  useEffect(() => {
+    if (!jobId) return;
+    let stop = false;
+    const tick = async () => {
+      try {
+        const snap = await getWorkspace();
+        if (stop) return;
+        const job = (snap.jobs || []).find((j) => j.id === jobId);
+        if (!job) return;
+        if (job.status === "completed") {
+          setAnswer(job.resultText || "Done.");
+          setNote(job.stage || "Agent finished");
+          setBusy(false);
+        } else if (job.status === "failed") {
+          setError(job.error || job.stage || "Agent failed");
+          setBusy(false);
+        } else {
+          setNote(job.stage || job.status);
+        }
+      } catch {
+        /* ignore */
+      }
+    };
+    void tick();
+    const id = window.setInterval(() => void tick(), 2000);
+    return () => {
+      stop = true;
+      window.clearInterval(id);
+    };
+  }, [jobId]);
+
+  async function run() {
+    const text = prompt.trim();
+    if (!text) return;
+    setBusy(true);
+    setError("");
+    setNote("Queueing Gemini harness…");
+    setAnswer("");
+    try {
+      await enqueueWorkspaceJob({
+        data: {
+          type: "ai-agent",
+          title: `AI Studio · ${model}`,
+          prompt: `[model:${model}]\n${text}`.slice(0, 4000),
+          sourceType: "text",
+          sourceUrl: "",
+          sourceText: "",
+          extractMode: "emails-only",
+          ownerId: ownerId || undefined,
+        },
+      });
+      const snap = await getWorkspace();
+      const mine = (snap.jobs || [])
+        .filter((j) => j.type === "ai-agent")
+        .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))[0];
+      if (mine) setJobId(mine.id);
+      setNote("Queued — single processor + multi-key Gemini harness will claim it.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not queue agent job");
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+      <div className="border-b border-line px-4 py-3">
+        <button type="button" onClick={onBack} className="text-xs text-muted hover:text-fg">← Back</button>
+        <h1 className="text-lg font-semibold">AI Studio · Gemini harness</h1>
+        <p className="text-xs text-muted">Multi-key rotation · pick a model · long-running single processor</p>
+      </div>
+      <div className="grid min-h-0 flex-1 lg:grid-cols-2">
+        <div className="min-h-0 overflow-y-auto border-r border-line p-4">
+          <label className="text-xs font-medium text-muted">Model</label>
+          <div className="mt-1 flex flex-wrap gap-1.5">
+            {models.map((m) => (
+              <button key={m} type="button" onClick={() => setModel(m)}
+                className={`rounded-full border px-3 py-1 text-xs ${model === m ? "border-indigo bg-indigo text-white" : "border-line"}`}>{m}</button>
+            ))}
+          </div>
+          <label className="mt-4 block text-xs font-medium text-muted">Prompt</label>
+          <textarea value={prompt} onChange={(e) => setPrompt(e.target.value)} rows={12}
+            placeholder="Ask the Gemini CLI harness… Keys rotate on quota."
+            className="mt-1 w-full rounded-2xl border border-line bg-menu px-3 py-3 text-sm outline-none focus:border-indigo" />
+          <button type="button" disabled={busy || prompt.trim().length < 2} onClick={() => void run()}
+            className="mt-3 h-11 w-full rounded-xl bg-fg text-sm font-medium text-bg disabled:opacity-40">
+            {busy ? "Running…" : "Run with Gemini harness"}
+          </button>
+          {note ? <p className="mt-2 text-sm text-muted">{note}</p> : null}
+          {error ? <p className="mt-2 text-sm text-red-500">{error}</p> : null}
+        </div>
+        <div className="min-h-0 overflow-y-auto p-4">
+          <h2 className="text-sm font-semibold">Output</h2>
+          {answer ? (
+            <pre className="mt-3 whitespace-pre-wrap rounded-2xl border border-line bg-menu p-4 text-sm leading-relaxed">{answer}</pre>
+          ) : (
+            <p className="mt-6 text-center text-sm text-muted">Results appear when the single processor claims the job.</p>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
 
 function ShopifyExtractPage({
   onBack,

@@ -9,7 +9,18 @@ from pathlib import Path
 
 def _keys() -> list[str]:
     raw = os.environ.get("GEMINI_API_KEYS") or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or ""
-    return [k.strip() for k in raw.split(",") if k.strip()]
+    keys = [k.strip() for k in raw.split(",") if k.strip()]
+    if keys:
+        return keys
+    # Fallback: Mongo-registered keys
+    try:
+        from genspark.queue import db
+        rows = list(db().gemini_keys.find({"enabled": {"$ne": False}}, {"key": 1}).limit(30))
+        keys = [str(r.get("key") or "").strip() for r in rows if r.get("key")]
+        return [k for k in keys if k]
+    except Exception:
+        return []
+
 
 
 def _draft(prompt: str) -> str:

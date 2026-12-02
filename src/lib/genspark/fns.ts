@@ -24,7 +24,7 @@ import {
 export const getWorkspace = createServerFn({ method: "GET" }).handler(async () => snapshot());
 
 const enqueueSchema = z.object({
-  type: z.enum(["email-extraction", "ai-agent"]),
+  type: z.enum(["email-extraction", "ai-agent", "shopify-extraction"]),
   title: z.string().min(1).max(120),
   prompt: z.string().max(4000),
   sourceType: z.enum(["text", "url", "sample"]),
