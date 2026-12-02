@@ -41,6 +41,10 @@ EDITORIAL_LOCAL = re.compile(
 CRAWL_HINT = re.compile(r"contact|about|team|editorial|staff|board|author|people|directory|article|issue|archive|toc", re.I)
 UA = "GensparkExtractor/1.1 (+research)"
 
+def _clean_url(u: str) -> str:
+    return re.sub(r"[\u200b-\u200d\u2060\ufeff]", "", (u or "").strip())
+
+
 # Extra patterns for obfuscated / split addresses and mailto links
 MAILTO_RE = re.compile(r"mailto:([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})", re.I)
 # Common JS/CSS obfuscations already handled in _decode; also catch unicode dots
@@ -135,7 +139,7 @@ def extract_from_text(text: str, source: str, mode: str) -> list[dict]:
         ok, confidence, role = _score(raw)
         if not ok:
             continue
-        if mode == "emails-only" and (role == "system" or confidence < 0.55):
+        if mode == "emails-only" and (role == "system" or confidence < 0.50):
             continue
         email = raw.lower()
         start = max(0, match.start() - 72)
@@ -225,13 +229,22 @@ def _issue_pdf_urls(start_url: str, html: str) -> list[str]:
             if not _public(href):
                 continue
             path = href.lower().split("?")[0]
+            text = (anchor.get_text(" ", strip=True) or "").lower()
+            if re.search(r"/article/view/\d+/\d+/?$", path) or re.search(r"/article/download/\d+", path):
+                out.append(href)
+                continue
             if path.endswith(".pdf") or "/issues/files/" in path or "citation_pdf_url" in href:
+                out.append(href)
+                continue
+            if text == "pdf" or text.startswith("pdf ("):
                 out.append(href)
         for m in re.finditer(r"https?://[^\s<>'\"]+\.pdf", blob, re.I):
             href = m.group(0).rstrip(").,;")
             if _public(href):
                 out.append(href)
-        return out
+        for m in re.finditer(r'citation_pdf_url"\s+content="([^"]+)"', blob, re.I):
+            out.append(urljoin(base, m.group(1)))
+        return list(dict.fromkeys(out))
 
     def page_links(blob: str, base: str) -> list[str]:
         links: list[str] = []
@@ -289,6 +302,7 @@ def extract_source(text: str = "", url: str = "", mode: str = "emails-only") -> 
     title = ""
     if text.strip():
         blobs.append(("pasted text", text))
+    url = _clean_url(url) if url else ""
     if url:
         if not _public(url):
             raise ValueError("That address is not a public http(s) page.")

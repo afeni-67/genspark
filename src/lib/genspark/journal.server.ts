@@ -281,7 +281,7 @@ function normalizeJournalUrl(raw: string): string {
 }
 
 export async function probeJournal(rawUrl: string): Promise<JournalProbe> {
-  const url = normalizeJournalUrl(rawUrl);
+  const url = normalizeJournalUrl(rawUrl).replace(/[\u200B-\u200D\u2060\uFEFF]/g, "");
 
   if (!isPublicHttp(url)) {
     return {

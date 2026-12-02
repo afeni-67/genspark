@@ -891,6 +891,12 @@ export async function probeJournalUrl(url: string) {
  * Dedupes by sourceUrl against already-queued/running/completed jobs in this workspace.
  * Fires the email-matrix workers.
  */
+function sanitizeUrl(raw: string): string {
+  return (raw || "")
+    .replace(/[\u200B-\u200D\u2060\uFEFF]/g, "")
+    .trim();
+}
+
 function sortIssuesNewestFirst(issues: { title: string; url: string; year?: string }[]) {
   return [...issues].sort((a, b) => {
     const ya = Number(a.year || (a.title.match(/\b(20\d{2}|19\d{2})\b/) || [])[0] || 0);
@@ -920,7 +926,7 @@ export async function enqueueJournalIssues(input: {
   // ---- BULK: one job in the library, walks all issues until target ----
   if (target > 0) {
     const bulkId = `bulk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
-    const urlBlock = issues.map((iss) => iss.url).join("\n");
+    const urlBlock = issues.map((iss) => sanitizeUrl(iss.url)).filter(Boolean).join("\n");
     const { job } = await enqueue({
       type: "email-extraction",
       title: `Bulk ${target.toLocaleString()} · ${(input.journalTitle || "Journal").slice(0, 48)}`.slice(0, 96),
@@ -961,7 +967,7 @@ export async function enqueueJournalIssues(input: {
       title: `${(input.journalTitle || "Journal").slice(0, 40)} — ${(issue.title || "Issue").slice(0, 50)}`.slice(0, 96),
       prompt: `Extract every public author/editor email from this journal issue. No duplicates.`,
       sourceType: "url",
-      sourceUrl: issue.url,
+      sourceUrl: sanitizeUrl(issue.url),
       sourceText: "",
       extractMode: input.extractMode,
       ownerId: input.ownerId,
