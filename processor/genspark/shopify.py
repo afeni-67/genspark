@@ -1,5 +1,5 @@
 """Fast parallel extraction of public emails from storefront websites (Shopify-oriented)."""
-from __future__
+from __future__ import annotations
 
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
