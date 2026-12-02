@@ -82,11 +82,11 @@ jobs:
   email-matrix:
     if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'email-matrix' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
-        worker: [0, 1, 2, 3]
+        worker: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
     steps:
       - uses: actions/checkout@v4
 

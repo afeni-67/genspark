@@ -50,7 +50,7 @@ function relayBox(): RelayBox {
 function mem(): Memory {
   const g = globalThis as typeof globalThis & { __genspark?: Memory };
   if (!g.__genspark) {
-    g.__genspark = { credits: 100, jobs: [], workers: [], log: [], mongoError: "", queue: "memory" };
+    g.__genspark = { credits: 999999, jobs: [], workers: [], log: [], mongoError: "", queue: "memory" };
   }
   return g.__genspark;
 }
@@ -181,8 +181,8 @@ async function getCredits(): Promise<number> {
   if (!database) return mem().credits;
   const doc = await database.collection<{ value: number }>("meta").findOne({ id: "credits" });
   if (!doc) {
-    await database.collection("meta").insertOne({ id: "credits", value: 100 });
-    return 100;
+    await database.collection("meta").insertOne({ id: "credits", value: 999999 });
+    return 999999;
   }
   return doc.value;
 }
@@ -473,11 +473,9 @@ export async function enqueue(input: {
   targetEmails?: number;
 }): Promise<{ job: Job; note: string }> {
   ensureLoop();
+  // Credits are informational only — no hard limit.
   const cost = input.type === "email-extraction" || input.type === "shopify-extraction" ? 2 : 1;
   const credits = await getCredits();
-  if (credits < cost) {
-    throw new Error("You've used the workspace credits. They refill when a failed job is returned.");
-  }
   const stamp = nowIso();
   const job: Job = {
     id: `job_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
@@ -504,7 +502,8 @@ export async function enqueue(input: {
     bulkId: (input.bulkId || "").slice(0, 64) || undefined,
     targetEmails: input.targetEmails || undefined,
   };
-  await setCredits(credits - cost);
+  // Track spend but never block the queue
+  await setCredits(Math.max(0, credits - cost));
   await writeJob(job);
   const others = (await readJobs()).filter((item) => item.id !== job.id);
   const ahead = others.some(
@@ -828,7 +827,7 @@ export async function armRelay(input: { token: string; repo: string; branch: str
 
 export async function refillCredits() {
   ensureLoop();
-  const next = Math.min(500, (await getCredits()) + 100);
+  const next = (await getCredits()) + 10000;
   await setCredits(next);
   pushLog(`Credits refilled to ${next}`);
   return next;

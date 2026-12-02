@@ -229,7 +229,8 @@ export function GensparkApp() {
     } catch (err) {
       const message = err instanceof Error ? err.message : "Could not queue that job.";
       if (/credits/i.test(message)) {
-        pushAssistant("You've used all your credits. Kindly visit this page to add more: upgrade");
+        // Credits are not a hard gate anymore
+        pushAssistant("Queueing continued. Credits are tracked but not limited.");
         return "";
       }
       setError(message);
