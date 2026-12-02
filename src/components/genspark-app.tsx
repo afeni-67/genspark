@@ -1931,7 +1931,7 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
   const [error, setError] = useState("");
   const [loadingModels, setLoadingModels] = useState(true);
   const [messages, setMessages] = useState<
-    { role: "user" | "model" | "system"; text: string; kind?: "chat" | "harness"; jobId?: string }[]
+    { role: "user" | "model" | "system"; text: string; kind?: "harness"; jobId?: string }[]
   >([]);
   const [harness, setHarness] = useState<{
     jobId: string;
@@ -1951,7 +1951,7 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
           list.find((m) => /flash/i.test(m.id) && !/lite/i.test(m.id))?.id || list[0]?.id || "";
         setModel(preferred);
       } catch (err) {
-        setError(err instanceof Error ? err.message : "Could not load Gemini models");
+        setError(err instanceof Error ? err.message : "Could not load Gemini models from API keys");
       } finally {
         setLoadingModels(false);
       }
@@ -1962,7 +1962,7 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, busy, harness?.stage]);
 
-  // Poll harness job ~every 0.5s until done
+  // Poll harness job every 0.5s
   useEffect(() => {
     if (!harness?.jobId) return;
     if (harness.status === "completed" || harness.status === "failed") return;
@@ -1990,7 +1990,7 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
                 jobId: job.id,
                 text:
                   job.status === "completed"
-                    ? job.resultText || "Harness finished."
+                    ? job.resultText || "Harness finished with empty output."
                     : job.error || job.stage || "Harness failed.",
               },
             ];
@@ -2009,100 +2009,76 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
     };
   }, [harness?.jobId, harness?.status]);
 
-  function isBuildPrompt(text: string): boolean {
-    return /\b(build|create|make|generate|scaffold|code|website|web site|app|project|landing page|html|react|next\.?js)\b/i.test(
-      text,
-    );
-  }
-
   async function send() {
     const text = input.trim();
     if (!text || busy) return;
-    setInput("");
-    setError("");
-    setMessages((prev) => [...prev, { role: "user", text, kind: "chat" }]);
-    setBusy(true);
-
-    // Heavy build → processor Gemini harness (single worker)
-    if (isBuildPrompt(text)) {
-      try {
-        setMessages((prev) => [
-          ...prev,
-          {
-            role: "system",
-            text: "Queued on the Gemini processor harness. Stages will update here…",
-            kind: "harness",
-          },
-        ]);
-        await enqueueWorkspaceJob({
-          data: {
-            type: "ai-agent",
-            title: `AI Studio · ${model || "gemini"} · build`,
-            prompt: [
-              `[model:${model || "gemini-2.0-flash"}]`,
-              "You are the Genspark Gemini CLI harness.",
-              "The user wants a real deliverable (website/app/project).",
-              "Produce complete, ready-to-use source files in the response.",
-              "Structure output with clear file separators like:",
-              "=== FILE: index.html ===",
-              "...content...",
-              "=== FILE: styles.css ===",
-              "Do not refuse. Do not only give advice — generate the files.",
-              "",
-              "User request:",
-              text,
-            ].join("\n"),
-            sourceType: "text",
-            sourceUrl: "",
-            sourceText: "",
-            extractMode: "emails-only",
-            ownerId: ownerId || undefined,
-          },
-        });
-        const snap = await getWorkspace();
-        const mine = (snap.jobs || [])
-          .filter((j) => j.type === "ai-agent")
-          .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))[0];
-        if (mine) {
-          setHarness({
-            jobId: mine.id,
-            stage: mine.stage || "queued",
-            status: mine.status,
-            resultText: "",
-          });
-        } else {
-          setError("Job queued but id not found yet — open Library in a moment.");
-          setBusy(false);
-        }
-      } catch (err) {
-        setError(err instanceof Error ? err.message : "Could not queue harness job");
-        setBusy(false);
-      }
+    if (!model) {
+      setError("Pick a model from the list (loaded from your Gemini API keys).");
       return;
     }
+    setInput("");
+    setError("");
+    setMessages((prev) => [...prev, { role: "user", text }]);
+    setBusy(true);
+    setHarness(null);
 
-    // Light chat → live Gemini API
     try {
-      const result = await chatWithGemini({
+      setMessages((prev) => [
+        ...prev,
+        {
+          role: "system",
+          text: `Queued on Gemini CLI harness · model ${model}`,
+          kind: "harness",
+        },
+      ]);
+
+      // STRICT: every message goes to processor Gemini CLI harness — never live generateContent chat.
+      await enqueueWorkspaceJob({
         data: {
-          prompt: text,
-          model: model || undefined,
-          history: messages
-            .filter((m) => m.role === "user" || m.role === "model")
-            .slice(-16)
-            .map((m) => ({ role: m.role as "user" | "model", text: m.text })),
+          type: "ai-agent",
+          title: `Harness · ${model}`.slice(0, 96),
+          prompt: [
+            `[model:${model}]`,
+            "You are the Genspark Gemini CLI harness on GitHub Actions.",
+            "Answer the user fully and usefully.",
+            "If they ask to build a website or app, produce complete file contents with markers:",
+            "=== FILE: relative/path ===",
+            "...file body...",
+            "Otherwise reply normally in clear prose.",
+            "",
+            "User message:",
+            text,
+          ].join("\n"),
+          sourceType: "text",
+          sourceUrl: "",
+          sourceText: "",
+          extractMode: "emails-only",
+          ownerId: ownerId || undefined,
         },
       });
-      setMessages((prev) => [...prev, { role: "model", text: result.text, kind: "chat" }]);
+
+      const snap = await getWorkspace();
+      const mine = (snap.jobs || [])
+        .filter((j) => j.type === "ai-agent")
+        .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))[0];
+      if (mine) {
+        setHarness({
+          jobId: mine.id,
+          stage: mine.stage || "queued",
+          status: mine.status,
+          resultText: "",
+        });
+      } else {
+        setError("Queued — open Library if the harness reply does not appear shortly.");
+        setBusy(false);
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Gemini request failed");
-    } finally {
+      setError(err instanceof Error ? err.message : "Could not queue harness job");
       setBusy(false);
     }
   }
 
   function renderBody(text: string) {
-    // Split FILE markers for nicer project view
     if (/===\s*FILE:/i.test(text)) {
       const parts = text.split(/(?====\s*FILE:)/i);
       return (
@@ -2140,7 +2116,6 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-bg">
-      {/* Top bar */}
       <div className="flex items-center justify-between gap-3 border-b border-line px-4 py-3">
         <div className="min-w-0">
           <button type="button" onClick={onBack} className="text-xs text-muted hover:text-fg">
@@ -2148,18 +2123,19 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
           </button>
           <h1 className="text-lg font-semibold tracking-tight">AI Studio</h1>
           <p className="text-[11px] text-muted">
-            Chat is live API · builds run on the Gemini processor harness · multi-key rotation
+            Every message → Gemini CLI harness on the processor · model from live API list
           </p>
         </div>
         <div className="flex shrink-0 flex-col items-end gap-1">
-          <label className="text-[10px] font-medium uppercase tracking-wide text-muted">Model</label>
+          <label className="text-[10px] font-medium uppercase tracking-wide text-muted">Harness model</label>
           <select
             value={model}
             onChange={(e) => setModel(e.target.value)}
-            disabled={loadingModels || !models.length}
-            className="h-9 max-w-[14rem] rounded-full border border-line bg-menu px-3 text-xs outline-none"
+            disabled={loadingModels || !models.length || busy}
+            className="h-9 max-w-[16rem] rounded-full border border-line bg-menu px-3 text-xs outline-none"
           >
             {loadingModels ? <option>Loading models…</option> : null}
+            {!loadingModels && !models.length ? <option>No models — check API keys</option> : null}
             {models.map((m) => (
               <option key={m.id} value={m.id}>
                 {m.displayName}
@@ -2169,37 +2145,24 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
         </div>
       </div>
 
-      {/* Harness status strip */}
       {harness && harness.status !== "completed" && harness.status !== "failed" ? (
         <div className="flex items-center gap-3 border-b border-indigo/20 bg-indigo/5 px-4 py-2 text-xs">
           <span className="inline-flex h-2 w-2 animate-pulse rounded-full bg-indigo" />
-          <span className="font-medium text-fg">Harness</span>
+          <span className="font-medium text-fg">Gemini CLI harness</span>
           <span className="text-muted">{harness.status}</span>
           <span className="truncate text-muted">· {harness.stage}</span>
+          <span className="ml-auto truncate text-[10px] text-muted">{model}</span>
         </div>
       ) : null}
 
-      {/* Messages */}
       <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-5">
         {messages.length === 0 ? (
           <div className="mx-auto flex max-w-lg flex-col items-center gap-3 pt-16 text-center">
-            <div className="grid h-14 w-14 place-items-center rounded-2xl bg-fg text-bg text-lg font-semibold">G</div>
-            <h2 className="text-xl font-semibold">What do you want to build?</h2>
+            <div className="grid h-14 w-14 place-items-center rounded-2xl bg-fg text-lg font-semibold text-bg">G</div>
+            <h2 className="text-xl font-semibold">Gemini CLI harness</h2>
             <p className="text-sm text-muted">
-              Chat for ideas. Ask to <span className="text-fg">build a website or app</span> and the processor harness generates project files.
+              Replies come only from the processor harness using the model you pick. Nothing is answered by the in-browser API chat path.
             </p>
-            <div className="mt-2 flex flex-wrap justify-center gap-2">
-              {["Build a high-end restaurant site", "Scaffold a landing page", "Explain email extraction"].map((s) => (
-                <button
-                  key={s}
-                  type="button"
-                  onClick={() => setInput(s)}
-                  className="rounded-full border border-line px-3 py-1.5 text-xs hover:border-indigo"
-                >
-                  {s}
-                </button>
-              ))}
-            </div>
           </div>
         ) : null}
 
@@ -2215,7 +2178,9 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
               }`}
             >
               {m.role === "model" && m.kind === "harness" ? (
-                <div className="mb-2 text-[10px] font-semibold uppercase tracking-wide text-indigo">Harness output</div>
+                <div className="mb-2 text-[10px] font-semibold uppercase tracking-wide text-indigo">
+                  Harness · {model}
+                </div>
               ) : null}
               {m.role === "user" ? (
                 <p className="text-sm leading-relaxed">{m.text}</p>
@@ -2225,17 +2190,11 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
             </div>
           </div>
         ))}
-        {busy && !(harness && harness.status !== "completed") ? (
-          <div className="flex justify-start">
-            <div className="rounded-2xl border border-line bg-menu px-4 py-2 text-sm text-muted">Thinking…</div>
-          </div>
-        ) : null}
         <div ref={bottomRef} />
       </div>
 
       {error ? <p className="px-4 pb-1 text-sm text-red-500">{error}</p> : null}
 
-      {/* Composer */}
       <div className="border-t border-line p-3">
         <div className="mx-auto flex max-w-3xl items-end gap-2">
           <textarea
@@ -2248,7 +2207,7 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
               }
             }}
             rows={1}
-            placeholder="Message Gemini — or ask to build a website / app…"
+            placeholder="Message → Gemini CLI harness on the processor…"
             className="max-h-32 min-h-[2.75rem] flex-1 resize-none rounded-2xl border border-line bg-menu px-4 py-3 text-sm outline-none focus:border-indigo"
           />
           <button
@@ -2261,7 +2220,7 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
           </button>
         </div>
         <p className="mx-auto mt-1.5 max-w-3xl text-[10px] text-muted">
-          Builds queue to the long-running Gemini harness on GitHub Actions. Status refreshes every 0.5s.
+          Strict harness mode: every prompt is an ai-agent job. Status refreshes every 0.5s.
         </p>
       </div>
     </div>
