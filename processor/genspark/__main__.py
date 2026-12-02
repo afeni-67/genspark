@@ -9,6 +9,7 @@ from pathlib import Path
 
 from genspark.agent import run_gemini
 from genspark.extractor import extract_source
+from genspark.shopify import extract_batch, parse_urls
 from genspark import queue
 
 
@@ -27,31 +28,42 @@ def handle(job: dict, wid: str) -> None:
     if kind == "shopify-extraction":
         queue.patch(job_id, stage="Shopify store crawl", progress=40)
         raw = job.get("sourceText") or ""
-        urls = []
-        for part in raw.replace(",", "\n").splitlines():
-            part = part.strip()
-            if not part:
-                continue
-            if not part.startswith("http"):
-                part = "https://" + part
-            urls.append(part)
-        all_hits = []
-        pdfs = []
-        seen = set()
-        for u in urls[:40]:
-            try:
-                result = extract_source(text="", url=u, mode="emails-only")
-                for h in result.get("hits") or []:
-                    email = (h.get("email") or "").lower()
-                    if email and email not in seen:
-                        seen.add(email)
-                        h["country"] = h.get("country") or ""
-                        all_hits.append(h)
-            except Exception as exc:  # noqa: BLE001
-                print(f"[{wid}] shopify url fail {u}: {exc}", flush=True)
-        summary = f"Done — {len(all_hits)} emails from {len(urls)} store URLs (Shopify batch)."
-        queue.complete(job_id, stage=summary[:240], emails=all_hits, pdfs=pdfs, resultText=summary)
-        print(f"[{wid}] shopify batch {job_id}: {len(all_hits)} emails", flush=True)
+        urls = parse_urls(raw)
+        try:
+            result = extract_batch(urls)
+        except Exception as exc:  # noqa: BLE001
+            print(traceback.format_exc(), flush=True)
+            queue.complete(
+                job_id,
+                stage=f"Shopify error: {str(exc)[:160]}",
+                emails=[],
+                pdfs=[],
+                resultText=str(exc)[:800],
+            )
+            return
+        hits = result.get("hits") or []
+        byc = result.get("byCountry") or {}
+        country_line = ", ".join(
+            f"{k}: {v}" for k, v in sorted(byc.items(), key=lambda kv: -kv[1])[:12]
+        )
+        summary = (
+            f"Done — {len(hits)} emails from {result.get('stores', 0)} stores"
+            + (f" · {country_line}" if country_line else "")
+            + "."
+        )
+        if result.get("failures"):
+            summary += f" Failures: {len(result['failures'])}."
+        queue.complete(
+            job_id,
+            stage=summary[:240],
+            emails=hits,
+            pdfs=[],
+            resultText=summary + ("\n" + "\n".join(result.get("failures") or [])[:500]),
+        )
+        print(
+            f"[{wid}] shopify batch {job_id}: {len(hits)} emails from {result.get('stores')}",
+            flush=True,
+        )
         return
 
     if kind == "email-extraction":
