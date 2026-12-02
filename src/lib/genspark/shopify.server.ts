@@ -211,13 +211,13 @@ function stripPopups(html: string): string {
   let out = html;
   for (const k of keywords) {
     const re = new RegExp(
-      "<[^>]+(?:id|class)=[\"'][^\"']*" + k + "[^\"']*[\"'][^>]*>[\s\S]*?<\/[^>]+>",
+      "<[^>]+(?:id|class)=[\"''][^\"'']*" + k + "[^\"'']*[\"''][^>]*>[\\s\\S]*?<\\/[^>]+>",
       "gi",
     );
     out = out.replace(re, " ");
   }
-  out = out.replace(new RegExp("<script[\s\S]*?<\/script>", "gi"), " ");
-  out = out.replace(new RegExp("<style[\s\S]*?<\/style>", "gi"), " ");
+  out = out.replace(new RegExp("<script[\\s\\S]*?<\\/script>", "gi"), " ");
+  out = out.replace(new RegExp("<style[\\s\\S]*?<\\/style>", "gi"), " ");
   return out;
 }
 
