@@ -56,23 +56,37 @@ def handle(job: dict, wid: str) -> None:
 
     if kind == "email-extraction":
         queue.patch(job_id, stage="Extracting addresses", progress=45)
-        result = extract_source(
-            text=job.get("sourceText") or "",
-            url=job.get("sourceUrl") or "",
-            mode=job.get("extractMode") or "emails-only",
-        )
-        hits = result["hits"]
+        try:
+            result = extract_source(
+                text=job.get("sourceText") or "",
+                url=job.get("sourceUrl") or "",
+                mode=job.get("extractMode") or "emails-only",
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(traceback.format_exc(), flush=True)
+            queue.complete(
+                job_id,
+                stage=f"Extraction error (soft): {str(exc)[:180]}",
+                emails=[],
+                pdfs=[],
+                resultText=str(exc)[:800],
+            )
+            return
+        hits = result.get("hits") or []
+        err = (result.get("error") or "").strip()
         summary = (
             f"Done — {len(hits)} address{'es' if len(hits) != 1 else ''} kept"
-            + (f", {len(result['pdfs'])} PDFs opened." if result["pdfs"] else ".")
+            + (f", {len(result.get('pdfs') or [])} PDFs opened." if result.get("pdfs") else ".")
         )
+        if err and not hits:
+            summary = f"No emails — {err}"
         if result.get("title"):
             summary = f"{result['title']}\n{summary}"
         queue.complete(
             job_id,
             stage=summary.split("\n")[-1][:240],
             emails=hits,
-            pdfs=result["pdfs"],
+            pdfs=result.get("pdfs") or [],
             resultText=summary,
         )
         try:

@@ -218,10 +218,7 @@ def _fetch(url: str) -> tuple[bytes, str]:
                 import time
                 time.sleep(1.5 * (attempt + 1))
                 continue
-            if _is_challenge(data, ctype):
-                raise RuntimeError(
-                    "Journal site returned a bot-challenge page instead of content. Retry the job."
-                )
+            # Return body even if challenged — caller treats empty article lists as soft fail
             return data, ctype
         except Exception as exc:  # noqa: BLE001
             last_err = exc
@@ -329,8 +326,25 @@ def extract_source(text: str = "", url: str = "", mode: str = "emails-only") -> 
     if url:
         if not _public(url):
             raise ValueError("That address is not a public http(s) page.")
-        data, ctype = _fetch(url)
+        try:
+            data, ctype = _fetch(url)
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "hits": [],
+                "pdfs": [],
+                "pages": [url],
+                "title": "",
+                "error": str(exc)[:240],
+            }
         pages.append(url)
+        if _is_challenge(data, ctype):
+            return {
+                "hits": [],
+                "pdfs": [],
+                "pages": [url],
+                "title": "",
+                "error": "Bot-check / challenge page — retry later",
+            }
         if "pdf" in ctype.lower() or data[:4] == b"%PDF":
             blobs.append((url, _pdf_text(data)))
             pdfs.append(url)

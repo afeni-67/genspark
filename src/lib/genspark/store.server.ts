@@ -257,30 +257,42 @@ function sleep(ms: number) {
 
 async function finishExtraction(job: Job) {
   await patchJob(job.id, { stage: "Reading source", progress: 28 });
-  await sleep(1100);
-  const extracted = await extractSource({
-    text: job.sourceText,
-    url: job.sourceType === "url" ? job.sourceUrl : "",
-    mode: job.extractMode,
-  });
-  await patchJob(job.id, { stage: "Deobfuscating, scoring, dropping junk", progress: 72 });
-  await sleep(900);
-  const hits = extracted.hits;
-  const summary =
-    hits.length === 0
-      ? "Finished with no usable addresses. Junk like image filenames and noreply was dropped."
-      : `Done — ${hits.length} address${hits.length === 1 ? "" : "es"} kept${
-          extracted.pdfs.length ? `, ${extracted.pdfs.length} PDF link${extracted.pdfs.length === 1 ? "" : "s"} noted for the GitHub worker` : ""
-        }.`;
-  await patchJob(job.id, {
-    status: "completed",
-    stage: summary,
-    progress: 100,
-    emails: hits,
-    pdfs: extracted.pdfs,
-    resultText: extracted.title ? `${extracted.title}\n${summary}` : summary,
-    error: "",
-  });
+  await sleep(400);
+  try {
+    const extracted = await extractSource({
+      text: job.sourceText,
+      url: job.sourceType === "url" ? job.sourceUrl : "",
+      mode: job.extractMode,
+    });
+    await patchJob(job.id, { stage: "Deobfuscating, scoring, dropping junk", progress: 72 });
+    const hits = extracted.hits;
+    const summary =
+      hits.length === 0
+        ? "Finished with no usable addresses. Junk like image filenames and noreply was dropped."
+        : `Done — ${hits.length} address${hits.length === 1 ? "" : "es"} kept${
+            extracted.pdfs.length ? `, ${extracted.pdfs.length} PDF link${extracted.pdfs.length === 1 ? "" : "s"} noted for the GitHub worker` : ""
+          }.`;
+    await patchJob(job.id, {
+      status: "completed",
+      stage: summary,
+      progress: 100,
+      emails: hits,
+      pdfs: extracted.pdfs,
+      resultText: extracted.title ? `${extracted.title}\n${summary}` : summary,
+      error: "",
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Extraction failed";
+    await patchJob(job.id, {
+      status: "completed",
+      stage: `No emails — ${message.slice(0, 180)}`,
+      progress: 100,
+      emails: [],
+      pdfs: [],
+      resultText: message,
+      error: "",
+    });
+  }
 }
 
 async function finishAgent(job: Job) {
