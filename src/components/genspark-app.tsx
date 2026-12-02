@@ -2447,6 +2447,7 @@ function JournalExtractPage({
                   </div>
                   <p className="mt-3 text-xs leading-relaxed text-muted">
                     Each issue is one job. Matrix workers open the paper PDFs inside that issue and pull author emails — not editorial-board addresses.
+                  </p>
 
                   <div className="mt-4">
                     <p className="text-xs font-medium text-muted">BULK TARGET (newest → oldest until count)</p>
