@@ -39,6 +39,8 @@ export type Job = {
   error: string;
   creditsUsed: number;
   ownerId?: string;
+  bulkId?: string;
+  targetEmails?: number;
 };
 
 export type WorkerBeat = {

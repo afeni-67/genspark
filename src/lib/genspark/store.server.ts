@@ -446,6 +446,8 @@ export async function enqueue(input: {
   sourceText: string;
   extractMode: ExtractMode;
   ownerId?: string;
+  bulkId?: string;
+  targetEmails?: number;
 }): Promise<{ job: Job; note: string }> {
   ensureLoop();
   const cost = input.type === "email-extraction" ? 2 : 1;
@@ -476,6 +478,8 @@ export async function enqueue(input: {
     error: "",
     creditsUsed: cost,
     ownerId: (input.ownerId || "").slice(0, 64),
+    bulkId: (input.bulkId || "").slice(0, 64) || undefined,
+    targetEmails: input.targetEmails || undefined,
   };
   await setCredits(credits - cost);
   await writeJob(job);
@@ -835,15 +839,32 @@ export async function probeJournalUrl(url: string) {
  * Dedupes by sourceUrl against already-queued/running/completed jobs in this workspace.
  * Fires the email-matrix workers.
  */
+function sortIssuesNewestFirst(issues: { title: string; url: string; year?: string }[]) {
+  return [...issues].sort((a, b) => {
+    const ya = Number(a.year || (a.title.match(/\b(20\d{2}|19\d{2})\b/) || [])[0] || 0);
+    const yb = Number(b.year || (b.title.match(/\b(20\d{2}|19\d{2})\b/) || [])[0] || 0);
+    if (yb !== ya) return yb - ya;
+    // higher issue/view id often newer on OJS
+    const ida = Number((a.url.match(/issue\/view\/(\d+)/i) || [])[1] || 0);
+    const idb = Number((b.url.match(/issue\/view\/(\d+)/i) || [])[1] || 0);
+    return idb - ida;
+  });
+}
+
 export async function enqueueJournalIssues(input: {
   journalTitle: string;
   journalUrl: string;
-  issues: { title: string; url: string }[];
+  issues: { title: string; url: string; year?: string }[];
   extractMode: ExtractMode;
   ownerId?: string;
+  /** Walk newest→oldest until this many unique emails (bulk mode) */
+  targetEmails?: number;
 }): Promise<{ jobs: Job[]; note: string }> {
   ensureLoop();
-  const issues = input.issues.slice(0, 40);
+  const target = input.targetEmails && input.targetEmails > 0 ? Math.min(5000, Math.floor(input.targetEmails)) : 0;
+  // Bulk can queue many issues; manual pick stays smaller
+  const maxIssues = target ? 200 : 60;
+  const issues = sortIssuesNewestFirst(input.issues).slice(0, maxIssues);
   if (!issues.length) throw new Error("Pick at least one issue.");
 
   const existing = await readJobs();
@@ -852,6 +873,10 @@ export async function enqueueJournalIssues(input: {
       .filter((j) => j.type === "email-extraction" && j.sourceUrl)
       .map((j) => j.sourceUrl.replace(/\/$/, "").toLowerCase()),
   );
+
+  const bulkId = target
+    ? `bulk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`
+    : undefined;
 
   const created: Job[] = [];
   const skipped: string[] = [];
@@ -865,19 +890,26 @@ export async function enqueueJournalIssues(input: {
     const { job } = await enqueue({
       type: "email-extraction",
       title: `${(input.journalTitle || "Journal").slice(0, 40)} — ${(issue.title || "Issue").slice(0, 50)}`.slice(0, 96),
-      prompt: `Extract every public author/editor email from this journal issue. No duplicates.`,
+      prompt: target
+        ? `Bulk extract toward ${target} unique author emails. Newest issues first.`
+        : `Extract every public author/editor email from this journal issue. No duplicates.`,
       sourceType: "url",
       sourceUrl: issue.url,
       sourceText: "",
       extractMode: input.extractMode,
       ownerId: input.ownerId,
+      bulkId,
+      targetEmails: target || undefined,
     });
     created.push(job);
   }
 
   const matrixNote = created.length ? await wakeEmailMatrix() : "No new issues to queue (all already extracted or queued).";
   const skipNote = skipped.length ? ` Skipped ${skipped.length} already-queued/done issue(s).` : "";
-  const note = `Queued ${created.length} issue job(s).${skipNote} ${matrixNote}`;
+  const bulkNote = target
+    ? ` Bulk target ${target} emails — processing newest→oldest across ${created.length} issue(s); remaining issues cancel once the target is hit.`
+    : "";
+  const note = `Queued ${created.length} issue job(s).${skipNote}${bulkNote} ${matrixNote}`;
   pushLog(note);
   return { jobs: created, note };
 }

@@ -45,6 +45,10 @@ def handle(job: dict, wid: str) -> None:
             pdfs=result["pdfs"],
             resultText=summary,
         )
+        try:
+            queue.maybe_stop_bulk(job)
+        except Exception:
+            print(traceback.format_exc(), flush=True)
         print(f"[{wid}] extracted {len(hits)} from {job_id}", flush=True)
         return
 

@@ -348,12 +348,25 @@ def extract_source(text: str = "", url: str = "", mode: str = "emails-only") -> 
 
             # 2) OJS / PKP: issue TOC lists article/view/ID — resolve each article PDF
             article_ids: list[str] = []
+            article_urls: list[str] = []
             for a in soup.find_all("a", href=True):
                 href = urljoin(url, a["href"]).split("#")[0]
+                if not _public(href):
+                    continue
+                if urlparse(href).netloc and urlparse(href).netloc != host:
+                    continue
                 m = re.search(r"/article/view/(\d+)", href)
-                if m and urlparse(href).netloc == host:
+                if m:
                     article_ids.append(m.group(1))
+                    article_urls.append(href)
+                    continue
+                # Generic article paths used by MDPI, Sciendo, custom CMS
+                if re.search(r"/(articles?|paper|full)/[\w\-./]+", href, re.I) and not re.search(
+                    r"\.(png|jpg|css|js)$", href, re.I
+                ):
+                    article_urls.append(href)
             article_ids = list(dict.fromkeys(article_ids))
+            article_urls = list(dict.fromkeys(article_urls))
 
             for aid in article_ids[:80]:
                 art_url = urljoin(url, f"../article/view/{aid}")
@@ -400,6 +413,31 @@ def extract_source(text: str = "", url: str = "", mode: str = "emails-only") -> 
                     if re.search(r"copyright|template|form|guide", href, re.I):
                         continue
                     pdfs.append(href)
+
+            # Generic article pages (non-OJS): pull PDF links + light HTML author text
+            for art_url in article_urls[:80]:
+                if "/article/view/" in art_url:
+                    continue  # already handled
+                try:
+                    adata, _ = _fetch(art_url)
+                except Exception:
+                    continue
+                if adata[:4] == b"%PDF":
+                    pdfs.append(art_url)
+                    continue
+                ahtml = adata.decode("utf-8", "ignore")
+                pages.append(art_url)
+                meta = re.search(r'citation_pdf_url"\s+content="([^"]+)"', ahtml, re.I)
+                if meta:
+                    pdfs.append(urljoin(art_url, meta.group(1)))
+                for pm in re.finditer(r'href=["\']([^"\']+\.pdf[^"\']*)["\']', ahtml, re.I):
+                    href = urljoin(art_url, pm.group(1))
+                    if re.search(r"copyright|template|form|guide", href, re.I):
+                        continue
+                    pdfs.append(href)
+                # HTML-side emails as last resort for this article
+                if not meta:
+                    blobs.append((art_url, BeautifulSoup(ahtml, "html.parser").get_text(" ", strip=True)[:20000]))
 
             pdfs = [
                 p

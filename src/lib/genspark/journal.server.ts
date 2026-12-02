@@ -6,7 +6,7 @@
 import type { JournalArchive, JournalIssue, JournalProbe } from "./types";
 
 const UA =
-  "Mozilla/5.0 (compatible; GensparkJournalProbe/1.1; +https://github.com/afeni-67/genspark)";
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36";
 
 function hashStr(s: string): number {
   let h = 0;
@@ -35,16 +35,36 @@ function isPublicHttp(raw: string): boolean {
 }
 
 async function fetchText(url: string): Promise<{ html: string; finalUrl: string; status: number }> {
-  const res = await fetch(url, {
-    redirect: "follow",
-    headers: {
-      "User-Agent": UA,
-      Accept: "text/html,application/xhtml+xml,*/*;q=0.8",
-    },
-    signal: AbortSignal.timeout(12_000),
-  });
-  const html = await res.text();
-  return { html, finalUrl: res.url || url, status: res.status };
+  let lastStatus = 0;
+  let lastHtml = "";
+  let lastUrl = url;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const res = await fetch(url, {
+        redirect: "follow",
+        headers: {
+          "User-Agent": UA,
+          Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+          "Accept-Language": "en-US,en;q=0.9",
+          "Cache-Control": "no-cache",
+          "Upgrade-Insecure-Requests": "1",
+        },
+        signal: AbortSignal.timeout(15_000),
+      });
+      lastStatus = res.status;
+      lastHtml = await res.text();
+      lastUrl = res.url || url;
+      if (isChallenge(lastHtml) && attempt < 2) {
+        await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
+        continue;
+      }
+      return { html: lastHtml, finalUrl: lastUrl, status: lastStatus };
+    } catch {
+      if (attempt === 2) break;
+      await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
+    }
+  }
+  return { html: lastHtml, finalUrl: lastUrl, status: lastStatus || 0 };
 }
 
 function isChallenge(html: string): boolean {
@@ -149,6 +169,8 @@ function volumeIssuesFromHtml(html: string, base: string): JournalIssue[] {
 function issueFromLink(link: { href: string; text: string }, index: number): JournalIssue | null {
   const href = link.href;
   const text = link.text || href;
+  // Skip obvious non-issue links
+  if (/\/(login|register|search|cart|checkout|privacy|terms|contact)\b/i.test(href)) return null;
   // OJS: /issue/view/123 with "Vol. 11 No. 4 (2026)"
   if (/\/issue\/view\/\d+/i.test(href)) {
     const vol = text.match(/\bVol\.?\s*(\d+)/i)?.[1];
@@ -313,7 +335,7 @@ export async function probeJournal(rawUrl: string): Promise<JournalProbe> {
   if (ojsArchive || /\/issue\/view\//i.test(html) || /pkp|open journal systems/i.test(html)) {
     const archBase = (ojsArchive?.href || abs(finalUrl, "issue/archive")).replace(/\/+$/, "");
     const allOjs: JournalIssue[] = [];
-    for (let page = 1; page <= 8; page++) {
+    for (let page = 1; page <= 15; page++) {
       const archUrl = page === 1 ? archBase : `${archBase}/${page}`;
       try {
         const arch = await fetchText(archUrl);
@@ -376,7 +398,7 @@ export async function probeJournal(rawUrl: string): Promise<JournalProbe> {
     }
   }
 
-  issues = issues.slice(0, 500);
+  issues = issues.slice(0, 800);
   if (!archives.length) {
     archives.push(...groupByYear(issues));
   }

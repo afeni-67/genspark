@@ -1885,6 +1885,7 @@ function JournalExtractPage({
   const [error, setError] = useState("");
   const [selected, setSelected] = useState<Record<string, boolean>>({});
   const [mode, setMode] = useState<ExtractMode>("emails-only");
+  const [targetEmails, setTargetEmails] = useState<number>(0);
   const [starting, setStarting] = useState(false);
   const [note, setNote] = useState("");
   const [liveEmails, setLiveEmails] = useState<EmailHit[]>([]);
@@ -2009,20 +2010,26 @@ function JournalExtractPage({
     setSelected({});
   }
 
-  async function startExtract() {
+  async function startExtract(bulkTarget = 0) {
     if (!probe) return;
     const pool = [
       ...probe.issues,
       ...probe.archives.flatMap((a) => a.issues),
     ];
     const seen = new Set<string>();
-    const issues = pool.filter((iss) => {
-      if (!selected[iss.id] || seen.has(iss.id)) return false;
+    let issues = pool.filter((iss) => {
+      if (seen.has(iss.id)) return false;
+      // Bulk mode: all issues newest→oldest. Manual: only checked ones.
+      if (bulkTarget > 0) {
+        seen.add(iss.id);
+        return true;
+      }
+      if (!selected[iss.id]) return false;
       seen.add(iss.id);
       return true;
     });
     if (!issues.length) {
-      setError("Pick at least one issue / volume.");
+      setError(bulkTarget > 0 ? "No issues found to walk for bulk extract." : "Pick at least one issue / volume.");
       return;
     }
     setStarting(true);
@@ -2033,9 +2040,10 @@ function JournalExtractPage({
         data: {
           journalTitle: probe.title || "Journal",
           journalUrl: probe.url,
-          issues: issues.map((iss) => ({ title: iss.title, url: iss.url })),
+          issues: issues.map((iss) => ({ title: iss.title, url: iss.url, year: iss.year })),
           extractMode: mode,
           ownerId: ownerId || undefined,
+          targetEmails: bulkTarget > 0 ? bulkTarget : undefined,
         },
       });
       setNote(result.note);
@@ -2196,11 +2204,36 @@ function JournalExtractPage({
                   </div>
                   <p className="mt-3 text-xs leading-relaxed text-muted">
                     Each issue is one job. Matrix workers open the paper PDFs inside that issue and pull author emails — not editorial-board addresses.
-                  </p>
+
+                  <div className="mt-4">
+                    <p className="text-xs font-medium text-muted">BULK TARGET (newest → oldest until count)</p>
+                    <div className="mt-2 flex flex-wrap gap-1.5">
+                      {[500, 1000, 1500, 2000, 2500, 3000, 4000, 5000].map((n) => (
+                        <button
+                          key={n}
+                          type="button"
+                          disabled={starting || !(probe.issues.length || probe.archives.some((a) => a.issues.length))}
+                          onClick={() => {
+                            setTargetEmails(n);
+                            void startExtract(n);
+                          }}
+                          className={`rounded-full border px-3 py-1.5 text-xs font-medium disabled:opacity-40 ${
+                            targetEmails === n ? "border-indigo bg-indigo text-white" : "border-line bg-menu hover:bg-surface-2"
+                          }`}
+                        >
+                          {n.toLocaleString()}
+                        </button>
+                      ))}
+                    </div>
+                    <p className="mt-1.5 text-[11px] text-muted">
+                      Walks every listed issue from the current date backward across archives until ~that many unique emails are kept, then stops.
+                    </p>
+                  </div>
+
                   <button
                     type="button"
                     disabled={starting || !pickedCount || !probe.crawlable}
-                    onClick={() => void startExtract()}
+                    onClick={() => void startExtract(0)}
                     className="mt-4 h-11 w-full rounded-xl bg-fg text-sm font-medium text-bg disabled:opacity-40"
                   >
                     {starting

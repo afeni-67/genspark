@@ -65,11 +65,18 @@ const journalEnqueueSchema = z.object({
   journalTitle: z.string().max(180),
   journalUrl: z.string().max(500),
   issues: z
-    .array(z.object({ title: z.string().max(200), url: z.string().url().max(500) }))
+    .array(
+      z.object({
+        title: z.string().max(200),
+        url: z.string().url().max(500),
+        year: z.string().max(8).optional(),
+      }),
+    )
     .min(1)
-    .max(40),
+    .max(200),
   extractMode: z.enum(["emails-only", "full-details"]),
   ownerId: z.string().max(64).optional(),
+  targetEmails: z.number().int().min(0).max(5000).optional(),
 });
 
 export const startJournalExtraction = createServerFn({ method: "POST" })

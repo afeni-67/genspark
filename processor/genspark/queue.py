@@ -222,3 +222,49 @@ def maybe_fire_scheduled() -> None:
     )
     print(f"dispatched overlap processor {slot}; next window {iso(following)}", flush=True)
 
+
+def bulk_email_count(bulk_id: str) -> int:
+    """Unique emails already collected for a bulk run."""
+    if not bulk_id:
+        return 0
+    seen: set[str] = set()
+    for job in db().jobs.find({"bulkId": bulk_id, "status": "completed"}, {"emails": 1}):
+        for hit in job.get("emails") or []:
+            email = (hit.get("email") if isinstance(hit, dict) else "") or ""
+            email = str(email).strip().lower()
+            if email:
+                seen.add(email)
+    return len(seen)
+
+
+def cancel_bulk_remaining(bulk_id: str, reason: str) -> int:
+    """Cancel queued jobs in the same bulk once the target is reached."""
+    if not bulk_id:
+        return 0
+    result = db().jobs.update_many(
+        {"bulkId": bulk_id, "status": "queued"},
+        {
+            "$set": {
+                "status": "cancelled",
+                "stage": reason[:240],
+                "progress": 100,
+                "updatedAt": iso(),
+            }
+        },
+    )
+    return int(result.modified_count)
+
+
+def maybe_stop_bulk(job: dict) -> None:
+    bulk_id = job.get("bulkId") or ""
+    target = int(job.get("targetEmails") or 0)
+    if not bulk_id or target <= 0:
+        return
+    count = bulk_email_count(bulk_id)
+    if count >= target:
+        n = cancel_bulk_remaining(
+            bulk_id,
+            f"Bulk target reached ({count} ≥ {target} unique emails). Further issues cancelled.",
+        )
+        print(f"bulk {bulk_id}: target {target} hit with {count} emails; cancelled {n} queued jobs", flush=True)
+
