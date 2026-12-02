@@ -2244,6 +2244,7 @@ function ShopifyExtractPage({
   const [note, setNote] = useState("");
   const [liveEmails, setLiveEmails] = useState<EmailHit[]>([]);
   const [activeJobIds, setActiveJobIds] = useState<string[]>([]);
+  const [showHistory, setShowHistory] = useState(false);
   const knownRef = useRef<EmailHit[]>([]);
 
   useEffect(() => {
@@ -2348,9 +2349,14 @@ function ShopifyExtractPage({
           <h1 className="text-lg font-semibold">Shopify Extract</h1>
           <p className="text-xs text-muted">Paste up to 1,000 store URLs · parallel matrix · every public contact email · country tags</p>
         </div>
-        <button type="button" onClick={onOpenLibrary} className="rounded-full border border-line px-3 py-1.5 text-sm">
-          Library
-        </button>
+        <div className="flex items-center gap-2">
+          <button type="button" onClick={() => setShowHistory(true)} className="rounded-full border border-line px-3 py-1.5 text-sm font-medium">
+            Extraction history
+          </button>
+          <button type="button" onClick={onOpenLibrary} className="rounded-full border border-line px-3 py-1.5 text-sm">
+            Library
+          </button>
+        </div>
       </div>
 
       <div className="grid min-h-0 flex-1 lg:grid-cols-2">
@@ -2454,6 +2460,201 @@ function ShopifyExtractPage({
   );
 }
 
+
+function EmailHistoryPanel({
+  onClose,
+  ownerId,
+}: {
+  onClose: () => void;
+  ownerId?: string;
+}) {
+  const [filter, setFilter] = useState<"all" | "running" | "queued" | "completed" | "failed">("all");
+  const [jobs, setJobs] = useState<Job[]>([]);
+  const [openId, setOpenId] = useState<string>("");
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    let stop = false;
+    const tick = async () => {
+      try {
+        const snap = await getWorkspace();
+        if (stop) return;
+        const list = (snap.jobs || [])
+          .filter((j) => j.type === "email-extraction" || j.type === "shopify-extraction")
+          .filter((j) => !ownerId || !j.ownerId || j.ownerId === ownerId)
+          .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
+        setJobs(list);
+      } catch (err) {
+        if (!stop) setError(err instanceof Error ? err.message : "Could not load history");
+      }
+    };
+    void tick();
+    const id = window.setInterval(() => void tick(), 1500);
+    return () => {
+      stop = true;
+      window.clearInterval(id);
+    };
+  }, [ownerId]);
+
+  const filtered = jobs.filter((j) => {
+    if (filter === "all") return true;
+    if (filter === "running") return j.status === "running" || j.status === "queued";
+    return j.status === filter;
+  });
+
+  const counts = {
+    all: jobs.length,
+    running: jobs.filter((j) => j.status === "running" || j.status === "queued").length,
+    completed: jobs.filter((j) => j.status === "completed").length,
+    failed: jobs.filter((j) => j.status === "failed").length,
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex justify-end bg-black/30">
+      <button type="button" className="flex-1 cursor-default" aria-label="Close" onClick={onClose} />
+      <div className="flex h-full w-full max-w-lg flex-col border-l border-line bg-bg shadow-xl">
+        <div className="flex items-center justify-between border-b border-line px-4 py-3">
+          <div>
+            <h2 className="text-base font-semibold">Email extraction history</h2>
+            <p className="text-[11px] text-muted">Jobs only · live every 1.5s · not per-issue spam</p>
+          </div>
+          <button type="button" onClick={onClose} className="rounded-full border border-line px-3 py-1 text-sm">
+            Close
+          </button>
+        </div>
+
+        <div className="flex flex-wrap gap-1.5 border-b border-line px-4 py-2">
+          {(
+            [
+              ["all", "All"],
+              ["running", "Live"],
+              ["completed", "Done"],
+              ["failed", "Failed"],
+            ] as const
+          ).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => setFilter(id)}
+              className={`rounded-full px-3 py-1 text-xs font-medium ${
+                filter === id ? "bg-fg text-bg" : "border border-line text-muted"
+              }`}
+            >
+              {label}
+              {id === "all"
+                ? ` ${counts.all}`
+                : id === "running"
+                  ? ` ${counts.running}`
+                  : id === "completed"
+                    ? ` ${counts.completed}`
+                    : ` ${counts.failed}`}
+            </button>
+          ))}
+        </div>
+
+        {error ? <p className="px-4 py-2 text-sm text-red-500">{error}</p> : null}
+
+        <div className="min-h-0 flex-1 space-y-2 overflow-y-auto p-4">
+          {filtered.length === 0 ? (
+            <p className="py-12 text-center text-sm text-muted">No extraction jobs in this filter.</p>
+          ) : null}
+          {filtered.map((job) => {
+            const n = (job.emails || []).length;
+            const open = openId === job.id;
+            const live = job.status === "running" || job.status === "queued";
+            return (
+              <div key={job.id} className="rounded-2xl border border-line bg-menu">
+                <button
+                  type="button"
+                  className="flex w-full items-start gap-3 px-3 py-3 text-left"
+                  onClick={() => setOpenId(open ? "" : job.id)}
+                >
+                  <span
+                    className={`mt-1 inline-flex h-2 w-2 shrink-0 rounded-full ${
+                      live
+                        ? "animate-pulse bg-indigo"
+                        : job.status === "completed"
+                          ? "bg-emerald-500"
+                          : job.status === "failed"
+                            ? "bg-red-500"
+                            : "bg-muted"
+                    }`}
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2">
+                      <span className="truncate text-sm font-medium">{job.title}</span>
+                      <span className="shrink-0 text-[10px] uppercase tracking-wide text-muted">
+                        {job.type === "shopify-extraction" ? "shopify" : "journal"}
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-muted">
+                      {job.status}
+                      {job.stage ? ` · ${job.stage}` : ""}
+                      {job.targetEmails ? ` · target ${job.targetEmails}` : ""}
+                    </p>
+                    <p className="mt-0.5 text-[11px] text-muted">
+                      {n} email{n === 1 ? "" : "s"}
+                      {job.progress ? ` · ${job.progress}%` : ""}
+                    </p>
+                  </div>
+                  <span className="text-xs text-muted">{open ? "▾" : "▸"}</span>
+                </button>
+                {open ? (
+                  <div className="border-t border-line px-3 py-2">
+                    {n === 0 ? (
+                      <p className="py-2 text-xs text-muted">
+                        {live ? "Collecting…" : "No emails stored on this job."}
+                      </p>
+                    ) : (
+                      <ul className="max-h-56 space-y-1 overflow-y-auto py-1">
+                        {(job.emails || []).slice(0, 200).map((hit) => (
+                          <li
+                            key={hit.email}
+                            className="flex items-center justify-between gap-2 rounded-lg bg-bg px-2 py-1 text-xs"
+                          >
+                            <span className="truncate font-medium">{hit.email}</span>
+                            <span className="shrink-0 text-muted">{hit.role || ""}</span>
+                          </li>
+                        ))}
+                        {n > 200 ? (
+                          <li className="text-[11px] text-muted">…and {n - 200} more</li>
+                        ) : null}
+                      </ul>
+                    )}
+                    {n > 0 ? (
+                      <button
+                        type="button"
+                        className="mt-2 text-xs font-medium text-indigo"
+                        onClick={() => {
+                          const csv = ["email,role,confidence,source"]
+                            .concat(
+                              (job.emails || []).map(
+                                (h) =>
+                                  `"${h.email}","${h.role || ""}","${h.confidence}","${(h.source || "").replace(/"/g, "")}"`,
+                              ),
+                            )
+                            .join("\n");
+                          const blob = new Blob([csv], { type: "text/csv" });
+                          const a = document.createElement("a");
+                          a.href = URL.createObjectURL(blob);
+                          a.download = `${(job.title || "emails").slice(0, 40).replace(/\W+/g, "_")}.csv`;
+                          a.click();
+                        }}
+                      >
+                        Download CSV
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function JournalExtractPage({
   onBack,
   onOpenLibrary,
@@ -2474,6 +2675,7 @@ function JournalExtractPage({
   const [note, setNote] = useState("");
   const [liveEmails, setLiveEmails] = useState<EmailHit[]>([]);
   const [activeJobIds, setActiveJobIds] = useState<string[]>([]);
+  const [showHistory, setShowHistory] = useState(false);
 
   // Full set known from the queue (may jump); we reveal one-by-one on the right.
   const knownEmailsRef = useRef<EmailHit[]>([]);
@@ -2659,6 +2861,7 @@ function JournalExtractPage({
 
   return (
     <div className="flex h-full flex-col overflow-hidden">
+      {showHistory ? <EmailHistoryPanel onClose={() => setShowHistory(false)} ownerId={ownerId} /> : null}
       <header className="flex items-center gap-3 border-b border-line px-4 py-3">
         <button type="button" onClick={onBack} className="rounded-full border border-line px-3 py-1.5 text-sm">
           Back
@@ -2667,9 +2870,18 @@ function JournalExtractPage({
           <h1 className="truncate text-base font-semibold">Extract Email — Journal</h1>
           <p className="truncate text-xs text-muted">Paper PDFs only · archive × issue · matrix workers · no duplicates</p>
         </div>
-        <button type="button" onClick={onOpenLibrary} className="rounded-full border border-line px-3 py-1.5 text-sm">
-          Library
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setShowHistory(true)}
+            className="rounded-full border border-line px-3 py-1.5 text-sm font-medium"
+          >
+            Extraction history
+          </button>
+          <button type="button" onClick={onOpenLibrary} className="rounded-full border border-line px-3 py-1.5 text-sm">
+            Library
+          </button>
+        </div>
       </header>
 
       {/* Two columns: left = controls, right = emails */}
