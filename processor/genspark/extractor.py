@@ -179,52 +179,18 @@ _BROWSER_HEADERS = {
 }
 
 
-def _is_challenge(body: bytes, ctype: str) -> bool:
-    if "pdf" in (ctype or "").lower() or body[:4] == b"%PDF":
-        return False
-    head = body[:4000].decode("utf-8", "ignore").lower()
-    return (
-        "one moment, please" in head
-        or "cf-browser-verification" in head
-        or "just a moment" in head
-        or "attention required" in head
-        or "_cf_chl" in head
-    )
+def _is_challenge(data, ctype=""):
+    from genspark.tough_fetch import is_challenge
+    return is_challenge(data, ctype)
+
 
 
 def _fetch(url: str) -> tuple[bytes, str]:
-    """Browser-like GET with short retries (bot walls / flaky journal hosts)."""
-    last_err: Exception | None = None
-    # Prefer cloudscraper when installed (GitHub runner) for CF-protected journals
-    try:
-        import cloudscraper  # type: ignore
-        session = cloudscraper.create_scraper(
-            browser={"browser": "chrome", "platform": "windows", "mobile": False}
-        )
-    except Exception:
-        session = requests.Session()
-    for attempt in range(3):
-        try:
-            response = session.get(
-                url,
-                timeout=35,
-                headers=_BROWSER_HEADERS,
-                allow_redirects=True,
-            )
-            response.raise_for_status()
-            data = response.content
-            ctype = response.headers.get("Content-Type", "")
-            if _is_challenge(data, ctype) and attempt < 2:
-                import time
-                time.sleep(1.5 * (attempt + 1))
-                continue
-            # Return body even if challenged — caller treats empty article lists as soft fail
-            return data, ctype
-        except Exception as exc:  # noqa: BLE001
-            last_err = exc
-            import time
-            time.sleep(1.2 * (attempt + 1))
-    raise RuntimeError(f"Fetch failed for {url}: {last_err}")
+    """Browser-like GET resilient to bot interstitials."""
+    from genspark.tough_fetch import tough_get, is_challenge
+    data, ctype = tough_get(url, timeout=32, retries=4)
+    return data, ctype
+
 
 
 def _pdf_text(data: bytes) -> str:

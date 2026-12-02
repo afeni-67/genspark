@@ -34,47 +34,69 @@ function isPublicHttp(raw: string): boolean {
   }
 }
 
+const BROWSER_UAS = [
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36",
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:122.0) Gecko/20100101 Firefox/122.0",
+];
+
 async function fetchText(url: string): Promise<{ html: string; finalUrl: string; status: number }> {
   let lastStatus = 0;
   let lastHtml = "";
   let lastUrl = url;
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const ua = BROWSER_UAS[attempt % BROWSER_UAS.length]!;
     try {
+      const origin = new URL(url).origin;
       const res = await fetch(url, {
         redirect: "follow",
         headers: {
-          "User-Agent": UA,
-          Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+          "User-Agent": ua,
+          Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
           "Accept-Language": "en-US,en;q=0.9",
           "Cache-Control": "no-cache",
+          Pragma: "no-cache",
           "Upgrade-Insecure-Requests": "1",
+          "Sec-Fetch-Dest": "document",
+          "Sec-Fetch-Mode": "navigate",
+          "Sec-Fetch-Site": "none",
+          "Sec-Fetch-User": "?1",
+          Referer: origin + "/",
         },
-        signal: AbortSignal.timeout(15_000),
+        signal: AbortSignal.timeout(18_000),
       });
       lastStatus = res.status;
       lastHtml = await res.text();
       lastUrl = res.url || url;
-      if (isChallenge(lastHtml) && attempt < 2) {
-        await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
+      if (isChallenge(lastHtml) && attempt < 3) {
+        await new Promise((r) => setTimeout(r, 1000 * (attempt + 1) + Math.random() * 400));
         continue;
       }
       return { html: lastHtml, finalUrl: lastUrl, status: lastStatus };
     } catch {
-      if (attempt === 2) break;
-      await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
+      if (attempt === 3) break;
+      await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
     }
   }
   return { html: lastHtml, finalUrl: lastUrl, status: lastStatus || 0 };
 }
 
 function isChallenge(html: string): boolean {
-  const h = html.slice(0, 4000).toLowerCase();
+  const h = html.slice(0, 6000).toLowerCase();
   return (
     h.includes("one moment, please") ||
     h.includes("just a moment") ||
+    h.includes("checking your browser") ||
     h.includes("cf-browser-verification") ||
+    h.includes("cf-challenge") ||
     h.includes("attention required") ||
-    h.includes("_cf_chl")
+    h.includes("_cf_chl") ||
+    h.includes("verify you are human") ||
+    h.includes("enable javascript and cookies") ||
+    h.includes("captcha-delivery") ||
+    h.includes("px-captcha") ||
+    h.includes("challenge-platform") ||
+    (h.includes("cloudflare") && (h.includes("ray id") || h.includes("challenge")))
   );
 }
 

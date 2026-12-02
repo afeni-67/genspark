@@ -62,9 +62,8 @@ _session = None
 
 
 def _session_get():
-    global _session
-    if _session is not None:
-        return _session
+    return None  # tough_get manages sessions
+
     try:
         import cloudscraper  # type: ignore
 
@@ -130,22 +129,10 @@ def _score(email: str) -> float:
     return 0.8
 
 
-def _fetch(url: str, timeout: float = 12.0) -> str:
-    sess = _session_get()
-    r = sess.get(
-        url,
-        timeout=timeout,
-        headers={
-            "User-Agent": UA,
-            "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
-            "Accept-Language": "en-US,en;q=0.9",
-        },
-        allow_redirects=True,
-    )
-    if r.status_code >= 400:
-        raise RuntimeError(f"HTTP {r.status_code}")
-    # Cap body size for speed
-    return r.text[:400_000]
+def _fetch(url: str, timeout: float = 18.0) -> str:
+    from genspark.tough_fetch import tough_get
+    data, _ = tough_get(url, timeout=timeout, retries=4)
+    return data.decode("utf-8", "ignore")[:400_000]
 
 
 def _deobfuscate(html: str) -> str:

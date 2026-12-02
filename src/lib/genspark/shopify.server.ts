@@ -156,17 +156,50 @@ function scoreEmail(email: string): number {
 }
 
 async function fetchPage(url: string): Promise<string> {
-  const res = await fetch(url, {
-    redirect: "follow",
-    headers: {
-      "User-Agent": UA,
-      Accept: "text/html,application/xhtml+xml,*/*;q=0.8",
-      "Accept-Language": "en-US,en;q=0.9",
-    },
-    signal: AbortSignal.timeout(14_000),
-  });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return await res.text();
+  const uas = [
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36",
+  ];
+  let lastErr = "fetch failed";
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      const origin = new URL(url).origin;
+      const res = await fetch(url, {
+        redirect: "follow",
+        headers: {
+          "User-Agent": uas[attempt % uas.length]!,
+          Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+          "Accept-Language": "en-US,en;q=0.9",
+          "Cache-Control": "no-cache",
+          "Upgrade-Insecure-Requests": "1",
+          "Sec-Fetch-Dest": "document",
+          "Sec-Fetch-Mode": "navigate",
+          "Sec-Fetch-Site": "none",
+          "Sec-Fetch-User": "?1",
+          Referer: origin + "/",
+        },
+        signal: AbortSignal.timeout(16_000),
+      });
+      const html = await res.text();
+      const low = html.slice(0, 5000).toLowerCase();
+      const challenged =
+        low.includes("just a moment") ||
+        low.includes("cf-browser-verification") ||
+        low.includes("_cf_chl") ||
+        low.includes("verify you are human") ||
+        low.includes("checking your browser");
+      if ((challenged || res.status >= 400) && attempt < 3) {
+        await new Promise((r) => setTimeout(r, 900 * (attempt + 1)));
+        continue;
+      }
+      if (!res.ok && !html) throw new Error(`HTTP ${res.status}`);
+      return html;
+    } catch (err) {
+      lastErr = err instanceof Error ? err.message : "fetch failed";
+      await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
+    }
+  }
+  throw new Error(lastErr);
 }
 
 function emailsFromHtml(html: string, source: string, country: string): EmailHit[] {
