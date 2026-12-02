@@ -34,6 +34,8 @@ import {
   probeJournal,
   refillWorkspaceCredits,
   startJournalExtraction,
+  startShopifyExtraction,
+  parseShopifyWebsites,
   loginWorkspaceUser,
   registerWorkspaceUser,
   getGeminiKeys,
@@ -54,7 +56,7 @@ import {
 
 type Phase = "idle" | "need-source" | "need-mode";
 type ChatMsg = { role: "user" | "assistant"; text: string };
-type View = "home" | "chat" | "library" | "settings" | "journal";
+type View = "home" | "chat" | "library" | "settings" | "journal" | "shopify";
 
 const SALE_END = Date.parse("2026-12-02T23:59:59Z");
 
@@ -479,6 +481,14 @@ export function GensparkApp() {
           />
         ) : null}
 
+        {view === "shopify" ? (
+          <ShopifyExtractPage
+            onBack={() => setView("home")}
+            onOpenLibrary={() => setView("library")}
+            ownerId={authUser?.id}
+          />
+        ) : null}
+
         {view === "settings" ? (
           <SettingsPanel
             state={state}
@@ -515,6 +525,10 @@ export function GensparkApp() {
             setAppsOpen(false);
             if (prompt === "__OPEN_JOURNAL_EXTRACT__") {
               setView("journal");
+              return;
+            }
+            if (prompt === "__OPEN_SHOPIFY_EXTRACT__") {
+              setView("shopify");
               return;
             }
             void handleUtterance(prompt);
@@ -1614,6 +1628,7 @@ function AppsPanel({
           <AppTile label="AI SUPER TEAM" onClick={() => onPick("Super agent: draft the extraction plan")} />
           <AppTile label="AI MEDIA STUDIO" onClick={() => onPick("Media studio: storyboard the findings")} />
           <AppTile label="EXTRACT EMAIL" onClick={() => onPick("__OPEN_JOURNAL_EXTRACT__")} />
+          <AppTile label="SHOPIFY EXTRACT" onClick={() => onPick("__OPEN_SHOPIFY_EXTRACT__")} />
         </Section>
         <Section label="GENERAL">
           <AppTile label="Super Agent" onClick={() => onPick("Super agent: what should we extract next?")} />
@@ -1867,6 +1882,234 @@ function AuthScreen({ onAuthed }: { onAuthed: (user: { id: string; email: string
         </form>
       </div>
     </main>
+  );
+}
+
+
+
+function ShopifyExtractPage({
+  onBack,
+  onOpenLibrary,
+  ownerId,
+}: {
+  onBack: () => void;
+  onOpenLibrary: () => void;
+  ownerId?: string;
+}) {
+  const [raw, setRaw] = useState("");
+  const [parsed, setParsed] = useState<{ count: number; sample: string[] } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [note, setNote] = useState("");
+  const [liveEmails, setLiveEmails] = useState<EmailHit[]>([]);
+  const [activeJobIds, setActiveJobIds] = useState<string[]>([]);
+  const knownRef = useRef<EmailHit[]>([]);
+
+  useEffect(() => {
+    if (!activeJobIds.length) return;
+    let stop = false;
+    const tick = async () => {
+      try {
+        const snap = await getWorkspace();
+        if (stop) return;
+        const jobs = (snap.jobs || []).filter((j) => activeJobIds.includes(j.id));
+        const merged = new Map<string, EmailHit>();
+        for (const job of jobs) {
+          for (const hit of job.emails || []) {
+            const prev = merged.get(hit.email);
+            if (!prev || prev.confidence < hit.confidence) merged.set(hit.email, hit);
+          }
+        }
+        knownRef.current = [...merged.values()].sort(
+          (a, b) => (a.country || "").localeCompare(b.country || "") || b.confidence - a.confidence,
+        );
+      } catch {
+        /* ignore */
+      }
+    };
+    void tick();
+    const id = window.setInterval(() => void tick(), 2000);
+    return () => {
+      stop = true;
+      window.clearInterval(id);
+    };
+  }, [activeJobIds]);
+
+  useEffect(() => {
+    if (!activeJobIds.length) return;
+    const id = window.setInterval(() => {
+      const known = knownRef.current;
+      setLiveEmails((prev) => {
+        if (prev.length >= known.length) return prev;
+        const shown = new Set(prev.map((e) => e.email));
+        const next = known.find((e) => !shown.has(e.email));
+        return next ? [...prev, next] : prev;
+      });
+    }, 50);
+    return () => window.clearInterval(id);
+  }, [activeJobIds]);
+
+  async function previewParse() {
+    setError("");
+    try {
+      const result = await parseShopifyWebsites({ data: { raw } });
+      setParsed(result);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not parse list");
+    }
+  }
+
+  async function start() {
+    setBusy(true);
+    setError("");
+    setNote("");
+    setLiveEmails([]);
+    knownRef.current = [];
+    try {
+      const result = await startShopifyExtraction({ data: { raw, ownerId: ownerId || undefined } });
+      setNote(result.note);
+      setActiveJobIds(result.jobs.map((j) => j.id));
+      setParsed({ count: result.parsed, sample: [] });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not start Shopify extract");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function downloadCsv() {
+    const header = "email,country,role,confidence,source";
+    const lines = liveEmails.map((h) =>
+      [h.email, h.country || "", h.role, String(h.confidence), h.source]
+        .map((c) => `"${String(c).replaceAll('"', '""')}"`)
+        .join(","),
+    );
+    const blob = new Blob([[header, ...lines].join("\n")], { type: "text/csv" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `shopify-emails-${Date.now()}.csv`;
+    a.click();
+  }
+
+  const byCountry = liveEmails.reduce<Record<string, number>>((acc, h) => {
+    const c = h.country || "Unknown";
+    acc[c] = (acc[c] || 0) + 1;
+    return acc;
+  }, {});
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+      <div className="flex items-center justify-between border-b border-line px-4 py-3">
+        <div>
+          <button type="button" onClick={onBack} className="text-xs text-muted hover:text-fg">
+            ← Back
+          </button>
+          <h1 className="text-lg font-semibold">Shopify Extract</h1>
+          <p className="text-xs text-muted">Paste store URLs · any format · country tags · up to 1,000 sites</p>
+        </div>
+        <button type="button" onClick={onOpenLibrary} className="rounded-full border border-line px-3 py-1.5 text-sm">
+          Library
+        </button>
+      </div>
+
+      <div className="grid min-h-0 flex-1 lg:grid-cols-2">
+        <div className="min-h-0 overflow-y-auto border-r border-line p-4">
+          <label className="text-xs font-medium text-muted">Store websites</label>
+          <textarea
+            value={raw}
+            onChange={(e) => setRaw(e.target.value)}
+            rows={14}
+            placeholder={`Paste any mix of links, for example:\n\nhttps://store.myshopify.com\nexample.com\n1. brand.co.uk\n2) https://shop.de/pages/contact\nshop1.com, shop2.com shop3.ca`}
+            className="mt-1 w-full rounded-2xl border border-line bg-menu px-3 py-3 font-mono text-xs outline-none focus:border-indigo"
+          />
+          <p className="mt-2 text-[11px] text-muted">
+            Accepts with/without https, commas, spaces, numbered lists, or one per line. Non-URLs are ignored.
+          </p>
+          <div className="mt-3 flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => void previewParse()}
+              className="rounded-full border border-line px-4 py-2 text-sm"
+            >
+              Preview parse
+            </button>
+            <button
+              type="button"
+              disabled={busy || raw.trim().length < 3}
+              onClick={() => void start()}
+              className="rounded-full bg-fg px-4 py-2 text-sm font-medium text-bg disabled:opacity-40"
+            >
+              {busy ? "Queueing…" : "Extract emails"}
+            </button>
+          </div>
+          {parsed ? (
+            <p className="mt-3 text-sm text-muted">
+              Parsed <strong className="text-fg">{parsed.count}</strong> website{parsed.count === 1 ? "" : "s"}
+              {parsed.sample.length ? (
+                <span className="mt-1 block font-mono text-[11px]">{parsed.sample.join(" · ")}{parsed.count > parsed.sample.length ? "…" : ""}</span>
+              ) : null}
+            </p>
+          ) : null}
+          {note ? <p className="mt-2 text-sm text-emerald-600">{note}</p> : null}
+          {error ? <p className="mt-2 text-sm text-red-500">{error}</p> : null}
+        </div>
+
+        <div className="flex min-h-0 flex-col bg-bg/40">
+          <div className="flex items-center justify-between border-b border-line px-4 py-3">
+            <div>
+              <h2 className="text-sm font-semibold">Emails by country</h2>
+              <p className="text-xs text-muted">
+                {liveEmails.length ? `${liveEmails.length} unique` : activeJobIds.length ? "Workers running…" : "Results stream here"}
+              </p>
+            </div>
+            {liveEmails.length ? (
+              <button type="button" onClick={downloadCsv} className="rounded-full border border-line px-3 py-1.5 text-xs">
+                Download CSV
+              </button>
+            ) : null}
+          </div>
+          {Object.keys(byCountry).length ? (
+            <div className="flex flex-wrap gap-1 border-b border-line px-4 py-2">
+              {Object.entries(byCountry)
+                .sort((a, b) => b[1] - a[1])
+                .map(([c, n]) => (
+                  <span key={c} className="rounded-full bg-surface-2 px-2 py-0.5 text-[11px]">
+                    {c} · {n}
+                  </span>
+                ))}
+            </div>
+          ) : null}
+          <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3">
+            {liveEmails.length ? (
+              <ul className="space-y-1.5">
+                {liveEmails.map((hit, index) => (
+                  <li key={hit.email} className="rounded-xl border border-line bg-menu px-3 py-2">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex min-w-0 gap-2">
+                        <span className="w-6 shrink-0 text-right font-mono text-[11px] text-muted">{index + 1}</span>
+                        <div className="min-w-0">
+                          <p className="truncate font-mono text-sm font-medium">{hit.email}</p>
+                          <p className="text-xs text-muted">
+                            {[hit.country, hit.role].filter(Boolean).join(" · ") || "public"}
+                          </p>
+                        </div>
+                      </div>
+                      <span className="shrink-0 rounded-full bg-surface-2 px-2 py-0.5 text-[10px] text-muted">
+                        {Math.round(hit.confidence * 100)}%
+                      </span>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <div className="grid h-full min-h-[200px] place-items-center text-center text-sm text-muted">
+                <p>Paste store URLs on the left and press Extract emails.</p>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
   );
 }
 

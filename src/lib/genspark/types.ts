@@ -1,4 +1,4 @@
-export type JobType = "email-extraction" | "ai-agent";
+export type JobType = "email-extraction" | "shopify-extraction" | "ai-agent";
 export type ExtractMode = "emails-only" | "full-details";
 export type JobStatus =
   | "queued"
@@ -15,6 +15,7 @@ export type EmailHit = {
   context: string;
   source: string;
   name: string;
+  country?: string;
 };
 
 export type Job = {

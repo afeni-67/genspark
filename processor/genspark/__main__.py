@@ -24,6 +24,36 @@ def handle(job: dict, wid: str) -> None:
     job_id = job["id"]
     kind = job.get("type") or "ai-agent"
     queue.patch(job_id, stage="Reading the claimed job", progress=20)
+    if kind == "shopify-extraction":
+        queue.patch(job_id, stage="Shopify store crawl", progress=40)
+        raw = job.get("sourceText") or ""
+        urls = []
+        for part in raw.replace(",", "\n").splitlines():
+            part = part.strip()
+            if not part:
+                continue
+            if not part.startswith("http"):
+                part = "https://" + part
+            urls.append(part)
+        all_hits = []
+        pdfs = []
+        seen = set()
+        for u in urls[:40]:
+            try:
+                result = extract_source(text="", url=u, mode="emails-only")
+                for h in result.get("hits") or []:
+                    email = (h.get("email") or "").lower()
+                    if email and email not in seen:
+                        seen.add(email)
+                        h["country"] = h.get("country") or ""
+                        all_hits.append(h)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[{wid}] shopify url fail {u}: {exc}", flush=True)
+        summary = f"Done — {len(all_hits)} emails from {len(urls)} store URLs (Shopify batch)."
+        queue.complete(job_id, stage=summary[:240], emails=all_hits, pdfs=pdfs, resultText=summary)
+        print(f"[{wid}] shopify batch {job_id}: {len(all_hits)} emails", flush=True)
+        return
+
     if kind == "email-extraction":
         queue.patch(job_id, stage="Extracting addresses", progress=45)
         result = extract_source(

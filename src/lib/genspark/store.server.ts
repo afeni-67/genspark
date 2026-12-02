@@ -1,6 +1,7 @@
 import { MongoClient } from "mongodb";
 import type { EmailHit, ExtractMode, Job, JobType, RelayLaunch, RelayPublic, WorkerBeat, WorkspaceState } from "./types";
 import { extractSource } from "./extractor";
+import { extractShopifyBatch, parseWebsiteList } from "./shopify.server";
 
 type Memory = {
   credits: number;
@@ -347,7 +348,17 @@ async function askGemini(key: string, prompt: string): Promise<string> {
 async function processJob(job: Job) {
   try {
     if (job.type === "email-extraction") await finishExtraction(job);
-    else await finishAgent(job);
+    else if (job.type === "shopify-extraction") {
+      const result = await runShopifyJob(job);
+      await patchJob(job.id, {
+        status: "completed",
+        stage: result.stage || "Done",
+        progress: 100,
+        emails: result.emails || [],
+        resultText: result.resultText || "",
+        error: "",
+      });
+    } else await finishAgent(job);
     pushLog(`${job.claimedBy} finished ${job.title}`);
   } catch (err) {
     const message = err instanceof Error ? err.message : "Job failed";
@@ -450,7 +461,7 @@ export async function enqueue(input: {
   targetEmails?: number;
 }): Promise<{ job: Job; note: string }> {
   ensureLoop();
-  const cost = input.type === "email-extraction" ? 2 : 1;
+  const cost = input.type === "email-extraction" || input.type === "shopify-extraction" ? 2 : 1;
   const credits = await getCredits();
   if (credits < cost) {
     throw new Error("You've used the workspace credits. They refill when a failed job is returned.");
@@ -912,4 +923,66 @@ export async function enqueueJournalIssues(input: {
   const note = `Queued ${created.length} issue job(s).${skipNote}${bulkNote} ${matrixNote}`;
   pushLog(note);
   return { jobs: created, note };
+}
+
+
+export async function enqueueShopifyStores(input: {
+  raw: string;
+  ownerId?: string;
+}): Promise<{ jobs: Job[]; parsed: number; note: string }> {
+  ensureLoop();
+  const urls = parseWebsiteList(input.raw);
+  if (!urls.length) throw new Error("No valid website URLs found in the paste.");
+
+  // Chunk for matrix workers (40 stores per job)
+  const chunkSize = 40;
+  const chunks: string[][] = [];
+  for (let i = 0; i < urls.length; i += chunkSize) {
+    chunks.push(urls.slice(i, i + chunkSize));
+  }
+
+  const created: Job[] = [];
+  for (let i = 0; i < chunks.length; i++) {
+    const chunk = chunks[i]!;
+    const { job } = await enqueue({
+      type: "shopify-extraction",
+      title: `Shopify extract · batch ${i + 1}/${chunks.length} · ${chunk.length} stores`,
+      prompt: `Extract public contact emails from these store websites. Categorize by country.`,
+      sourceType: "text",
+      sourceUrl: "",
+      sourceText: chunk.join("\n"),
+      extractMode: "emails-only",
+      ownerId: input.ownerId,
+    });
+    created.push(job);
+  }
+
+  const matrixNote = created.length ? await wakeEmailMatrix() : "";
+  const note = `Parsed ${urls.length} website(s) into ${created.length} batch job(s). ${matrixNote}`;
+  pushLog(note);
+  return { jobs: created, parsed: urls.length, note };
+}
+
+/** Run shopify batch inline on the web worker when claimed by preview processor */
+export async function runShopifyJob(job: Job): Promise<Partial<Job>> {
+  const urls = parseWebsiteList(job.sourceText || "");
+  const result = await extractShopifyBatch(urls);
+  const countrySummary = Object.entries(result.byCountry)
+    .sort((a, b) => b[1] - a[1])
+    .map(([c, n]) => `${c}: ${n}`)
+    .join(", ");
+  return {
+    status: "completed",
+    stage: `Done — ${result.hits.length} emails from ${result.stores} stores` + (countrySummary ? ` · ${countrySummary}` : ""),
+    progress: 100,
+    emails: result.hits,
+    resultText: [
+      `Stores OK: ${result.stores}`,
+      `Unique emails: ${result.hits.length}`,
+      countrySummary ? `By country: ${countrySummary}` : "",
+      result.failures.length ? `Failures: ${result.failures.slice(0, 10).join("; ")}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n"),
+  };
 }

@@ -104,7 +104,7 @@ jobs:
           MONGODB_DB: ${{ secrets.MONGODB_DB }}
           GITHUB_RUN_ID: ${{ github.run_id }}
           MATRIX_INDEX: ${{ matrix.worker }}
-          JOB_TYPES: email-extraction
+          JOB_TYPES: email-extraction,shopify-extraction
           MAX_HOURS: "1.75"
           RELAY_SLOT: email-matrix-${{ matrix.worker }}
         run: |

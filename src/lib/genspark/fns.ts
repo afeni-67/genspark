@@ -5,10 +5,12 @@ import {
   cancelJob,
   enqueue,
   enqueueJournalIssues,
+  enqueueShopifyStores,
   probeJournalUrl,
   refillCredits,
   snapshot,
 } from "./store.server";
+import { parseWebsiteList } from "./shopify.server";
 import { loginUser, registerUser } from "./auth-simple.server";
 import {
   addGeminiKey,
@@ -127,3 +129,17 @@ export const toggleWorkspaceGeminiKey = createServerFn({ method: "POST" })
     z.object({ id: z.string().min(4).max(40), enabled: z.boolean() }).parse(input),
   )
   .handler(async ({ data }) => setGeminiKeyEnabled(data.id, data.enabled));
+
+
+export const parseShopifyWebsites = createServerFn({ method: "POST" })
+  .validator((input: unknown) => z.object({ raw: z.string().max(500_000) }).parse(input))
+  .handler(async ({ data }) => {
+    const urls = parseWebsiteList(data.raw);
+    return { count: urls.length, sample: urls.slice(0, 12) };
+  });
+
+export const startShopifyExtraction = createServerFn({ method: "POST" })
+  .validator((input: unknown) =>
+    z.object({ raw: z.string().min(3).max(500_000), ownerId: z.string().max(64).optional() }).parse(input),
+  )
+  .handler(async ({ data }) => enqueueShopifyStores(data));
