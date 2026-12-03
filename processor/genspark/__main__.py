@@ -325,13 +325,35 @@ def handle(job: dict, wid: str) -> None:
         return
 
     # AI agent / Gemini CLI harness
-    queue.patch(job_id, stage="Gemini CLI harness starting…", progress=15)
+    queue.patch(job_id, stage="Harness picked up the job", progress=12)
     folder = tempfile.mkdtemp(prefix="genspark-agent-")
+
+    # Live status pulse so the UI behaves like AI Studio while the CLI runs.
+    from threading import Event, Thread
+
+    stopped = Event()
+    began = time.time()
+
+    def pulse() -> None:
+        while not stopped.wait(5):
+            elapsed = int(time.time() - began)
+            queue.patch(
+                job_id,
+                stage=f"Gemini CLI responding… {elapsed}s",
+                progress=min(88, 20 + elapsed // 2),
+            )
+
+    heartbeat = Thread(target=pulse, daemon=True)
+    heartbeat.start()
     try:
         text = run_gemini(job.get("prompt") or "", Path(folder))
+        stopped.set()
+        heartbeat.join(timeout=1)
         queue.complete(job_id, stage="Agent finished", resultText=text, emails=[], pdfs=[])
         print(f"[{wid}] agent finished {job_id}", flush=True)
     except Exception as exc:  # noqa: BLE001
+        stopped.set()
+        heartbeat.join(timeout=1)
         print(traceback.format_exc(), flush=True)
         queue.complete(
             job_id,
@@ -340,6 +362,8 @@ def handle(job: dict, wid: str) -> None:
             emails=[],
             pdfs=[],
         )
+    finally:
+        stopped.set()
 
 
 def _job_types_filter() -> list[str] | None:
@@ -352,10 +376,13 @@ def _job_types_filter() -> list[str] | None:
     return [p.strip() for p in raw.split(",") if p.strip()]
 
 
-def run_loop(max_runtime_seconds: int = 5 * 3600 + 45 * 60, idle_sleep: float = 3) -> None:
+def run_loop(max_runtime_seconds: int = 5 * 3600 + 45 * 60, idle_sleep: float | None = None) -> None:
     wid = worker_id()
     job_types = _job_types_filter()
     is_matrix = bool(os.environ.get("MATRIX_INDEX"))
+    # The single harness polls twice a second for near-instant pickup, like AI
+    # Studio. Matrix workers poll slower to keep MongoDB writes reasonable.
+    poll_sleep = idle_sleep if idle_sleep is not None else (2.0 if is_matrix else 0.5)
     # Exactly one harness may run. Matrix workers are not counted here.
     if not is_matrix:
         try:
@@ -366,20 +393,30 @@ def run_loop(max_runtime_seconds: int = 5 * 3600 + 45 * 60, idle_sleep: float = 
             print(traceback.format_exc(), flush=True)
     claimed = 0
     started = time.time()
+    last_reclaim = 0.0
     mode = f"types={job_types}" if job_types else "any-job"
-    print(f"[{wid}] listening ({mode}). New jobs are claimed; this process is not restarted per job.", flush=True)
+    print(
+        f"[{wid}] listening ({mode}) and polling every {poll_sleep}s. "
+        "While a job is responding this loop does not poll.",
+        flush=True,
+    )
     while time.time() - started < max_runtime_seconds:
         try:
-            queue.reclaim_stale()
+            # Requeue dead leases occasionally, not on every half-second poll.
+            if time.time() - last_reclaim > 20:
+                last_reclaim = time.time()
+                queue.reclaim_stale()
             job = queue.claim_next(wid, job_types=job_types)
             if not job:
                 queue.beat(wid, "idle", claimed)
-                time.sleep(idle_sleep)
+                time.sleep(poll_sleep)
                 continue
             claimed += 1
             queue.beat(wid, "busy", claimed, job.get("id") or "")
             print(f"[{wid}] claimed {job.get('id')} type={job.get('type')}", flush=True)
             try:
+                # handle() is synchronous: no claim_next runs until the response
+                # is written back, so the harness never polls while responding.
                 handle(job, wid)
             except Exception as exc:  # noqa: BLE001
                 queue.fail(job.get("id") or "", str(exc))
@@ -387,7 +424,7 @@ def run_loop(max_runtime_seconds: int = 5 * 3600 + 45 * 60, idle_sleep: float = 
             queue.beat(wid, "idle", claimed)
         except Exception:
             print(traceback.format_exc(), flush=True)
-            time.sleep(5)
+            time.sleep(1)
     queue.beat(wid, "idle", claimed)
     print(f"[{wid}] runtime budget reached after {claimed} jobs", flush=True)
 
