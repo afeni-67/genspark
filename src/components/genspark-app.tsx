@@ -2036,7 +2036,7 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
       await enqueueWorkspaceJob({
         data: {
           type: "ai-agent",
-          title: `Harness · ${model}`.slice(0, 96),
+          title: `Harness · ${model || "default"}`.slice(0, 96),
           prompt: [
             `[model:${model}]`,
             "You are the Genspark Gemini CLI harness on GitHub Actions.",
@@ -2078,17 +2078,64 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
     }
   }
 
+  function downloadHarnessZip(text: string) {
+    const b64 = text.match(/ZIP_BASE64:([A-Za-z0-9+/=]+)/);
+    if (b64) {
+      const bin = atob(b64[1]!);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      const blob = new Blob([bytes], { type: "application/zip" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = `genspark-harness-${Date.now()}.zip`;
+      a.click();
+      return;
+    }
+    // Build a minimal zip-like multi-file download as individual files via a text archive
+    const files: { name: string; body: string }[] = [];
+    const parts = text.split(/(?====\s*FILE:)/i);
+    for (const part of parts) {
+      const m = part.match(/===\s*FILE:\s*([^\s=]+)\s*===([\s\S]*)/i);
+      if (m) files.push({ name: m[1]!.trim(), body: m[2]!.trim() });
+    }
+    if (!files.length) return;
+    // Fallback: download as a single text bundle if no zip helper
+    const bundle = files.map((f) => `===== ${f.name} =====
+${f.body}
+`).join("
+");
+    const blob = new Blob([bundle], { type: "text/plain" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `genspark-harness-${Date.now()}.txt`;
+    a.click();
+  }
+
   function renderBody(text: string) {
-    if (/===\s*FILE:/i.test(text)) {
+    const hasZip = /ZIP_BASE64:/.test(text);
+    const hasFiles = /===\s*FILE:/i.test(text);
+    if (hasFiles || hasZip) {
       const parts = text.split(/(?====\s*FILE:)/i);
+      const displayText = text.replace(/ZIP_BASE64:[A-Za-z0-9+/=]+/g, "").trim();
       return (
         <div className="space-y-3">
+          {(hasZip || hasFiles) && (
+            <button
+              type="button"
+              onClick={() => downloadHarnessZip(text)}
+              className="rounded-full bg-indigo px-4 py-2 text-xs font-medium text-white"
+            >
+              {hasZip ? "Download project ZIP" : "Download project files"}
+            </button>
+          )}
           {parts.map((part, i) => {
             const m = part.match(/===\s*FILE:\s*([^\s=]+)\s*===([\s\S]*)/i);
             if (!m) {
+              const cleaned = part.replace(/ZIP_BASE64:[A-Za-z0-9+/=]+/g, "").trim();
+              if (!cleaned) return null;
               return (
                 <p key={i} className="whitespace-pre-wrap text-sm leading-relaxed">
-                  {part.trim()}
+                  {cleaned}
                 </p>
               );
             }
@@ -3097,11 +3144,8 @@ function JournalExtractPage({
                         <button
                           key={n}
                           type="button"
-                          disabled={starting || !(probe.issues.length || probe.archives.some((a) => a.issues.length))}
-                          onClick={() => {
-                            setTargetEmails(n);
-                            void startExtract(n);
-                          }}
+                          disabled={starting}
+                          onClick={() => setTargetEmails(n)}
                           className={`rounded-full border px-3 py-1.5 text-xs font-medium disabled:opacity-40 ${
                             targetEmails === n ? "border-indigo bg-indigo text-white" : "border-line bg-menu hover:bg-surface-2"
                           }`}
@@ -3109,10 +3153,37 @@ function JournalExtractPage({
                           {n.toLocaleString()}
                         </button>
                       ))}
+                      {targetEmails > 0 ? (
+                        <button
+                          type="button"
+                          disabled={starting}
+                          onClick={() => setTargetEmails(0)}
+                          className="rounded-full border border-line px-3 py-1.5 text-xs text-muted"
+                        >
+                          Clear target
+                        </button>
+                      ) : null}
                     </div>
                     <p className="mt-1.5 text-[11px] text-muted">
-                      One library job. Walks newest→oldest across all listed issues until the target unique count is reached (does not stop early).
+                      Select a target, then press Start bulk extraction. Does not start until you confirm.
                     </p>
+                    <button
+                      type="button"
+                      disabled={
+                        starting ||
+                        targetEmails <= 0 ||
+                        !probe.crawlable ||
+                        !(probe.issues.length || probe.archives.some((a) => a.issues.length))
+                      }
+                      onClick={() => void startExtract(targetEmails)}
+                      className="mt-3 h-11 w-full rounded-xl bg-indigo text-sm font-medium text-white disabled:opacity-40"
+                    >
+                      {starting
+                        ? "Queueing…"
+                        : targetEmails > 0
+                          ? `Start bulk extraction · ${targetEmails.toLocaleString()} emails`
+                          : "Select a bulk target first"}
+                    </button>
                   </div>
 
                   <button
@@ -3123,7 +3194,7 @@ function JournalExtractPage({
                   >
                     {starting
                       ? "Queueing…"
-                      : `Extract from ${pickedCount || 0} issue${pickedCount === 1 ? "" : "s"}`}
+                      : `Extract from ${pickedCount || 0} selected issue${pickedCount === 1 ? "" : "s"}`}
                   </button>
                   {note ? <p className="mt-3 text-sm text-emerald-600">{note}</p> : null}
                 </div>

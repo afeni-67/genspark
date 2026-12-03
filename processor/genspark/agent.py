@@ -1,10 +1,13 @@
-"""Gemini CLI harness with multi-key rotation — model chosen per job, not CLI default."""
+"""Gemini CLI harness — model from UI selection; zip multi-file outputs."""
 from __future__ import annotations
 
+import base64
+import io
 import os
 import re
 import shutil
 import subprocess
+import zipfile
 from pathlib import Path
 
 
@@ -21,7 +24,8 @@ def _keys() -> list[str]:
     try:
         from genspark.queue import db
 
-        rows = list(db().gemini_keys.find({"enabled": {"$ne": False}}, {"key": 1}).limit(30))
+        rows = list(db().gemini_keys.find({"enabled": {"$ne": False}}, {"key": 1}).limit(30)
+        )
         keys = [str(r.get("key") or "").strip() for r in rows if r.get("key")]
         return [k for k in keys if k]
     except Exception:
@@ -34,8 +38,31 @@ def _parse_model(prompt: str, explicit: str | None = None) -> str:
     m = re.search(r"\[model:([a-zA-Z0-9._\-]+)\]", prompt or "")
     if m:
         return m.group(1).replace("models/", "")
-    # Prefer env only as last resort — never silent CLI default
     return (os.environ.get("GEMINI_MODEL") or "gemini-2.0-flash").strip().replace("models/", "")
+
+
+def _files_from_output(text: str) -> list[tuple[str, str]]:
+    files: list[tuple[str, str]] = []
+    parts = re.split(r"(?====\s*FILE:)", text or "", flags=re.I)
+    for part in parts:
+        m = re.match(r"===\s*FILE:\s*([^\s=]+)\s*===([\s\S]*)", part, re.I)
+        if not m:
+            continue
+        name = m.group(1).strip().lstrip("./")
+        body = m.group(2).strip()
+        if name and body:
+            files.append((name, body))
+    return files
+
+
+def _zip_files(files: list[tuple[str, str]]) -> str:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name, body in files:
+            # safe path
+            safe = re.sub(r"[^a-zA-Z0-9._\-/]", "_", name)[:180]
+            zf.writestr(safe or "file.txt", body)
+    return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
 def run_gemini(prompt: str, workspace: Path, model: str | None = None) -> str:
@@ -55,13 +82,15 @@ def run_gemini(prompt: str, workspace: Path, model: str | None = None) -> str:
     model_id = _parse_model(prompt, model)
     workspace.mkdir(parents=True, exist_ok=True)
     body = (prompt or "")[:12000]
-    # Strip the tag from user-visible prompt body for the CLI
     body_clean = re.sub(r"\[model:[a-zA-Z0-9._\-]+\]\s*", "", body).strip()
     wrapped = (
-        "You are the Genspark Gemini CLI harness. Follow the user request fully.\n"
-        "When building projects, emit files as:\n"
-        "=== FILE: path ===\n"
-        "content\n\n"
+        "You are the Genspark Gemini CLI harness.\n"
+        f"Use model {model_id} only.\n"
+        "Follow the user request fully.\n"
+        "When building projects, emit every file as:\n"
+        "=== FILE: relative/path ===\n"
+        "file contents\n"
+        "Do not refuse builds. Prefer complete multi-file output.\n\n"
         f"{body_clean}"
     )
 
@@ -69,12 +98,11 @@ def run_gemini(prompt: str, workspace: Path, model: str | None = None) -> str:
     for idx, key in enumerate(keys):
         env = os.environ.copy()
         env["GEMINI_API_KEY"] = key
-        env["GEMINI_MODEL"] = model_id  # force env away from CLI default
+        env["GEMINI_MODEL"] = model_id
+        env["GOOGLE_API_KEY"] = key
         env["GEMINI_CLI_TRUST_WORKSPACE"] = "true"
-        prompt_file = workspace / "PROMPT.md"
-        prompt_file.write_text(wrapped, encoding="utf-8")
+        (workspace / "PROMPT.md").write_text(wrapped, encoding="utf-8")
         try:
-            # Explicit -m always — never rely on CLI default model
             completed = subprocess.run(
                 [binary, "-m", model_id, "-p", wrapped[:12000], "--yolo"],
                 cwd=workspace,
@@ -95,7 +123,17 @@ def run_gemini(prompt: str, workspace: Path, model: str | None = None) -> str:
                 continue
             return f"Gemini CLI exited {completed.returncode} (model={model_id}).\n{err[:1500]}"
         if output:
-            return f"[model: {model_id}]\n\n{output[:12000]}"
+            files = _files_from_output(output)
+            header = f"[model: {model_id}]\n\n"
+            if files:
+                try:
+                    b64 = _zip_files(files)
+                    # keep under ~1.5MB text for Mongo
+                    if len(b64) < 1_400_000:
+                        return header + output[:10000] + "\n\nZIP_BASE64:" + b64
+                except Exception as zip_exc:  # noqa: BLE001
+                    print(f"zip failed: {zip_exc}", flush=True)
+            return header + output[:12000]
         last_err = err[:240] or "empty response"
     return (
         f"All Gemini API keys failed for model={model_id}.\n"
