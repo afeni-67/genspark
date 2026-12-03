@@ -1,0 +1,286 @@
+"""Groq-powered journal navigator — maps any journal to issues/PDF routes."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import urllib.request
+from typing import Any
+from urllib.parse import urljoin, urlparse
+
+from genspark.tough_fetch import tough_get
+
+
+def _groq_keys() -> list[str]:
+    raw = os.environ.get("GROQ_API_KEYS") or os.environ.get("GROQ_API_KEY") or ""
+    keys = [k.strip() for k in raw.split(",") if k.strip()]
+    if keys:
+        return keys
+    try:
+        from genspark.queue import db
+
+        rows = list(db().groq_keys.find({"enabled": {"$ne": False}}, {"key": 1}).limit(8))
+        return [str(r.get("key") or "").strip() for r in rows if r.get("key")]
+    except Exception:
+        return []
+
+
+def _fetch_page(url: str) -> tuple[str, str]:
+    data, ctype = tough_get(url, timeout=45, retries=4)
+    text = data.decode("utf-8", "ignore") if data[:4] != b"%PDF" else ""
+    return text, ctype
+
+
+def _link_digest(html: str, base: str, limit: int = 80) -> list[dict[str, str]]:
+    links: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for m in re.finditer(r'<a[^>]+href=["\']([^"\']+)["\'][^>]*>([\s\S]*?)</a>', html, re.I):
+        href = urljoin(base, m.group(1).replace("&amp;", "&")).split("#")[0]
+        if not href.startswith("http"):
+            continue
+        try:
+            if urlparse(href).netloc != urlparse(base).netloc:
+                # allow known repo hosts
+                if "rua.ua.es" not in href and "bitstream" not in href.lower():
+                    continue
+        except Exception:
+            continue
+        text = re.sub(r"<[^>]+>", " ", m.group(2))
+        text = re.sub(r"\s+", " ", text).strip()[:80]
+        if href in seen:
+            continue
+        seen.add(href)
+        low = href.lower()
+        kind = "other"
+        if re.search(r"/issue/view/\d+", low) or re.search(r"[?&]volume=", low):
+            kind = "issue"
+        elif "archive" in low or "past-issue" in low:
+            kind = "archive"
+        elif re.search(r"/article/view/\d+/\d+", low) or low.endswith(".pdf"):
+            kind = "pdf"
+        elif re.search(r"/article/view/\d+", low):
+            kind = "article"
+        elif "download" in low or "bitstream" in low:
+            kind = "pdf"
+        links.append({"url": href, "text": text, "kind": kind})
+        if len(links) >= limit:
+            break
+    return links
+
+
+def _groq_chat(messages: list[dict[str, str]], model: str | None = None) -> str:
+    keys = _groq_keys()
+    if not keys:
+        return ""
+    model = model or os.environ.get("GROQ_MODEL") or "llama-3.3-70b-versatile"
+    body = json.dumps(
+        {
+            "model": model,
+            "temperature": 0.15,
+            "max_tokens": 1200,
+            "messages": messages,
+        }
+    ).encode()
+    last = ""
+    for key in keys[:4]:
+        try:
+            req = urllib.request.Request(
+                "https://api.groq.com/openai/v1/chat/completions",
+                data=body,
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {key}",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=45) as resp:
+                data = json.loads(resp.read().decode("utf-8", "ignore"))
+            return (
+                ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+            ).strip()
+        except Exception as exc:  # noqa: BLE001
+            last = str(exc)
+            continue
+    return last
+
+
+def map_journal(seed_url: str, max_steps: int = 6) -> dict[str, Any]:
+    """
+    Navigate a journal site with Groq guidance.
+    Returns {issue_urls, pdf_urls, article_urls, notes, steps}.
+    """
+    seed = (seed_url or "").strip()
+    if not seed.startswith("http"):
+        return {"issue_urls": [], "pdf_urls": [], "article_urls": [], "notes": "bad url", "steps": []}
+
+    issue_urls: list[str] = []
+    pdf_urls: list[str] = []
+    article_urls: list[str] = []
+    visited: set[str] = set()
+    queue: list[str] = [seed]
+    steps: list[str] = []
+    notes: list[str] = []
+
+    # Always try common OJS entry points
+    try:
+        p = urlparse(seed)
+        root = f"{p.scheme}://{p.netloc}"
+        for path in ("/issue/archive", "/issue/current", "/archives", "/index.php/issue/archive"):
+            queue.append(urljoin(root + "/", path.lstrip("/")))
+    except Exception:
+        pass
+
+    # Dedupe queue
+    seen_q: set[str] = set()
+    queue = [u for u in queue if not (u in seen_q or seen_q.add(u))]
+
+    step = 0
+    while queue and step < max_steps:
+        url = queue.pop(0)
+        if url in visited:
+            continue
+        visited.add(url)
+        step += 1
+        try:
+            html, ctype = _fetch_page(url)
+        except Exception as exc:  # noqa: BLE001
+            steps.append(f"fetch-fail {url}: {exc}")
+            continue
+        if not html or len(html) < 80:
+            steps.append(f"empty {url}")
+            continue
+
+        links = _link_digest(html, url)
+        for L in links:
+            if L["kind"] == "issue":
+                issue_urls.append(L["url"])
+            elif L["kind"] == "pdf":
+                pdf_urls.append(L["url"])
+            elif L["kind"] == "article":
+                article_urls.append(L["url"])
+
+        # Heuristic expand archive links
+        for L in links:
+            if L["kind"] in ("archive", "issue") and L["url"] not in visited and len(queue) < 40:
+                queue.append(L["url"])
+
+        # Ask Groq what to open next / what patterns mean
+        digest = {
+            "page": url,
+            "title": (re.search(r"<title[^>]*>([\s\S]*?)</title>", html, re.I) or [None, ""])[1][:120],
+            "links": links[:50],
+            "known_issues": len(set(issue_urls)),
+            "known_pdfs": len(set(pdf_urls)),
+        }
+        prompt = (
+            "You are mapping an academic journal website for email extraction from paper PDFs.\n"
+            "Given this page digest (JSON), reply with ONLY JSON:\n"
+            "{\n"
+            '  "journal_title": string,\n'
+            '  "platform": "ojs"|"wordpress"|"custom"|"unknown",\n'
+            '  "issue_urls": [urls that are full issue listings],\n'
+            '  "pdf_or_galley_urls": [direct paper PDF or OJS galley URLs],\n'
+            '  "next_fetch": [up to 5 important URLs still needed: archives, older issues],\n'
+            '  "pdf_pattern": "how PDFs are linked, e.g. /article/view/ID/GALLEY or rua.ua.es/bitstreams",\n'
+            '  "notes": "one short sentence"\n'
+            "}\n"
+            "Prefer newest issues first. Never invent hostnames.\n\n"
+            f"{json.dumps(digest)[:10000]}"
+        )
+        out = _groq_chat(
+            [
+                {
+                    "role": "system",
+                    "content": "Journal cartographer. JSON only. Help find issues and paper PDFs.",
+                },
+                {"role": "user", "content": prompt},
+            ]
+        )
+        m = re.search(r"\{[\s\S]*\}", out or "")
+        if not m:
+            steps.append(f"llm-skip {url}")
+            continue
+        try:
+            plan = json.loads(m.group(0))
+        except Exception:
+            steps.append(f"llm-badjson {url}")
+            continue
+
+        for u in plan.get("issue_urls") or []:
+            if isinstance(u, str) and u.startswith("http"):
+                issue_urls.append(u)
+        for u in plan.get("pdf_or_galley_urls") or []:
+            if isinstance(u, str) and u.startswith("http"):
+                pdf_urls.append(u)
+        for u in plan.get("next_fetch") or []:
+            if isinstance(u, str) and u.startswith("http") and u not in visited and len(queue) < 40:
+                queue.append(u)
+        if plan.get("notes"):
+            notes.append(str(plan.get("notes"))[:160])
+        if plan.get("pdf_pattern"):
+            notes.append("pdf_pattern: " + str(plan.get("pdf_pattern"))[:120])
+        steps.append(
+            f"mapped {url} → issues={len(plan.get('issue_urls') or [])} "
+            f"pdfs={len(plan.get('pdf_or_galley_urls') or [])} next={len(plan.get('next_fetch') or [])}"
+        )
+
+    def uniq(seq: list[str]) -> list[str]:
+        seen: set[str] = set()
+        out: list[str] = []
+        for u in seq:
+            u = u.strip()
+            if u and u not in seen:
+                seen.add(u)
+                out.append(u)
+        return out
+
+    return {
+        "issue_urls": uniq(issue_urls)[:300],
+        "pdf_urls": uniq(pdf_urls)[:500],
+        "article_urls": uniq(article_urls)[:500],
+        "notes": notes[:12],
+        "steps": steps[:20],
+    }
+
+
+def enrich_issue_pdfs(issue_url: str) -> list[str]:
+    """Map a single issue page → paper/galley URLs via heuristics + Groq."""
+    try:
+        html, _ = _fetch_page(issue_url)
+    except Exception:
+        return []
+    links = _link_digest(html, issue_url, limit=120)
+    pdfs = [L["url"] for L in links if L["kind"] in ("pdf", "article")]
+    # Groq refine if thin
+    if len(pdfs) < 3:
+        digest = {"page": issue_url, "links": links[:60]}
+        out = _groq_chat(
+            [
+                {
+                    "role": "system",
+                    "content": "Find paper PDF/galley links on a journal issue page. JSON only.",
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        'Return {"pdf_urls":[...]} only.\n' + json.dumps(digest)[:8000]
+                    ),
+                },
+            ]
+        )
+        m = re.search(r"\{[\s\S]*\}", out or "")
+        if m:
+            try:
+                plan = json.loads(m.group(0))
+                for u in plan.get("pdf_urls") or []:
+                    if isinstance(u, str) and u.startswith("http"):
+                        pdfs.append(u)
+            except Exception:
+                pass
+    seen: set[str] = set()
+    out: list[str] = []
+    for u in pdfs:
+        if u not in seen:
+            seen.add(u)
+            out.append(u)
+    return out[:80]

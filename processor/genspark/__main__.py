@@ -132,6 +132,24 @@ def handle(job: dict, wid: str) -> None:
             seed = _clean(seed)
             if not seed.startswith("http"):
                 return []
+            # Groq navigator — same idea as manually probing RAEI
+            try:
+                from genspark.journal_nav import map_journal
+                mapped = map_journal(seed, max_steps=5)
+                nav = list(mapped.get("issue_urls") or []) + list(mapped.get("article_urls") or [])
+                if nav:
+                    print(f"[{wid}] journal_nav {seed}: {len(nav)} urls · {mapped.get('notes')}", flush=True)
+                    seen2: set[str] = set()
+                    out_nav = []
+                    for u in nav:
+                        u = _clean(u)
+                        if u not in seen2 and u not in processed and u not in urls:
+                            seen2.add(u)
+                            out_nav.append(u)
+                    if out_nav:
+                        return out_nav[:400]
+            except Exception as nav_exc:
+                print(f"[{wid}] journal_nav fail: {nav_exc}", flush=True)
             out: list[str] = []
             try:
                 from urllib.parse import urljoin, urlparse

@@ -428,6 +428,12 @@ def extract_source(text: str = "", url: str = "", mode: str = "emails-only") -> 
 
             # 1) Direct PDFs on the issue page (WordPress journals, some OJS galleys)
             pdfs = _issue_pdf_urls(url, html)
+            if len(pdfs) < 4:
+                try:
+                    from genspark.journal_nav import enrich_issue_pdfs
+                    pdfs = list(dict.fromkeys(pdfs + enrich_issue_pdfs(url)))
+                except Exception:
+                    pass
 
             # 2) OJS / PKP (classic + clean URLs like raei.ua.es):
             #    issue page → article/view/{id} → galley PDF article/view/{id}/{galleyId}
