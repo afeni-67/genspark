@@ -2091,7 +2091,6 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
       a.click();
       return;
     }
-    // Build a minimal zip-like multi-file download as individual files via a text archive
     const files: { name: string; body: string }[] = [];
     const parts = text.split(/(?====\s*FILE:)/i);
     for (const part of parts) {
@@ -2099,11 +2098,8 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
       if (m) files.push({ name: m[1]!.trim(), body: m[2]!.trim() });
     }
     if (!files.length) return;
-    // Fallback: download as a single text bundle if no zip helper
-    const bundle = files.map((f) => `===== ${f.name} =====
-${f.body}
-`).join("
-");
+    const nl = String.fromCharCode(10);
+    const bundle = files.map((f) => "===== " + f.name + " =====" + nl + f.body + nl).join(nl);
     const blob = new Blob([bundle], { type: "text/plain" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);

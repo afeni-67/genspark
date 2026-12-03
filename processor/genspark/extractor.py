@@ -296,47 +296,67 @@ def _issue_pdf_urls(start_url: str, html: str) -> list[str]:
 
 
 def _llm_extract_emails(text: str, source: str) -> list[dict]:
-    """Optional Gemini assist when regex finds nothing in PDF/HTML text."""
+    """Groq-assisted email harvest when regex finds nothing (Gemini reserved for AI Studio)."""
     text = (text or "").strip()
     if len(text) < 40:
         return []
+    import os
+    import json as _json
+    import urllib.request as _req
+
     keys: list[str] = []
-    raw = (
-        __import__("os").environ.get("GEMINI_API_KEYS")
-        or __import__("os").environ.get("GEMINI_API_KEY")
-        or ""
-    )
+    raw = os.environ.get("GROQ_API_KEYS") or os.environ.get("GROQ_API_KEY") or ""
     keys = [k.strip() for k in raw.split(",") if k.strip()]
     if not keys:
         try:
             from genspark.queue import db as _db
-            rows = list(_db().gemini_keys.find({"enabled": {"$ne": False}}, {"key": 1}).limit(8))
+
+            rows = list(
+                _db().groq_keys.find({"enabled": {"$ne": False}}, {"key": 1}).limit(8)
+            )
             keys = [str(r.get("key") or "").strip() for r in rows if r.get("key")]
         except Exception:
             keys = []
     if not keys:
         return []
-    import json as _json
-    import urllib.request as _req
+
     prompt = (
         "Extract every email address from the academic paper text below. "
-        "Return ONLY a JSON array of lowercase strings, e.g. [\"a@b.edu\"]. "
+        'Return ONLY a JSON array of lowercase strings, e.g. ["a@b.edu"]. '
         "No commentary.\n\n" + text[:12000]
     )
-    body = _json.dumps({
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0.1, "maxOutputTokens": 512},
-    }).encode()
-    for key in keys[:4]:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={key}"
+    body = _json.dumps(
+        {
+            "model": os.environ.get("GROQ_MODEL") or "llama-3.3-70b-versatile",
+            "temperature": 0.1,
+            "max_tokens": 512,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "You extract email addresses. Reply with JSON array only.",
+                },
+                {"role": "user", "content": prompt},
+            ],
+        }
+    ).encode()
+
+    for key in keys[:5]:
         try:
-            r = _req.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
-            with _req.urlopen(r, timeout=35) as resp:
+            r = _req.Request(
+                "https://api.groq.com/openai/v1/chat/completions",
+                data=body,
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {key}",
+                },
+                method="POST",
+            )
+            with _req.urlopen(r, timeout=40) as resp:
                 data = _json.loads(resp.read().decode("utf-8", "ignore"))
-            parts = (
-                data.get("candidates") or [{}]
-            )[0].get("content", {}).get("parts") or []
-            out = "".join(p.get("text") or "" for p in parts)
+            out = (
+                ((data.get("choices") or [{}])[0].get("message") or {}).get("content")
+                or ""
+            )
             m = re.search(r"\[[\s\S]*\]", out)
             if not m:
                 continue
@@ -346,14 +366,16 @@ def _llm_extract_emails(text: str, source: str) -> list[dict]:
                 em = str(em).strip().lower()
                 ok, conf, role = _score(em)
                 if ok:
-                    hits.append({
-                        "email": em,
-                        "confidence": max(conf, 0.7),
-                        "role": role or "author",
-                        "context": "llm-assist",
-                        "source": source,
-                        "name": "",
-                    })
+                    hits.append(
+                        {
+                            "email": em,
+                            "confidence": max(conf, 0.7),
+                            "role": role or "author",
+                            "context": "groq-assist",
+                            "source": source,
+                            "name": "",
+                        }
+                    )
             if hits:
                 return hits
         except Exception:
