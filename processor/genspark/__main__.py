@@ -78,30 +78,43 @@ def handle(job: dict, wid: str) -> None:
         return
 
     if kind == "email-extraction":
-        queue.patch(job_id, stage="Extracting addresses", progress=10)
+        """
+        ScholarReach-style continuous extract:
+        - Stream issue → PDFs → emails immediately
+        - Hard-stop only when unique emails >= targetEmails
+        - Expand archive listings when URL list is exhausted but target not met
+        - Never complete as a token partial (1–2 emails) while work remains
+        """
+        queue.patch(job_id, stage="Starting continuous extract…", progress=2)
         mode = job.get("extractMode") or "emails-only"
         target = int(job.get("targetEmails") or 0)
         raw_text = (job.get("sourceText") or "").strip()
         single_url = (job.get("sourceUrl") or "").strip()
+        # Strip zero-width / word-joiner junk from URLs
+        import re as _re
+        def _clean(u: str) -> str:
+            return _re.sub(r"[\u200b-\u200d\u2060\ufeff]", "", (u or "").strip())
 
-        # Bulk mode: many issue URLs in sourceText, one library job, run until target
+        single_url = _clean(single_url)
+
         urls: list[str] = []
-        if target > 0 and raw_text:
-            for line in raw_text.replace(",", "\n").splitlines():
-                line = line.strip()
-                if line.startswith("http"):
-                    urls.append(line)
-            # unique preserve order
-            seen_u: set[str] = set()
-            urls = [u for u in urls if not (u in seen_u or seen_u.add(u))]  # type: ignore
-        elif single_url:
+        for line in raw_text.replace(",", "\n").splitlines():
+            line = _clean(line)
+            if line.startswith("http"):
+                urls.append(line)
+        if not urls and single_url.startswith("http"):
             urls = [single_url]
-        elif raw_text.startswith("http"):
-            urls = [raw_text.split()[0]]
+        # unique preserve order
+        seen_u: set[str] = set()
+        urls = [u for u in urls if not (u in seen_u or seen_u.add(u))]  # type: ignore
 
         merged: dict[str, dict] = {}
         pdfs_all: list[str] = []
-        issues_done = 0
+        processed: set[str] = set()
+        # Resume: previously processed URLs stored in resultText header or sourceText notes
+        for line in (job.get("resultText") or "").splitlines():
+            if line.startswith("PROCESSED:"):
+                processed.add(_clean(line[10:]))
 
         def _merge(hits: list) -> None:
             for h in hits or []:
@@ -114,22 +127,114 @@ def handle(job: dict, wid: str) -> None:
                 if not prev or float(prev.get("confidence") or 0) < float(h.get("confidence") or 0):
                     merged[email] = h
 
-        # Process issues in parallel batches for speed
+        def _expand_archive(seed: str) -> list[str]:
+            """Discover more issue/article listing URLs when still under target."""
+            seed = _clean(seed)
+            if not seed.startswith("http"):
+                return []
+            out: list[str] = []
+            try:
+                from urllib.parse import urljoin, urlparse
+                from genspark.tough_fetch import tough_get
+                from bs4 import BeautifulSoup
+                data, _ = tough_get(seed, timeout=28, retries=3)
+                html = data.decode("utf-8", "ignore")
+                if len(html) < 200:
+                    return []
+                soup = BeautifulSoup(html, "html.parser")
+                host = urlparse(seed).netloc.lower()
+                candidates = [
+                    urljoin(seed, "/issue/archive"),
+                    urljoin(seed, "/issue/current"),
+                    urljoin(seed, "/archives"),
+                    urljoin(seed, "/index.php/issue/archive"),
+                    seed,
+                ]
+                # also follow archive links found on seed page
+                for a in soup.find_all("a", href=True):
+                    href = urljoin(seed, a["href"]).split("#")[0]
+                    low = href.lower()
+                    if any(x in low for x in ("/issue/archive", "/issue/view", "/archives", "volume", "past-issue")):
+                        candidates.append(href)
+                seen_c: set[str] = set()
+                for cand in candidates:
+                    if cand in seen_c:
+                        continue
+                    seen_c.add(cand)
+                    try:
+                        d2, _ = tough_get(cand, timeout=24, retries=2)
+                        h2 = d2.decode("utf-8", "ignore")
+                    except Exception:
+                        continue
+                    s2 = BeautifulSoup(h2, "html.parser")
+                    for a in s2.find_all("a", href=True):
+                        href = urljoin(cand, a["href"]).split("#")[0]
+                        try:
+                            if urlparse(href).netloc.lower() != host:
+                                continue
+                        except Exception:
+                            continue
+                        low = href.lower()
+                        if re.search(r"/issue/view/\d+", low) or re.search(r"/issue/\?volume=", low):
+                            out.append(href)
+                        elif re.search(r"/article/view/\d+", low):
+                            out.append(href)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[{wid}] expand_archive fail: {exc}", flush=True)
+            seen2: set[str] = set()
+            uniq = []
+            for u in out:
+                u = _clean(u)
+                if u not in seen2 and u not in processed and u not in urls:
+                    seen2.add(u)
+                    uniq.append(u)
+            return uniq[:400]
+
         from concurrent.futures import ThreadPoolExecutor, as_completed
 
-        batch_size = 4 if target > 0 else 1
-        i = 0
-        while i < len(urls):
+        batch_size = 6 if target > 0 else 2
+        expansions = 0
+        max_expansions = 8 if target > 0 else 1
+        issues_done = 0
+
+        while True:
             if target > 0 and len(merged) >= target:
                 break
-            batch = urls[i : i + batch_size]
-            i += batch_size
-            with ThreadPoolExecutor(max_workers=batch_size) as pool:
-                futs = {
-                    pool.submit(extract_source, "", u, mode): u for u in batch
-                }
+
+            remaining = [u for u in urls if u not in processed]
+            if not remaining:
+                if target > 0 and expansions < max_expansions and len(merged) < target:
+                    seed = single_url or (urls[0] if urls else "")
+                    # Prefer journal root for expansion
+                    try:
+                        from urllib.parse import urlparse
+                        p = urlparse(seed)
+                        root = f"{p.scheme}://{p.netloc}/"
+                    except Exception:
+                        root = seed
+                    more = _expand_archive(root) or _expand_archive(seed)
+                    expansions += 1
+                    if more:
+                        urls.extend(more)
+                        queue.patch(
+                            job_id,
+                            stage=f"Expanded archive +{len(more)} listings · {len(merged)}/{target or '∞'} emails",
+                            progress=min(95, 5 + int(90 * len(merged) / max(target or 1, 1))),
+                            emails=list(merged.values()),
+                        )
+                        remaining = [u for u in urls if u not in processed]
+                    if not remaining:
+                        break
+                else:
+                    break
+
+            # Process next batch
+            batch = remaining[:batch_size]
+            with ThreadPoolExecutor(max_workers=min(batch_size, len(batch))) as pool:
+                futs = {pool.submit(extract_source, "", u, mode): u for u in batch}
                 for fut in as_completed(futs):
                     u = futs[fut]
+                    processed.add(u)
                     try:
                         result = fut.result()
                     except Exception as exc:  # noqa: BLE001
@@ -137,51 +242,86 @@ def handle(job: dict, wid: str) -> None:
                         continue
                     _merge(result.get("hits") or [])
                     for p in result.get("pdfs") or []:
-                        if p not in pdfs_all:
+                        if p and p not in pdfs_all:
                             pdfs_all.append(p)
                     issues_done += 1
-            # Live progress into Mongo so the UI streams
-            hits_now = list(merged.values())
-            if target > 0:
-                pct = min(99, int(100 * len(hits_now) / max(target, 1)))
-                queue.patch(
-                    job_id,
-                    stage=f"Bulk {len(hits_now)}/{target} unique · {issues_done} issues · {len(pdfs_all)} PDFs",
-                    progress=max(5, pct),
-                    emails=hits_now,
-                    pdfs=pdfs_all[:500],
-                )
-                print(f"[{wid}] bulk {job_id}: {len(hits_now)}/{target} after {issues_done} issues", flush=True)
+
+                    hits_now = len(merged)
+                    if target > 0:
+                        pct = min(95, 5 + int(90 * hits_now / max(target, 1)))
+                        stage = (
+                            f"Streaming extract… {hits_now}/{target} emails · "
+                            f"{issues_done} issues · {len(pdfs_all)} PDFs"
+                        )
+                    else:
+                        pct = min(95, 10 + issues_done * 5)
+                        stage = f"Extracting… {hits_now} emails · {issues_done} issues · {len(pdfs_all)} PDFs"
+                    queue.patch(
+                        job_id,
+                        stage=stage[:240],
+                        progress=pct,
+                        emails=list(merged.values()),
+                    )
+                    print(f"[{wid}] {stage}", flush=True)
+
+                    if target > 0 and hits_now >= target:
+                        break
+
             if target > 0 and len(merged) >= target:
                 break
 
-        hits = list(merged.values())
-        if target > 0:
+            # Guard: avoid infinite loop if nothing new processed
+            if not batch:
+                break
+
+        hits = sorted(
+            merged.values(),
+            key=lambda h: (-float(h.get("confidence") or 0), str(h.get("email") or "")),
+        )
+        if target > 0 and len(hits) >= target:
             hits = hits[:target]
             summary = (
-                f"Done — {len(hits)} unique emails (target {target}) from {issues_done} issues, "
-                f"{len(pdfs_all)} PDFs."
+                f"Done — {len(hits)} unique emails (hit target {target}) from "
+                f"{issues_done} issues, {len(pdfs_all)} PDFs."
+            )
+        elif target > 0:
+            summary = (
+                f"Done — {len(hits)} unique emails (target was {target}; archives exhausted) from "
+                f"{issues_done} issues, {len(pdfs_all)} PDFs."
             )
         else:
             summary = (
-                f"Done — {len(hits)} address{'es' if len(hits) != 1 else ''} kept"
-                + (f", {len(pdfs_all)} PDFs opened." if pdfs_all else ".")
+                f"Done — {len(hits)} unique emails from {issues_done} issues, {len(pdfs_all)} PDFs."
             )
+
+        # Checkpoint processed list for resume (kept short)
+        ck = "\n".join(f"PROCESSED:{u}" for u in list(processed)[:80])
         queue.complete(
             job_id,
             stage=summary[:240],
             emails=hits,
-            pdfs=pdfs_all[:500],
-            resultText=summary,
+            pdfs=pdfs_all[:200],
+            resultText=(summary + "\n" + ck)[:8000],
         )
-        print(f"[{wid}] extracted {len(hits)} from {job_id}", flush=True)
+        print(f"[{wid}] email job {job_id}: {summary}", flush=True)
         return
 
-    queue.patch(job_id, stage="Gemini CLI harness", progress=40)
-    with tempfile.TemporaryDirectory(prefix="genspark-") as folder:
+    # AI agent / Gemini CLI harness
+    queue.patch(job_id, stage="Gemini CLI harness starting…", progress=15)
+    folder = tempfile.mkdtemp(prefix="genspark-agent-")
+    try:
         text = run_gemini(job.get("prompt") or "", Path(folder))
-    queue.complete(job_id, stage="Agent finished", resultText=text, emails=[], pdfs=[])
-    print(f"[{wid}] agent finished {job_id}", flush=True)
+        queue.complete(job_id, stage="Agent finished", resultText=text, emails=[], pdfs=[])
+        print(f"[{wid}] agent finished {job_id}", flush=True)
+    except Exception as exc:  # noqa: BLE001
+        print(traceback.format_exc(), flush=True)
+        queue.complete(
+            job_id,
+            stage=f"Agent error: {str(exc)[:160]}",
+            resultText=str(exc)[:2000],
+            emails=[],
+            pdfs=[],
+        )
 
 
 def _job_types_filter() -> list[str] | None:
