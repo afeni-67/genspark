@@ -452,7 +452,7 @@ function ensureLoop() {
   loop();
 }
 
-const PROCESSOR_LOCK_MS = 90_000;
+const PROCESSOR_LOCK_MS = 10 * 60_000;
 
 async function processorLock(key: "harness" | "email-matrix"): Promise<boolean> {
   const now = Date.now();
