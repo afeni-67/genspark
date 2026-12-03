@@ -294,6 +294,73 @@ def _issue_pdf_urls(start_url: str, html: str) -> list[str]:
     return list(dict.fromkeys(found))
 
 
+
+def _llm_extract_emails(text: str, source: str) -> list[dict]:
+    """Optional Gemini assist when regex finds nothing in PDF/HTML text."""
+    text = (text or "").strip()
+    if len(text) < 40:
+        return []
+    keys: list[str] = []
+    raw = (
+        __import__("os").environ.get("GEMINI_API_KEYS")
+        or __import__("os").environ.get("GEMINI_API_KEY")
+        or ""
+    )
+    keys = [k.strip() for k in raw.split(",") if k.strip()]
+    if not keys:
+        try:
+            from genspark.queue import db as _db
+            rows = list(_db().gemini_keys.find({"enabled": {"$ne": False}}, {"key": 1}).limit(8))
+            keys = [str(r.get("key") or "").strip() for r in rows if r.get("key")]
+        except Exception:
+            keys = []
+    if not keys:
+        return []
+    import json as _json
+    import urllib.request as _req
+    prompt = (
+        "Extract every email address from the academic paper text below. "
+        "Return ONLY a JSON array of lowercase strings, e.g. [\"a@b.edu\"]. "
+        "No commentary.\n\n" + text[:12000]
+    )
+    body = _json.dumps({
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": 0.1, "maxOutputTokens": 512},
+    }).encode()
+    for key in keys[:4]:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={key}"
+        try:
+            r = _req.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+            with _req.urlopen(r, timeout=35) as resp:
+                data = _json.loads(resp.read().decode("utf-8", "ignore"))
+            parts = (
+                data.get("candidates") or [{}]
+            )[0].get("content", {}).get("parts") or []
+            out = "".join(p.get("text") or "" for p in parts)
+            m = re.search(r"\[[\s\S]*\]", out)
+            if not m:
+                continue
+            arr = _json.loads(m.group(0))
+            hits = []
+            for em in arr:
+                em = str(em).strip().lower()
+                ok, conf, role = _score(em)
+                if ok:
+                    hits.append({
+                        "email": em,
+                        "confidence": max(conf, 0.7),
+                        "role": role or "author",
+                        "context": "llm-assist",
+                        "source": source,
+                        "name": "",
+                    })
+            if hits:
+                return hits
+        except Exception:
+            continue
+    return []
+
+
 def extract_source(text: str = "", url: str = "", mode: str = "emails-only") -> dict:
     """Prefer paper PDFs. HTML body is secondary so editorial-board pages do not dominate."""
     blobs: list[tuple[str, str]] = []
@@ -498,22 +565,43 @@ def extract_source(text: str = "", url: str = "", mode: str = "emails-only") -> 
             # 3) Download paper PDFs in parallel and extract text
             def _load_pdf(pdf: str) -> tuple[str, str] | None:
                 try:
-                    pdata, ctype = _fetch(pdf)
-                    if pdata[:4] != b"%PDF" and "pdf" not in (ctype or "").lower():
-                        wrap = pdata.decode("utf-8", "ignore")
-                        m = re.search(r'citation_pdf_url"\s+content="([^"]+)"', wrap, re.I)
-                        if m:
-                            pdata, ctype = _fetch(urljoin(pdf, m.group(1)))
-                        else:
-                            m2 = re.search(
+                    from genspark.tough_fetch import tough_get
+                    # Prefer /article/download/ when given /article/view/id/galley
+                    candidates = [pdf]
+                    mview = re.search(r"(https?://[^/]+)/article/view/(\d+)/(\d+)", pdf)
+                    if mview:
+                        base, aid, gid = mview.group(1), mview.group(2), mview.group(3)
+                        candidates = [
+                            f"{base}/article/download/{aid}/{gid}",
+                            pdf,
+                            f"{base}/article/view/{aid}/{gid}",
+                        ]
+                    pdata, ctype = b"", ""
+                    for cand in candidates:
+                        try:
+                            pdata, ctype = tough_get(cand, timeout=75, retries=6)
+                            if pdata[:4] == b"%PDF" or "pdf" in (ctype or "").lower():
+                                break
+                            # HTML wrapper — dig for bitstream / citation pdf
+                            wrap = pdata.decode("utf-8", "ignore")
+                            for pat in (
+                                r'citation_pdf_url"\s+content="([^"]+)"',
+                                r'href=["\'](https?://rua\.ua\.es/bitstreams/[^"\']+)["\']',
                                 r'href=["\']([^"\']*article/download/[^"\']+)["\']',
-                                wrap,
-                                re.I,
-                            )
-                            if m2:
-                                pdata, ctype = _fetch(urljoin(pdf, m2.group(1)))
+                                r'(https?://rua\.ua\.es/bitstreams/[^\s"\']+/download)',
+                            ):
+                                mm = re.search(pat, wrap, re.I)
+                                if mm:
+                                    pdata, ctype = tough_get(urljoin(cand, mm.group(1)), timeout=90, retries=6)
+                                    if pdata[:4] == b"%PDF":
+                                        break
+                            if pdata[:4] == b"%PDF":
+                                break
+                        except Exception:
+                            continue
                     if pdata[:4] == b"%PDF" or "pdf" in (ctype or "").lower():
-                        return pdf, _pdf_text(pdata)
+                        body = _pdf_text(pdata)
+                        return pdf, body
                 except Exception:
                     return None
                 return None
@@ -538,6 +626,21 @@ def extract_source(text: str = "", url: str = "", mode: str = "emails-only") -> 
             prev = hits.get(hit["email"])
             if not prev or prev["confidence"] < hit["confidence"]:
                 hits[hit["email"]] = hit
+    # Gemini assist when regex is thin but we have paper text (RAEI/scanned-ish PDFs)
+    if len(hits) < 2:
+        for source, blob in blobs:
+            if len(blob or "") < 80:
+                continue
+            # Prefer PDF-derived blobs
+            if not any(x in (source or "").lower() for x in ("pdf", "article/view", "article/download", "bitstream")):
+                if source == url:
+                    continue
+            for hit in _llm_extract_emails(blob, source):
+                prev = hits.get(hit["email"])
+                if not prev or prev["confidence"] < hit["confidence"]:
+                    hits[hit["email"]] = hit
+            if len(hits) >= 8:
+                break
     ordered = sorted(hits.values(), key=lambda hit: (-hit["confidence"], hit["email"]))
     return {
         "hits": ordered,

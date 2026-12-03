@@ -112,12 +112,23 @@ def tough_get(
     data = b""
     ctype = ""
 
+    # Institutional repos (RAEI → rua.ua.es bitstreams) need longer timeouts
+    low = (url or "").lower()
+    if any(x in low for x in ("rua.ua.es", "bitstream", "/download", "article/view/", "article/download/")):
+        timeout = max(timeout, 75.0)
+        retries = max(retries, 6)
+
     for attempt in range(retries):
         ua = CHROME_UAS[attempt % len(CHROME_UAS)]
         sess = session or _make_session(ua)
         # refresh UA each attempt when using shared session
         try:
-            sess.headers.update(_headers(url, ua))
+            hdrs = _headers(url, ua)
+            if any(x in low for x in ("bitstream", "/download", ".pdf", "article/view/", "article/download/")):
+                hdrs["Accept"] = "application/pdf,application/octet-stream,*/*;q=0.8"
+                hdrs["Referer"] = "https://raei.ua.es/"
+                hdrs["Sec-Fetch-Site"] = "cross-site"
+            sess.headers.update(hdrs)
             resp = sess.get(url, timeout=timeout, allow_redirects=True)
             data = resp.content or b""
             ctype = resp.headers.get("Content-Type", "") or ""
