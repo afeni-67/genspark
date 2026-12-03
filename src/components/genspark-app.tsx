@@ -36,7 +36,7 @@ import {
   startJournalExtraction,
   startShopifyExtraction,
   parseShopifyWebsites,
-  startEmailMatrixWorkers,
+  startControlledProcessors,
   chatWithGemini,
   listLiveGeminiModels,
   loginWorkspaceUser,
@@ -60,6 +60,16 @@ import {
 type Phase = "idle" | "need-source" | "need-mode";
 type ChatMsg = { role: "user" | "assistant"; text: string };
 type View = "home" | "chat" | "library" | "settings" | "journal" | "shopify" | "aistudio";
+
+const VIEW_PATHS: Record<View, string> = {
+  home: "/",
+  chat: "/chat",
+  library: "/library",
+  settings: "/settings",
+  journal: "/extract",
+  shopify: "/shopify",
+  aistudio: "/aistudio",
+};
 
 const SALE_END = Date.parse("2026-12-02T23:59:59Z");
 
@@ -123,9 +133,9 @@ function downloadCsv(job: Job) {
   URL.revokeObjectURL(a.href);
 }
 
-export function GensparkApp() {
+export function GensparkApp({ initialView = "home" }: { initialView?: View } = {}) {
   const [theme, setTheme] = useState<"dark" | "light">("dark");
-  const [view, setView] = useState<View>("home");
+  const [view, setView] = useState<View>(initialView);
   const [navOpen, setNavOpen] = useState(false);
   const [appsOpen, setAppsOpen] = useState(false);
   const [accountOpen, setAccountOpen] = useState(false);
@@ -170,6 +180,23 @@ export function GensparkApp() {
     document.documentElement.dataset.theme = theme;
     document.documentElement.style.colorScheme = theme;
   }, [theme]);
+
+  useEffect(() => {
+    const path = VIEW_PATHS[view];
+    if (window.location.pathname !== path) {
+      window.history.pushState({ view }, "", path);
+    }
+  }, [view]);
+
+  useEffect(() => {
+    const onPop = () => {
+      const path = window.location.pathname.replace(/\/+$/, "") || "/";
+      const found = (Object.entries(VIEW_PATHS) as [View, string][]).find(([, value]) => value === path);
+      if (found) setView(found[0]);
+    };
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
 
   useEffect(() => {
     let stop = false;
@@ -1349,8 +1376,6 @@ function SettingsPanel({ state, theme, onTheme, onBack }: { state: WorkspaceStat
   useEffect(() => {
     void refreshGemini();
   }, []);
-  const due = relay?.nextLaunchAt ? new Date(relay.nextLaunchAt).getTime() : 0;
-  const left = useCountdown(due || Date.now());
 
   useEffect(() => {
     if (relay?.repo) setRepo(relay.repo);
@@ -1364,7 +1389,7 @@ function SettingsPanel({ state, theme, onTheme, onBack }: { state: WorkspaceStat
       await armProcessorRelay({ data: { token, repo, branch, mongoUri } });
       setToken("");
       setMongoUri("");
-      setNote("Armed. Processor one is dispatched or already running. Processor two starts 3 hours into it and does not stop the first.");
+      setNote("Controlled processors armed. At most one Gemini CLI harness and one 15-worker email matrix run at a time.");
     } catch (err) {
       setNote(err instanceof Error ? err.message : "Could not arm the relay.");
     } finally {
@@ -1514,9 +1539,9 @@ function SettingsPanel({ state, theme, onTheme, onBack }: { state: WorkspaceStat
         </section>
 
         <section className="rounded-3xl border border-line bg-surface p-4">
-          <h2 className="font-medium">Zero-downtime processor relay</h2>
+          <h2 className="font-medium">Controlled processors</h2>
           <p className="mt-1 text-sm leading-relaxed text-muted">
-            Paste a GitHub token. The site starts processor A immediately, then starts processor B three hours later. A keeps running. Jobs only enter MongoDB and whichever runner is alive claims them.
+            Paste a GitHub token. The controller keeps at most two processor runs alive: one Gemini CLI harness and one 15-worker email matrix. Jobs only enter MongoDB; a job never dispatches Actions by itself.
           </p>
           <label className="mt-4 block text-xs text-muted">
             GitHub token
@@ -1556,7 +1581,7 @@ function SettingsPanel({ state, theme, onTheme, onBack }: { state: WorkspaceStat
             onClick={() => void start()}
             className="mt-4 h-11 rounded-full bg-fg px-4 text-sm font-medium text-bg disabled:opacity-40"
           >
-            {busy ? "Starting…" : "Start processor and arm the 3-hour overlap"}
+            {busy ? "Starting…" : "Start controlled processors"}
           </button>
           <button
             type="button"
@@ -1566,32 +1591,30 @@ function SettingsPanel({ state, theme, onTheme, onBack }: { state: WorkspaceStat
                 setBusy(true);
                 setNote("");
                 try {
-                  const r = await startEmailMatrixWorkers({ data: {} });
+                  const r = await startControlledProcessors({ data: {} });
                   setNote(r.detail);
                 } catch (err) {
-                  setNote(err instanceof Error ? err.message : "Could not start matrix");
+                  setNote(err instanceof Error ? err.message : "Could not start processors");
                 } finally {
                   setBusy(false);
                 }
               })();
             }}
           >
-            Start 15 email-matrix workers (6 hours)
+            Ensure both processors are live
           </button>
           <p className="mt-1 text-[11px] text-muted">
-            Starts the long-running matrix once. Queueing jobs only inserts into MongoDB — it does not spawn new workers.
+            Starts only the missing processor(s). Queueing jobs never spawns extra workers.
           </p>
           {note ? <p className="mt-3 text-sm text-muted">{note}</p> : null}
           <div className="mt-4 grid gap-2 text-sm sm:grid-cols-2">
             <p className="rounded-2xl bg-bg px-3 py-3">
-              Processor A
-              <span className="mt-1 block text-muted">{relay?.anchorStart ? `Started ${new Date(relay.anchorStart).toLocaleString()}` : "Not started from this page yet"}</span>
+              Gemini harness
+              <span className="mt-1 block text-muted">{relay?.anchorStart ? `Armed ${new Date(relay.anchorStart).toLocaleString()}` : "Not armed from this page yet"}</span>
             </p>
             <p className="rounded-2xl bg-bg px-3 py-3">
-              Processor B
-              <span className="mt-1 block text-muted">
-                {relay?.armed && due > Date.now() ? `Starts in ${left.d ? `${left.d}d ` : ""}${pad(left.h)}h ${pad(left.m)}m ${pad(left.s)}s` : relay?.armed ? "Overlap window is due" : "Waiting for the token"}
-              </span>
+              Email matrix
+              <span className="mt-1 block text-muted">15 workers max · starts only when email/shopify work is queued</span>
             </p>
           </div>
           <ul className="mt-3 space-y-1 text-sm text-muted">
@@ -1965,7 +1988,7 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
   // Poll harness job every 0.5s
   useEffect(() => {
     if (!harness?.jobId) return;
-    if (harness.status === "completed" || harness.status === "failed") return;
+    if (harness.status === "completed" || harness.status === "failed" || harness.status === "cancelled") return;
     let stop = false;
     const tick = async () => {
       try {
@@ -1979,7 +2002,7 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
           status: job.status,
           resultText: job.resultText || "",
         });
-        if (job.status === "completed" || job.status === "failed") {
+        if (job.status === "completed" || job.status === "failed" || job.status === "cancelled") {
           setMessages((prev) => {
             const without = prev.filter((m) => !(m.kind === "harness" && m.jobId === job.id));
             return [
@@ -1991,7 +2014,9 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
                 text:
                   job.status === "completed"
                     ? job.resultText || "Harness finished with empty output."
-                    : job.error || job.stage || "Harness failed.",
+                    : job.status === "cancelled"
+                      ? "Cancelled before the controlled processor claimed it. Send again to requeue."
+                      : job.error || job.stage || "Harness failed.",
               },
             ];
           });
@@ -2033,7 +2058,7 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
       ]);
 
       // STRICT: every message goes to processor Gemini CLI harness — never live generateContent chat.
-      await enqueueWorkspaceJob({
+      const queued = await enqueueWorkspaceJob({
         data: {
           type: "ai-agent",
           title: `Harness · ${model || "default"}`.slice(0, 96),
@@ -2057,21 +2082,12 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
         },
       });
 
-      const snap = await getWorkspace({ data: { ownerId } });
-      const mine = (snap.jobs || [])
-        .filter((j) => j.type === "ai-agent")
-        .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))[0];
-      if (mine) {
-        setHarness({
-          jobId: mine.id,
-          stage: mine.stage || "queued",
-          status: mine.status,
-          resultText: "",
-        });
-      } else {
-        setError("Queued — open Library if the harness reply does not appear shortly.");
-        setBusy(false);
-      }
+      setHarness({
+        jobId: queued.job.id,
+        stage: queued.job.stage || "queued",
+        status: queued.job.status,
+        resultText: "",
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not queue harness job");
       setBusy(false);

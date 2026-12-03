@@ -392,15 +392,24 @@ async function processJob(job: Job) {
 }
 
 let pumping = false;
+let lastEnsureAt = 0;
 
 async function tick() {
   if (pumping) return;
   pumping = true;
   try {
+    if (Date.now() - lastEnsureAt > 20_000) {
+      lastEnsureAt = Date.now();
+      void ensureProcessors().catch(() => {});
+    }
     const remote = await remoteAlive();
     const worker = previewWorker();
     worker.lastSeen = nowIso();
-    if (remote) {
+    const box = relayBox();
+    const githubConfigured = Boolean(
+      (process.env.GITHUB_TOKEN || box.token) && (process.env.GITHUB_REPO || box.repo),
+    );
+    if (remote || githubConfigured) {
       worker.status = "idle";
       worker.currentJobId = "";
       await upsertWorker(worker);
@@ -443,31 +452,143 @@ function ensureLoop() {
   loop();
 }
 
-async function maybeWakeGithub(): Promise<string> {
+const PROCESSOR_LOCK_MS = 90_000;
+
+async function processorLock(key: "harness" | "email-matrix"): Promise<boolean> {
+  const now = Date.now();
+  const expiresAt = new Date(now + PROCESSOR_LOCK_MS).toISOString();
+  const database = await db();
+  if (!database) {
+    const g = globalThis as typeof globalThis & { __gensparkLocks?: Map<string, number> };
+    if (!g.__gensparkLocks) g.__gensparkLocks = new Map();
+    const until = g.__gensparkLocks.get(key) || 0;
+    if (until > now) return false;
+    g.__gensparkLocks.set(key, now + PROCESSOR_LOCK_MS);
+    return true;
+  }
+  const col = database.collection("processor_locks");
+  await col.createIndex({ key: 1 }, { unique: true });
+  try {
+    const current = await col.findOne({ key });
+    if (current && new Date(String(current.expiresAt)).getTime() > now) return false;
+    const result = await col.updateOne(
+      { key },
+      { $set: { key, expiresAt, at: nowIso() } },
+      { upsert: true },
+    );
+    return result.acknowledged;
+  } catch (err) {
+    if ((err as { code?: number }).code === 11000) return false;
+    throw err;
+  }
+}
+
+async function releaseProcessorLock(key: "harness" | "email-matrix") {
+  const database = await db();
+  if (!database) {
+    const g = globalThis as typeof globalThis & { __gensparkLocks?: Map<string, number> };
+    g.__gensparkLocks?.delete(key);
+    return;
+  }
+  await database.collection("processor_locks").deleteOne({ key });
+}
+
+async function harnessWorkerAlive(): Promise<boolean> {
+  const workers = await listWorkers();
+  return workers.some((w) => w.kind === "github" && fresh(w) && !/-m\d+$/i.test(w.id));
+}
+
+async function queuedCounts(): Promise<{ ai: number; email: number }> {
+  const database = await db();
+  if (!database) {
+    const jobs = mem().jobs;
+    return {
+      ai: jobs.filter((j) => j.status === "queued" && j.type === "ai-agent").length,
+      email: jobs.filter(
+        (j) => j.status === "queued" && (j.type === "email-extraction" || j.type === "shopify-extraction"),
+      ).length,
+    };
+  }
+  const [ai, email] = await Promise.all([
+    database.collection("jobs").countDocuments({ status: "queued", type: "ai-agent" }),
+    database.collection("jobs").countDocuments({
+      status: "queued",
+      type: { $in: ["email-extraction", "shopify-extraction"] },
+    }),
+  ]);
+  return { ai, email };
+}
+
+/**
+ * Calculated processor controller. It starts at most one Gemini CLI harness and
+ * one 15-worker email matrix, and only when there is matching queued work (or a
+ * caller explicitly asks for a processor). A Mongo-backed lock stops duplicate
+ * dispatches across server instances. Jobs never command GitHub Actions directly.
+ */
+export async function ensureProcessors(force?: {
+  harness?: boolean;
+  email?: boolean;
+}): Promise<{ ok: boolean; started: string[]; detail: string }> {
   const box = relayBox();
   const token = process.env.GITHUB_TOKEN || box.token || "";
   const repo = process.env.GITHUB_REPO || box.repo || "";
-  if (!token || !repo) return "GitHub Actions is not armed yet — the preview processor is claiming jobs. Paste a token in Settings to start the runner.";
-  if (await remoteAlive()) return "A GitHub processor is already running, so this job was only queued.";
-  if (box.armed && box.anchorStart && Date.now() - new Date(box.anchorStart).getTime() < THREE_HOURS) {
-    return "The relay already started a processor. This job waits in the queue and will be claimed — the runner is not restarted.";
+  const branch = box.branch || "main";
+  if (!token || !repo) {
+    return {
+      ok: false,
+      started: [],
+      detail: "GitHub token/repo is not configured. Jobs stay queued until a processor is started from Settings.",
+    };
   }
-  const [owner, name] = repo.split("/");
-  if (!owner || !name) return "Repository must look like owner/name.";
-  const res = await fetch(`https://api.github.com/repos/${owner}/${name}/actions/workflows/genspark-processor.yml/dispatches`, {
-    method: "POST",
-    headers: {
-      authorization: `Bearer ${token}`,
-      accept: "application/vnd.github+json",
-      "x-github-api-version": "2022-11-28",
-      "content-type": "application/json",
-      "user-agent": "genspark-relay",
-    },
-    body: JSON.stringify({ ref: box.branch || "main", inputs: { slot: "wake" } }),
-  });
-  if (res.status === 204) return "No live processor — woke genspark-processor.yml. It will claim the queue.";
-  const detail = await res.text();
-  return `Could not wake GitHub Actions (${res.status}). The preview processor will claim the job. ${detail.slice(0, 140)}`;
+
+  const [counts, harnessLive, matrixLive] = await Promise.all([
+    queuedCounts(),
+    harnessWorkerAlive(),
+    emailMatrixAlive(),
+  ]);
+  const started: string[] = [];
+  const details: string[] = [];
+
+  const wantHarness = Boolean(force?.harness) || counts.ai > 0;
+  if (wantHarness && !harnessLive) {
+    if (await processorLock("harness")) {
+      try {
+        await dispatchWorkflow(token, repo, branch, `harness-${Date.now().toString(36)}`, "harness");
+        started.push("harness");
+        details.push("Started the single Gemini CLI harness processor.");
+      } catch (err) {
+        await releaseProcessorLock("harness");
+        details.push(`Harness not started: ${err instanceof Error ? err.message : "dispatch failed"}`);
+      }
+    } else {
+      details.push("Harness dispatch already in flight.");
+    }
+  } else if (wantHarness && harnessLive) {
+    details.push("Gemini CLI harness is already live.");
+  }
+
+  const wantEmail = Boolean(force?.email) || counts.email > 0;
+  if (wantEmail && !matrixLive) {
+    if (await processorLock("email-matrix")) {
+      try {
+        await dispatchWorkflow(token, repo, branch, `email-${Date.now().toString(36)}`, "email-matrix");
+        started.push("email-matrix");
+        details.push("Started the 15-worker email matrix.");
+      } catch (err) {
+        await releaseProcessorLock("email-matrix");
+        details.push(`Email matrix not started: ${err instanceof Error ? err.message : "dispatch failed"}`);
+      }
+    } else {
+      details.push("Email matrix dispatch already in flight.");
+    }
+  } else if (wantEmail && matrixLive) {
+    details.push("Email matrix is already live.");
+  }
+
+  if (!started.length && !details.length) details.push("Nothing to start.");
+  const detail = details.join(" ");
+  pushLog(detail);
+  return { ok: started.length > 0, started, detail };
 }
 
 export async function enqueue(input: {
@@ -523,9 +644,8 @@ export async function enqueue(input: {
     ? `Queued behind the live processor. It was not stopped.`
     : "Queued at the head. The processor will claim it without a restart.";
   pushLog(`${note} (${job.id})`);
-  const wake = await maybeWakeGithub();
-  pushLog(wake);
-  return { job, note: `${note} ${wake}` };
+  const wake = await ensureProcessors();
+  return { job, note: `${note} ${wake.detail}` };
 }
 
 export async function cancelJob(id: string) {
@@ -611,7 +731,7 @@ async function dispatchWorkflow(
   repo: string,
   branch: string,
   slot: string,
-  mode: "single" | "email-matrix" = "single",
+  mode: "harness" | "email-matrix" = "harness",
 ) {
   const [owner, name] = repo.split("/");
   if (!owner || !name) throw new Error("Repository must look like owner/name.");
@@ -739,7 +859,6 @@ async function loadRelay() {
   box.nextKey = typeof doc.nextKey === "string" ? doc.nextKey : "";
   box.lastError = typeof doc.lastError === "string" ? doc.lastError : "";
   if (Array.isArray(doc.launches)) box.launches = doc.launches as RelayLaunch[];
-  if (box.armed) scheduleTimer();
 }
 
 export async function armRelay(input: { token: string; repo: string; branch: string; mongoUri: string }): Promise<RelayPublic> {
@@ -763,75 +882,24 @@ export async function armRelay(input: { token: string; repo: string; branch: str
   box.repo = repo;
   box.branch = branch;
   box.armed = true;
+  box.anchorStart = nowIso();
+  box.nextLaunchAt = "";
+  box.nextKey = "";
   box.lastError = "";
 
-  const workers = await listWorkers();
-  const live = workers.filter((w) => w.kind === "github" && fresh(w));
-  if (live.length >= 2) {
-    box.launches = [
-      {
-        at: nowIso(),
-        ok: true,
-        detail: "Two processors are already live. Both stay up. New jobs only enter the queue.",
-        slot: "hold",
-      },
-      ...box.launches,
-    ].slice(0, 12);
-    await persistRelay();
-    return publicRelay();
-  }
-  if (live.length === 1) {
-    const started = new Date(live[0].startedAt).getTime();
-    const due = started + THREE_HOURS;
-    box.anchorStart = live[0].startedAt;
-    if (Date.now() >= due) {
-      box.nextLaunchAt = new Date(Date.now() - 1000).toISOString();
-      box.nextKey = `relay-late-${live[0].id}`;
-      await persistRelay();
-      await fireDue("already-3h");
-      return publicRelay();
-    }
-    box.nextLaunchAt = new Date(due).toISOString();
-    box.nextKey = `relay-${due}`;
-    box.launches = [
-      {
-        at: nowIso(),
-        ok: true,
-        detail: "First processor is already running. The overlap one is scheduled 3 hours after it started and will not stop it.",
-        slot: "schedule",
-      },
-      ...box.launches,
-    ].slice(0, 12);
-    await persistRelay();
-    scheduleTimer();
-    pushLog("Relay armed against the processor that is already running.");
-    return publicRelay();
-  }
-
-  const slot = `primary-${Date.now().toString(36)}`;
-  try {
-    await dispatchWorkflow(token, repo, branch, slot);
-  } catch (err) {
-    box.armed = false;
-    box.lastError = err instanceof Error ? err.message : "Could not start the processor";
-    throw new Error(box.lastError);
-  }
-  const now = Date.now();
-  box.anchorStart = new Date(now).toISOString();
-  box.nextLaunchAt = new Date(now + THREE_HOURS).toISOString();
-  box.nextKey = `relay-${now + THREE_HOURS}`;
+  const result = await ensureProcessors({ harness: true, email: true });
   box.launches = [
     {
-      at: box.anchorStart,
-      ok: true,
-      detail: "Processor started. A second one is scheduled 3 hours in and will not stop this one.",
-      slot,
+      at: nowIso(),
+      ok: result.ok || /already live/i.test(result.detail),
+      detail: result.detail,
+      slot: "controller",
     },
     ...box.launches,
   ].slice(0, 12);
+  if (!result.ok && !/already live/i.test(result.detail)) box.lastError = result.detail;
   await persistRelay();
-  scheduleTimer();
-  pushLog("Relay armed. First processor dispatched; overlap in 3 hours.");
+  pushLog(result.detail);
   return publicRelay();
 }
 
@@ -857,36 +925,25 @@ async function emailMatrixAlive(): Promise<boolean> {
 }
 
 async function wakeEmailMatrix(): Promise<string> {
-  // Jobs are only inserted into MongoDB. Long-running matrix workers (15 x 6h)
-  // claim them. We do NOT dispatch a new matrix on every queue.
-  if (await emailMatrixAlive()) {
-    return "Queued only — live email-matrix workers will claim this job (no new matrix).";
-  }
-  if (await remoteAlive()) {
-    return "Queued only — a GitHub processor is live and will claim this job (no new matrix).";
-  }
-  return "Queued in MongoDB. Start the 15-worker matrix once from Settings (or Actions) if no workers are running.";
+  const result = await ensureProcessors();
+  return result.detail;
 }
 
-/** Explicit one-shot start of the 15 x 6h email matrix (Settings / admin only). */
+/** Explicit start of the 15 x 6h email matrix. It never starts a duplicate. */
 export async function startEmailMatrix(): Promise<{ ok: boolean; detail: string }> {
   ensureLoop();
-  if (await emailMatrixAlive()) {
-    return { ok: true, detail: "Email-matrix already live — not starting another." };
-  }
-  const box = relayBox();
-  const token = process.env.GITHUB_TOKEN || box.token || "";
-  const repo = process.env.GITHUB_REPO || box.repo || "";
-  if (!token || !repo) {
-    return { ok: false, detail: "GitHub token/repo not configured in Settings." };
-  }
-  try {
-    await dispatchWorkflow(token, repo, box.branch || "main", `email-6h-${Date.now().toString(36)}`, "email-matrix");
-    pushLog("Started 15-worker email-matrix (6h). Jobs are claimed from Mongo only.");
-    return { ok: true, detail: "Started 15 matrix workers for ~6 hours. Queue jobs anytime — they will not spawn more workers." };
-  } catch (err) {
-    return { ok: false, detail: err instanceof Error ? err.message : "Dispatch failed" };
-  }
+  const result = await ensureProcessors({ email: true });
+  return {
+    ok: result.ok || /already live/i.test(result.detail),
+    detail: result.detail,
+  };
+}
+
+/** Explicit start of the two allowed processors: one harness and one email matrix. */
+export async function startProcessors(): Promise<{ ok: boolean; detail: string }> {
+  ensureLoop();
+  const result = await ensureProcessors({ harness: true, email: true });
+  return { ok: result.ok || /already live/i.test(result.detail), detail: result.detail };
 }
 
 

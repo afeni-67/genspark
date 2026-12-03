@@ -94,6 +94,18 @@ def run_gemini(prompt: str, workspace: Path, model: str | None = None) -> str:
         f"{body_clean}"
     )
 
+    try:
+        max_keys = max(1, int(os.environ.get("GEMINI_MAX_KEYS") or 3))
+    except ValueError:
+        max_keys = 3
+    try:
+        per_key_timeout = max(30, int(os.environ.get("GEMINI_KEY_TIMEOUT") or 140))
+    except ValueError:
+        per_key_timeout = 140
+    keys = keys[:max_keys]
+
+    invalid_model_words = ("not found", "invalid", "unsupported", "not supported", "does not exist", "unknown model")
+    retry_words = ("quota", "rate", "429", "resource exhausted", "permission", "api key", "unauthorized", "401", "403")
     last_err = ""
     for idx, key in enumerate(keys):
         env = os.environ.copy()
@@ -101,25 +113,44 @@ def run_gemini(prompt: str, workspace: Path, model: str | None = None) -> str:
         env["GEMINI_MODEL"] = model_id
         env["GOOGLE_API_KEY"] = key
         env["GEMINI_CLI_TRUST_WORKSPACE"] = "true"
+        env["NO_COLOR"] = "1"
         (workspace / "PROMPT.md").write_text(wrapped, encoding="utf-8")
         try:
             completed = subprocess.run(
-                [binary, "-m", model_id, "-p", wrapped[:12000], "--yolo"],
+                [
+                    binary,
+                    "-m",
+                    model_id,
+                    "-p",
+                    wrapped[:12000],
+                    "--yolo",
+                    "--output-format",
+                    "text",
+                ],
                 cwd=workspace,
                 env=env,
                 text=True,
                 capture_output=True,
-                timeout=300,
+                timeout=per_key_timeout,
                 check=False,
             )
         except subprocess.TimeoutExpired:
-            last_err = f"Key #{idx + 1} timed out after 300s (model={model_id})"
+            last_err = f"Key #{idx + 1} timed out after {per_key_timeout}s (model={model_id})"
             continue
         output = (completed.stdout or "").strip()
         err = (completed.stderr or "").strip()
+        problem = f"{output}\n{err}".lower()
+        if "model" in problem and any(word in problem for word in invalid_model_words):
+            return (
+                f"Model `{model_id}` is not available for these Gemini keys. "
+                "Open Settings, refresh the live model list, and pick another model."
+            )
         if completed.returncode != 0 and not output:
-            if any(x in err.lower() for x in ("quota", "rate", "429", "resource exhausted", "permission", "api key")):
+            if any(word in err.lower() for word in retry_words):
                 last_err = f"Key #{idx + 1} model={model_id}: {err[:240]}"
+                continue
+            if not err:
+                last_err = f"Key #{idx + 1} model={model_id}: empty response"
                 continue
             return f"Gemini CLI exited {completed.returncode} (model={model_id}).\n{err[:1500]}"
         if output:

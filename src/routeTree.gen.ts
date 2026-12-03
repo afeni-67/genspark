@@ -9,8 +9,26 @@
 // Additionally, you should also exclude this file from your linter and/or formatter to prevent it from being checked or modified.
 
 import { Route as rootRouteImport } from './routes/__root'
+import { Route as ShopifyRouteImport } from './routes/shopify'
+import { Route as ExtractRouteImport } from './routes/extract'
+import { Route as AistudioRouteImport } from './routes/aistudio'
 import { Route as IndexRouteImport } from './routes/index'
 
+const ShopifyRoute = ShopifyRouteImport.update({
+  id: '/shopify',
+  path: '/shopify',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ExtractRoute = ExtractRouteImport.update({
+  id: '/extract',
+  path: '/extract',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const AistudioRoute = AistudioRouteImport.update({
+  id: '/aistudio',
+  path: '/aistudio',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const IndexRoute = IndexRouteImport.update({
   id: '/',
   path: '/',
@@ -19,28 +37,61 @@ const IndexRoute = IndexRouteImport.update({
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
+  '/aistudio': typeof AistudioRoute
+  '/extract': typeof ExtractRoute
+  '/shopify': typeof ShopifyRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
+  '/aistudio': typeof AistudioRoute
+  '/extract': typeof ExtractRoute
+  '/shopify': typeof ShopifyRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
+  '/aistudio': typeof AistudioRoute
+  '/extract': typeof ExtractRoute
+  '/shopify': typeof ShopifyRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
-  fullPaths: '/'
+  fullPaths: '/' | '/aistudio' | '/extract' | '/shopify'
   fileRoutesByTo: FileRoutesByTo
-  to: '/'
-  id: '__root__' | '/'
+  to: '/' | '/aistudio' | '/extract' | '/shopify'
+  id: '__root__' | '/' | '/aistudio' | '/extract' | '/shopify'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
+  AistudioRoute: typeof AistudioRoute
+  ExtractRoute: typeof ExtractRoute
+  ShopifyRoute: typeof ShopifyRoute
 }
 
 declare module '@tanstack/react-router' {
   interface FileRoutesByPath {
+    '/shopify': {
+      id: '/shopify'
+      path: '/shopify'
+      fullPath: '/shopify'
+      preLoaderRoute: typeof ShopifyRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/extract': {
+      id: '/extract'
+      path: '/extract'
+      fullPath: '/extract'
+      preLoaderRoute: typeof ExtractRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/aistudio': {
+      id: '/aistudio'
+      path: '/aistudio'
+      fullPath: '/aistudio'
+      preLoaderRoute: typeof AistudioRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/': {
       id: '/'
       path: '/'
@@ -53,6 +104,9 @@ declare module '@tanstack/react-router' {
 
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
+  AistudioRoute: AistudioRoute,
+  ExtractRoute: ExtractRoute,
+  ShopifyRoute: ShopifyRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

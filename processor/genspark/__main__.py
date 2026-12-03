@@ -356,12 +356,11 @@ def run_loop(max_runtime_seconds: int = 5 * 3600 + 45 * 60, idle_sleep: float = 
     wid = worker_id()
     job_types = _job_types_filter()
     is_matrix = bool(os.environ.get("MATRIX_INDEX"))
-    # Single / AI-agent processors step aside when 2+ already live (zero-downtime A/B).
-    # Matrix email workers are allowed to run in parallel — that is the point.
+    # Exactly one harness may run. Matrix workers are not counted here.
     if not is_matrix:
         try:
-            if queue.live_github_workers() >= 2:
-                print(f"[{wid}] two processors already live — this run steps aside so neither is stopped.", flush=True)
+            if queue.live_harness_workers() >= 1:
+                print(f"[{wid}] a harness is already live — this duplicate run steps aside.", flush=True)
                 return
         except Exception:
             print(traceback.format_exc(), flush=True)
@@ -371,11 +370,6 @@ def run_loop(max_runtime_seconds: int = 5 * 3600 + 45 * 60, idle_sleep: float = 
     print(f"[{wid}] listening ({mode}). New jobs are claimed; this process is not restarted per job.", flush=True)
     while time.time() - started < max_runtime_seconds:
         try:
-            try:
-                if not is_matrix:
-                    queue.maybe_fire_scheduled()
-            except Exception:
-                print(traceback.format_exc(), flush=True)
             queue.reclaim_stale()
             job = queue.claim_next(wid, job_types=job_types)
             if not job:

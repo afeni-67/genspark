@@ -1,43 +1,40 @@
 name: Genspark Processor
 
-# Single long-running processor (AI agent + mixed queue) with optional email matrix.
-# Zero-downtime relay starts one single processor, then another 3h later.
-# Email-extraction jobs can be claimed by parallel matrix workers when mode=email-matrix.
+# The website controller dispatches this workflow only when a processor is
+# missing. There is no schedule and no repository_dispatch: queued jobs never
+# start Actions runs by themselves.
+#
+# harness      -> exactly one long-running Gemini CLI harness (ai-agent jobs)
+# email-matrix -> exactly one run containing 15 parallel email workers
 on:
   workflow_dispatch:
     inputs:
       slot:
-        description: Relay slot label
+        description: Controller slot label
         required: false
-        default: primary
+        default: harness
         type: string
       mode:
-        description: "single = one long-running processor (AI agent / mixed). email-matrix = parallel email extractors only."
+        description: "harness = one Gemini CLI processor. email-matrix = 15 parallel email/shopify workers."
         required: false
-        default: single
+        default: harness
         type: choice
         options:
-          - single
+          - harness
           - email-matrix
-  repository_dispatch:
-    types: [genspark-wake]
-  schedule:
-    - cron: "17 */3 * * *"
 
 concurrency:
-  group: genspark-processor-${{ github.run_id }}
+  # One harness and one email-matrix may run together. A second dispatch of the
+  # same mode joins the existing group instead of stacking runs.
+  group: genspark-processor-${{ github.event.inputs.mode || 'harness' }}
   cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
-  # ------------------------------------------------------------------
-  # Default path: ONE long-running claim loop (AI agent + any job type)
-  # Used by the 3-hour zero-downtime relay and schedule.
-  # ------------------------------------------------------------------
   process:
-    if: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.mode != 'email-matrix' }}
+    if: ${{ github.event.inputs.mode != 'email-matrix' }}
     runs-on: ubuntu-latest
     timeout-minutes: 370
     steps:
@@ -57,7 +54,7 @@ jobs:
       - name: Install Gemini CLI harness
         run: npm install -g @google/gemini-cli
 
-      - name: Claim queued jobs (single processor)
+      - name: Run the single Gemini CLI harness
         working-directory: processor
         env:
           MONGODB_URI: ${{ secrets.MONGODB_URI }}
@@ -71,19 +68,15 @@ jobs:
           GROQ_MODEL: ${{ secrets.GROQ_MODEL }}
           GITHUB_RUN_ID: ${{ github.run_id }}
           MAX_HOURS: "6"
-          RELAY_SLOT: ${{ github.event.inputs.slot || 'scheduled' }}
-          # Empty JOB_TYPES = claim any job (AI agent + email)
+          RELAY_SLOT: ${{ github.event.inputs.slot || 'harness' }}
+          JOB_TYPES: ai-agent
+          PROCESSOR_MODE: harness
         run: |
           test -n "$MONGODB_URI" || { echo "Add the MONGODB_URI secret (same URL the website uses)."; exit 1; }
           python -m genspark
 
-  # ------------------------------------------------------------------
-  # Email matrix: parallel workers that ONLY claim email-extraction jobs.
-  # Trigger with workflow_dispatch mode=email-matrix (or from the site later).
-  # AI-agent jobs are left alone for the single processor.
-  # ------------------------------------------------------------------
   email-matrix:
-    if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'email-matrix' }}
+    if: ${{ github.event.inputs.mode == 'email-matrix' }}
     runs-on: ubuntu-latest
     timeout-minutes: 370
     strategy:
@@ -110,6 +103,7 @@ jobs:
           JOB_TYPES: email-extraction,shopify-extraction
           MAX_HOURS: "6"
           RELAY_SLOT: email-matrix-${{ matrix.worker }}
+          PROCESSOR_MODE: email-matrix
         run: |
           test -n "$MONGODB_URI" || { echo "Add the MONGODB_URI secret (same URL the website uses)."; exit 1; }
           python -m genspark

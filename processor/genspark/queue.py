@@ -128,6 +128,18 @@ def live_github_workers(max_age_seconds: int = 40) -> int:
     return db().workers.count_documents({"kind": "github", "lastSeen": {"$gt": cutoff}})
 
 
+def live_harness_workers(max_age_seconds: int = 40) -> int:
+    """Count live single-harness workers (matrix workers have ids ending in -mN)."""
+    cutoff = iso(now() - timedelta(seconds=max_age_seconds))
+    return db().workers.count_documents(
+        {
+            "kind": "github",
+            "lastSeen": {"$gt": cutoff},
+            "id": {"$not": {"$regex": r"-m\d+$"}},
+        }
+    )
+
+
 def _parse(value: str) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
@@ -148,13 +160,13 @@ def _release_fire(key: str) -> None:
     db().relay_fires.delete_one({"key": key})
 
 
-def _dispatch(token: str, repo: str, branch: str, slot: str) -> None:
+def _dispatch(token: str, repo: str, branch: str, slot: str, mode: str = "harness") -> None:
     import json
     import urllib.error
     import urllib.request
 
     owner, name = repo.split("/", 1)
-    body = json.dumps({"ref": branch or "main", "inputs": {"slot": slot}}).encode()
+    body = json.dumps({"ref": branch or "main", "inputs": {"slot": slot, "mode": mode}}).encode()
     request = urllib.request.Request(
         f"https://api.github.com/repos/{owner}/{name}/actions/workflows/genspark-processor.yml/dispatches",
         data=body,
@@ -199,7 +211,7 @@ def maybe_fire_scheduled() -> None:
         return
     slot = f"overlap-{key[-6:]}"
     try:
-        _dispatch(token, repo, branch, slot)
+        _dispatch(token, repo, branch, slot, "harness")
     except Exception:
         _release_fire(key)
         raise

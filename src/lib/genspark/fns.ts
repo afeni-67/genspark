@@ -8,6 +8,7 @@ import {
   enqueueShopifyStores,
   probeJournalUrl,
   startEmailMatrix,
+  startProcessors,
   refillCredits,
   snapshot,
 } from "./store.server";
@@ -155,6 +156,10 @@ export const startShopifyExtraction = createServerFn({ method: "POST" })
 export const startEmailMatrixWorkers = createServerFn({ method: "POST" })
   .validator((input: unknown) => z.object({}).parse(input ?? {}))
   .handler(async () => startEmailMatrix());
+
+export const startControlledProcessors = createServerFn({ method: "POST" })
+  .validator((input: unknown) => z.object({}).parse(input ?? {}))
+  .handler(async () => startProcessors());
 
 
 export const listLiveGeminiModels = createServerFn({ method: "GET" }).handler(async () => {
