@@ -280,6 +280,62 @@ function normalizeJournalUrl(raw: string): string {
   }
 }
 
+
+async function groqMapJournal(seedUrl: string, htmlSnippet: string, linkHints: { href: string; text: string }[]): Promise<{
+  issues: JournalIssue[];
+  notes: string;
+}> {
+  const key = process.env.GROQ_API_KEY || (process.env.GROQ_API_KEYS || "").split(",")[0]?.trim();
+  if (!key) return { issues: [], notes: "" };
+  const body = {
+    model: process.env.GROQ_MODEL || "llama-3.3-70b-versatile",
+    temperature: 0.15,
+    max_tokens: 900,
+    messages: [
+      {
+        role: "system",
+        content:
+          "You map academic journal sites. Return JSON only: {issues:[{title,url}], notes:string}. Prefer /issue/view/ and volume URLs. Never invent hosts.",
+      },
+      {
+        role: "user",
+        content: JSON.stringify({
+          seedUrl,
+          htmlSnippet: htmlSnippet.slice(0, 6000),
+          links: linkHints.slice(0, 60),
+        }).slice(0, 12000),
+      },
+    ],
+  };
+  try {
+    const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(35_000),
+    });
+    if (!res.ok) return { issues: [], notes: `groq ${res.status}` };
+    const data = (await res.json()) as { choices?: { message?: { content?: string } }[] };
+    const text = data.choices?.[0]?.message?.content || "";
+    const m = text.match(/\{[\s\S]*\}/);
+    if (!m) return { issues: [], notes: "" };
+    const parsed = JSON.parse(m[0]) as { issues?: { title?: string; url?: string }[]; notes?: string };
+    const issues: JournalIssue[] = [];
+    for (const [i, row] of (parsed.issues || []).entries()) {
+      if (!row?.url || !isPublicHttp(row.url)) continue;
+      issues.push({
+        id: `groq-${hashStr(row.url)}-${i}`,
+        title: (row.title || row.url).slice(0, 160),
+        url: row.url,
+        year: undefined,
+      });
+    }
+    return { issues, notes: String(parsed.notes || "").slice(0, 200) };
+  } catch {
+    return { issues: [], notes: "" };
+  }
+}
+
 export async function probeJournal(rawUrl: string): Promise<JournalProbe> {
   const url = normalizeJournalUrl(rawUrl).replace(/[\u200B-\u200D\u2060\uFEFF]/g, "");
 
@@ -434,6 +490,20 @@ export async function probeJournal(rawUrl: string): Promise<JournalProbe> {
       issues = dedupeIssues([...issues, ...volIssues, ...linked]);
     } catch {
       /* ignore */
+    }
+  }
+
+  if (issues.length < 8) {
+    const groq = await groqMapJournal(
+      finalUrl,
+      html.slice(0, 6000),
+      extractLinks(html, finalUrl).slice(0, 60),
+    );
+    if (groq.issues.length) {
+      issues = dedupeIssues([...issues, ...groq.issues]);
+      if (groq.notes) {
+        // keep for reason below
+      }
     }
   }
 
