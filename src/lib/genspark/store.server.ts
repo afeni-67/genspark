@@ -84,7 +84,16 @@ async function mongo(): Promise<MongoClient | null> {
   if (!clientPromise) {
     clientPromise = (async () => {
       try {
-        const client = new MongoClient(uri, { serverSelectionTimeoutMS: 4000 });
+        const client = new MongoClient(uri, {
+          serverSelectionTimeoutMS: 8000,
+          connectTimeoutMS: 8000,
+          socketTimeoutMS: 45000,
+          maxPoolSize: 5,
+          minPoolSize: 0,
+          maxIdleTimeMS: 60_000,
+          retryWrites: true,
+          retryReads: true,
+        });
         await client.connect();
         const db = client.db(process.env.MONGODB_DB || "genspark");
         await db.collection("jobs").createIndex({ status: 1, createdAt: 1 });
@@ -445,8 +454,13 @@ function ensureLoop() {
   pushLog(`${beat.id} is up and listening. New jobs will queue, then be claimed.`);
   void loadRelay();
   const loop = () => {
-    void tick().finally(() => {
-      setTimeout(loop, 700);
+    void tick().catch((err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!/aborted|ECONNRESET|AbortError/i.test(msg)) {
+        console.warn("[genspark-loop]", msg.slice(0, 180));
+      }
+    }).finally(() => {
+      setTimeout(loop, 2500);
     });
   };
   loop();
@@ -663,8 +677,22 @@ export async function cancelJob(id: string) {
 
 export async function snapshot(ownerId?: string): Promise<WorkspaceState> {
   ensureLoop();
-  await mongo();
-  const [credits, jobs, workers] = await Promise.all([getCredits(), readJobs(ownerId), listWorkers()]);
+  try {
+    await mongo();
+  } catch {
+    /* keep last queue mode */
+  }
+  let credits = 999999;
+  let jobs: Job[] = [];
+  let workers: WorkerBeat[] = [];
+  try {
+    [credits, jobs, workers] = await Promise.all([getCredits(), readJobs(ownerId), listWorkers()]);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!/aborted|ECONNRESET/i.test(msg)) console.warn("[snapshot]", msg.slice(0, 160));
+    jobs = mem().jobs.filter((j) => !ownerId || !j.ownerId || j.ownerId === ownerId).slice(0, 100);
+    workers = mem().workers;
+  }
   const preview = workers.find((w) => w.id === PREVIEW_ID) || previewWorker();
   const github = workers.find((w) => w.kind === "github" && fresh(w)) || null;
   return {
@@ -951,7 +979,20 @@ export async function startProcessors(): Promise<{ ok: boolean; detail: string }
 export async function probeJournalUrl(url: string) {
   ensureLoop();
   const { probeJournal } = await import("./journal.server");
-  return probeJournal(url);
+  try {
+    return await Promise.race([
+      probeJournal(url),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error("Journal identify timed out — try again or paste an issue URL.")), 28_000),
+      ),
+    ]);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "Probe failed";
+    if (/aborted|AbortError/i.test(msg)) {
+      throw new Error("Request cancelled — try Identify journal again.");
+    }
+    throw err instanceof Error ? err : new Error(msg);
+  }
 }
 
 /**

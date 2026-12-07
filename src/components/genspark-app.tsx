@@ -2048,7 +2048,7 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
       }
     };
     void tick();
-    const id = window.setInterval(() => void tick(), 500);
+    const id = window.setInterval(() => void tick(), 1200);
     return () => {
       stop = true;
       window.clearInterval(id);
@@ -2659,7 +2659,7 @@ function EmailHistoryPanel({
       }
     };
     void tick();
-    const id = window.setInterval(() => void tick(), 1500);
+    const id = window.setInterval(() => void tick(), 3000);
     return () => {
       stop = true;
       window.clearInterval(id);

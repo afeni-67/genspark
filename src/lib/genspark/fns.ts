@@ -28,7 +28,29 @@ export const getWorkspace = createServerFn({ method: "GET" })
     if (input == null || input === undefined) return {};
     return z.object({ ownerId: z.string().max(64).optional() }).parse(input);
   })
-  .handler(async ({ data }) => snapshot(data?.ownerId));
+  .handler(async ({ data }) => {
+    try {
+      return await snapshot(data?.ownerId);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/aborted|AbortError|ECONNRESET/i.test(msg)) {
+        return {
+          credits: 999999,
+          plan: "Business Edition",
+          queue: "memory" as const,
+          mongoError: "",
+          worker: null,
+          remoteAlive: false,
+          jobs: [],
+          log: [],
+          githubConfigured: false,
+          workers: [],
+          relay: { armed: false, repo: "", branch: "", tokenSet: false },
+        };
+      }
+      throw err;
+    }
+  });
 
 const enqueueSchema = z.object({
   type: z.enum(["email-extraction", "ai-agent", "shopify-extraction"]),
@@ -69,7 +91,17 @@ export const refillWorkspaceCredits = createServerFn({ method: "POST" })
 
 export const probeJournal = createServerFn({ method: "POST" })
   .validator((input: unknown) => z.object({ url: z.string().url().max(500) }).parse(input))
-  .handler(async ({ data }) => probeJournalUrl(data.url));
+  .handler(async ({ data }) => {
+    try {
+      return await probeJournalUrl(data.url);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/aborted|AbortError/i.test(msg)) {
+        throw new Error("Identify cancelled — press Identify journal again.");
+      }
+      throw err instanceof Error ? err : new Error(String(err));
+    }
+  });
 
 const journalEnqueueSchema = z.object({
   journalTitle: z.string().max(180),

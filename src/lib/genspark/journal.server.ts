@@ -63,7 +63,7 @@ async function fetchText(url: string): Promise<{ html: string; finalUrl: string;
           "Sec-Fetch-User": "?1",
           Referer: origin + "/",
         },
-        signal: AbortSignal.timeout(18_000),
+        signal: AbortSignal.timeout(12_000),
       });
       lastStatus = res.status;
       lastHtml = await res.text();
@@ -312,7 +312,7 @@ async function groqMapJournal(seedUrl: string, htmlSnippet: string, linkHints: {
       method: "POST",
       headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(35_000),
+      signal: AbortSignal.timeout(12_000),
     });
     if (!res.ok) return { issues: [], notes: `groq ${res.status}` };
     const data = (await res.json()) as { choices?: { message?: { content?: string } }[] };
@@ -430,7 +430,7 @@ export async function probeJournal(rawUrl: string): Promise<JournalProbe> {
   if (ojsArchive || /\/issue\/view\//i.test(html) || /pkp|open journal systems/i.test(html)) {
     const archBase = (ojsArchive?.href || abs(finalUrl, "issue/archive")).replace(/\/+$/, "");
     const allOjs: JournalIssue[] = [];
-    for (let page = 1; page <= 15; page++) {
+    for (let page = 1; page <= 5; page++) {
       const archUrl = page === 1 ? archBase : `${archBase}/${page}`;
       try {
         const arch = await fetchText(archUrl);
