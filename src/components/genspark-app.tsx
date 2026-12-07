@@ -1282,7 +1282,7 @@ function JobCard({ job, onDownload, onCancel }: { job: Job; onDownload: () => vo
           ))}
         </ul>
       ) : null}
-      {job.resultText && job.type !== "email-extraction" ? <p className="mt-3 whitespace-pre-wrap leading-relaxed">{job.resultText}</p> : null}
+      {job.resultText && job.type !== "email-extraction" ? <p className="mt-3 whitespace-pre-wrap leading-relaxed">{sanitizeHarnessText(job.resultText)}</p> : null}
     </section>
   );
 }
@@ -1946,6 +1946,27 @@ function AuthScreen({ onAuthed }: { onAuthed: (user: { id: string; email: string
 
 
 
+
+function sanitizeHarnessText(raw: string): string {
+  const s = raw || "";
+  // Render/Cloudflare error pages must never paint as chat
+  if (/<!DOCTYPE\s+html/i.test(s) || /<html[\s>]/i.test(s) || /Bad Gateway/i.test(s) || /This service is currently unavailable/i.test(s)) {
+    return "Harness or server returned an HTML error page (often a temporary 502). Retry the message — do not treat this as model output.";
+  }
+  if (/ZIP_BASE64:/.test(s) || /===\s*FILE:/i.test(s)) return s;
+  // strip tags for plain replies that accidentally include markup
+  return s
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/g, " ")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: string }) {
   const [models, setModels] = useState<{ id: string; displayName: string }[]>([]);
   const [model, setModel] = useState("");
@@ -2013,10 +2034,10 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
                 jobId: job.id,
                 text:
                   job.status === "completed"
-                    ? job.resultText || "Harness finished with empty output."
+                    ? sanitizeHarnessText(job.resultText || "Harness finished with empty output.")
                     : job.status === "cancelled"
                       ? "Cancelled before the controlled processor claimed it. Send again to requeue."
-                      : job.error || job.stage || "Harness failed.",
+                      : sanitizeHarnessText(job.error || job.stage || "Harness failed."),
               },
             ];
           });
@@ -2124,11 +2145,17 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
   }
 
   function renderBody(text: string) {
+    if (/<!DOCTYPE\s+html/i.test(text) || /<html[\s>]/i.test(text)) {
+      return (
+        <p className="text-sm text-red-500">
+          Server returned an HTML error page (502/unavailable) instead of harness output. Send the message again after deploy is healthy.
+        </p>
+      );
+    }
     const hasZip = /ZIP_BASE64:/.test(text);
     const hasFiles = /===\s*FILE:/i.test(text);
     if (hasFiles || hasZip) {
       const parts = text.split(/(?====\s*FILE:)/i);
-      const displayText = text.replace(/ZIP_BASE64:[A-Za-z0-9+/=]+/g, "").trim();
       return (
         <div className="space-y-3">
           {(hasZip || hasFiles) && (
@@ -2143,7 +2170,7 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
           {parts.map((part, i) => {
             const m = part.match(/===\s*FILE:\s*([^\s=]+)\s*===([\s\S]*)/i);
             if (!m) {
-              const cleaned = part.replace(/ZIP_BASE64:[A-Za-z0-9+/=]+/g, "").trim();
+              const cleaned = sanitizeHarnessText(part.replace(/ZIP_BASE64:[A-Za-z0-9+/=]+/g, "").trim());
               if (!cleaned) return null;
               return (
                 <p key={i} className="whitespace-pre-wrap text-sm leading-relaxed">
@@ -2170,8 +2197,9 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
         </div>
       );
     }
-    return <p className="whitespace-pre-wrap text-sm leading-relaxed">{text}</p>;
+    return <p className="whitespace-pre-wrap text-sm leading-relaxed">{sanitizeHarnessText(text)}</p>;
   }
+
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-bg">
