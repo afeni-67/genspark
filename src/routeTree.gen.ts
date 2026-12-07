@@ -13,6 +13,9 @@ import { Route as IndexRouteImport } from './routes/index'
 import { Route as AistudioRouteImport } from './routes/aistudio'
 import { Route as ExtractRouteImport } from './routes/extract'
 import { Route as ShopifyRouteImport } from './routes/shopify'
+import { Route as LibraryRouteImport } from './routes/library'
+import { Route as SettingsRouteImport } from './routes/settings'
+import { Route as ChatRouteImport } from './routes/chat'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
@@ -34,18 +37,39 @@ const ShopifyRoute = ShopifyRouteImport.update({
   path: '/shopify',
   getParentRoute: () => rootRouteImport,
 } as any)
+const LibraryRoute = LibraryRouteImport.update({
+  id: '/library',
+  path: '/library',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const SettingsRoute = SettingsRouteImport.update({
+  id: '/settings',
+  path: '/settings',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ChatRoute = ChatRouteImport.update({
+  id: '/chat',
+  path: '/chat',
+  getParentRoute: () => rootRouteImport,
+} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/aistudio': typeof AistudioRoute
   '/extract': typeof ExtractRoute
   '/shopify': typeof ShopifyRoute
+  '/library': typeof LibraryRoute
+  '/settings': typeof SettingsRoute
+  '/chat': typeof ChatRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/aistudio': typeof AistudioRoute
   '/extract': typeof ExtractRoute
   '/shopify': typeof ShopifyRoute
+  '/library': typeof LibraryRoute
+  '/settings': typeof SettingsRoute
+  '/chat': typeof ChatRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -53,13 +77,16 @@ export interface FileRoutesById {
   '/aistudio': typeof AistudioRoute
   '/extract': typeof ExtractRoute
   '/shopify': typeof ShopifyRoute
+  '/library': typeof LibraryRoute
+  '/settings': typeof SettingsRoute
+  '/chat': typeof ChatRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
-  fullPaths: '/' | '/aistudio' | '/extract' | '/shopify'
+  fullPaths: '/' | '/aistudio' | '/extract' | '/shopify' | '/library' | '/settings' | '/chat'
   fileRoutesByTo: FileRoutesByTo
-  to: '/' | '/aistudio' | '/extract' | '/shopify'
-  id: '__root__' | '/' | '/aistudio' | '/extract' | '/shopify'
+  to: '/' | '/aistudio' | '/extract' | '/shopify' | '/library' | '/settings' | '/chat'
+  id: '__root__' | '/' | '/aistudio' | '/extract' | '/shopify' | '/library' | '/settings' | '/chat'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -67,6 +94,9 @@ export interface RootRouteChildren {
   AistudioRoute: typeof AistudioRoute
   ExtractRoute: typeof ExtractRoute
   ShopifyRoute: typeof ShopifyRoute
+  LibraryRoute: typeof LibraryRoute
+  SettingsRoute: typeof SettingsRoute
+  ChatRoute: typeof ChatRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -99,6 +129,27 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ShopifyRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/library': {
+      id: '/library'
+      path: '/library'
+      fullPath: '/library'
+      preLoaderRoute: typeof LibraryRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/settings': {
+      id: '/settings'
+      path: '/settings'
+      fullPath: '/settings'
+      preLoaderRoute: typeof SettingsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/chat': {
+      id: '/chat'
+      path: '/chat'
+      fullPath: '/chat'
+      preLoaderRoute: typeof ChatRouteImport
+      parentRoute: typeof rootRouteImport
+    }
   }
 }
 
@@ -107,6 +158,9 @@ const rootRouteChildren: RootRouteChildren = {
   AistudioRoute: AistudioRoute,
   ExtractRoute: ExtractRoute,
   ShopifyRoute: ShopifyRoute,
+  LibraryRoute: LibraryRoute,
+  SettingsRoute: SettingsRoute,
+  ChatRoute: ChatRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

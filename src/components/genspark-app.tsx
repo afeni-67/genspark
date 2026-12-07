@@ -1307,20 +1307,44 @@ function Library({
       <div className="mx-auto w-full max-w-3xl">
         <h1 className="text-2xl font-semibold">My Library</h1>
         <p className="mt-1 text-sm text-muted">
-          {queue === "mongodb" ? "MongoDB queue" : "Preview queue"} · {remoteAlive ? "GitHub processor is live" : "Preview processor is listening"}
+          Your journal / Shopify extractions and harness jobs ·{" "}
+          {queue === "mongodb" ? "MongoDB queue" : "Preview queue"} ·{" "}
+          {remoteAlive ? "GitHub processor is live" : "Preview processor is listening"}
+        </p>
+        <p className="mt-2 text-xs text-muted">
+          Tip: live bulk progress is also under Extract Email → <span className="font-medium">Extraction history</span>.
         </p>
         <ul className="mt-5 flex flex-col gap-3">
-          {jobs.length === 0 ? <li className="rounded-2xl border border-dashed border-line px-4 py-8 text-sm text-muted">Nothing saved yet. Ask GenMail to extract addresses.</li> : null}
+          {jobs.length === 0 ? (
+            <li className="rounded-2xl border border-dashed border-line px-4 py-8 text-sm text-muted">
+              No jobs for this account yet. Open <span className="font-medium">Extract Email</span>, run a bulk/issue job, then return here. Sign in with the same account that queued the job.
+            </li>
+          ) : null}
           {jobs.map((job) => (
             <li key={job.id} className="rounded-2xl border border-line bg-surface p-4">
-              <button type="button" onClick={onOpen} className="text-left font-medium">
-                {job.title}
-              </button>
+              <div className="flex items-start justify-between gap-2">
+                <button type="button" onClick={onOpen} className="text-left font-medium">
+                  {job.title}
+                </button>
+                <span className="shrink-0 rounded-full bg-menu px-2 py-0.5 text-[10px] uppercase tracking-wide text-muted">
+                  {job.type === "email-extraction"
+                    ? "journal"
+                    : job.type === "shopify-extraction"
+                      ? "shopify"
+                      : job.type === "ai-agent"
+                        ? "ai"
+                        : job.type}
+                </span>
+              </div>
               <p className="mt-1 text-sm text-muted">
                 {job.status} · {job.stage}
               </p>
+              <p className="mt-1 text-sm font-medium">
+                {(job.emails || []).length} email{(job.emails || []).length === 1 ? "" : "s"}
+                {job.targetEmails ? ` · target ${job.targetEmails}` : ""}
+              </p>
               <div className="mt-3 flex gap-2">
-                {job.emails.length > 0 ? (
+                {(job.emails || []).length > 0 ? (
                   <button type="button" onClick={() => onDownload(job)} className="h-9 rounded-full border border-line px-3 text-sm">
                     Download CSV
                   </button>
