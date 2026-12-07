@@ -651,16 +651,11 @@ export async function enqueue(input: {
   // Track spend but never block the queue
   await setCredits(Math.max(0, credits - cost));
   await writeJob(job);
-  const others = (await readJobs()).filter((item) => item.id !== job.id);
-  const ahead = others.some(
-    (item) => item.status === "running" || (item.status === "queued" && item.createdAt <= job.createdAt),
-  );
-  const note = ahead
-    ? `Queued behind the live processor. It was not stopped.`
-    : "Queued at the head. The processor will claim it without a restart.";
+  const note = "Queued. Matrix workers claim from Mongo — no restart needed.";
   pushLog(`${note} (${job.id})`);
-  const wake = await ensureProcessors();
-  return { job, note: `${note} ${wake.detail}` };
+  // Never block the API on GitHub dispatch — workers claim from Mongo.
+  void ensureProcessors().catch(() => {});
+  return { job, note };
 }
 
 export async function cancelJob(id: string) {
@@ -978,12 +973,14 @@ export async function startProcessors(): Promise<{ ok: boolean; detail: string }
 
 export async function probeJournalUrl(url: string) {
   ensureLoop();
+  // Prefer a fast lightweight probe on Render (homepage + archive page only).
+  // Heavy navigation is for matrix workers during extraction.
   const { probeJournal } = await import("./journal.server");
   try {
     return await Promise.race([
       probeJournal(url),
       new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error("Journal identify timed out — try again or paste an issue URL.")), 28_000),
+        setTimeout(() => reject(new Error("Journal identify timed out — try again.")), 14_000),
       ),
     ]);
   } catch (err) {
@@ -993,6 +990,18 @@ export async function probeJournalUrl(url: string) {
     }
     throw err instanceof Error ? err : new Error(msg);
   }
+}
+
+/** Instant queue for extract — no GitHub round-trip. */
+export async function enqueueJournalIssuesFast(input: {
+  journalTitle: string;
+  journalUrl: string;
+  issues: { title: string; url: string; year?: string }[];
+  extractMode: ExtractMode;
+  ownerId?: string;
+  targetEmails?: number;
+}): Promise<{ jobs: Job[]; note: string }> {
+  return enqueueJournalIssues(input);
 }
 
 /**
@@ -1029,7 +1038,7 @@ export async function enqueueJournalIssues(input: {
 }): Promise<{ jobs: Job[]; note: string }> {
   ensureLoop();
   const target = input.targetEmails && input.targetEmails > 0 ? Math.min(5000, Math.floor(input.targetEmails)) : 0;
-  const issues = sortIssuesNewestFirst(input.issues).slice(0, target ? 500 : 60);
+  const issues = sortIssuesNewestFirst(input.issues).slice(0, target ? 200 : 40);
   if (!issues.length) throw new Error("Pick at least one issue.");
 
   // ---- BULK: one job in the library, walks all issues until target ----
@@ -1049,19 +1058,34 @@ export async function enqueueJournalIssues(input: {
       targetEmails: target,
       // claim_next sorts by priority desc
     });
-    const wake = await wakeEmailMatrix();
-    const note = `Queued 1 bulk job toward ${target} unique emails across ${issues.length} issues (newest→oldest). ${wake}`;
+    void wakeEmailMatrix().catch(() => {});
+    const note = `Queued 1 bulk job toward ${target} unique emails across ${issues.length} issues (newest→oldest). Workers will claim it.`;
     pushLog(note);
     return { jobs: [job], note };
   }
 
   // ---- Manual: one job per selected issue (still fine for small picks) ----
-  const existing = await readJobs();
-  const seenUrls = new Set(
-    existing
-      .filter((j) => j.type === "email-extraction" && j.sourceUrl)
-      .map((j) => j.sourceUrl.replace(/\/$/, "").toLowerCase()),
-  );
+  const seenUrls = new Set<string>();
+  try {
+    const database = await db();
+    if (database) {
+      const recent = await database
+        .collection("jobs")
+        .find(
+          { type: "email-extraction", status: { $in: ["queued", "running", "completed"] } },
+          { projection: { sourceUrl: 1 }, limit: 400 },
+        )
+        .toArray();
+      for (const row of recent) {
+        const u = String((row as { sourceUrl?: string }).sourceUrl || "")
+          .replace(/\/$/, "")
+          .toLowerCase();
+        if (u) seenUrls.add(u);
+      }
+    }
+  } catch {
+    /* dedupe best-effort */
+  }
 
   const created: Job[] = [];
   const skipped: string[] = [];
@@ -1085,9 +1109,9 @@ export async function enqueueJournalIssues(input: {
     created.push(job);
   }
 
-  const matrixNote = created.length ? await wakeEmailMatrix() : "No new issues to queue.";
+  if (created.length) void wakeEmailMatrix().catch(() => {});
   const skipNote = skipped.length ? ` Skipped ${skipped.length} already-queued/done.` : "";
-  const note = `Queued ${created.length} issue job(s).${skipNote} ${matrixNote}`;
+  const note = `Queued ${created.length} issue job(s).${skipNote} Workers will claim shortly.`;
   pushLog(note);
   return { jobs: created, note };
 }
@@ -1124,8 +1148,8 @@ export async function enqueueShopifyStores(input: {
     created.push(job);
   }
 
-  const matrixNote = created.length ? await wakeEmailMatrix() : "";
-  const note = `Parsed ${urls.length} website(s) into ${created.length} batch job(s). ${matrixNote}`;
+  if (created.length) void wakeEmailMatrix().catch(() => {});
+  const note = `Parsed ${urls.length} website(s) into ${created.length} batch job(s). Queued for matrix workers.`;
   pushLog(note);
   return { jobs: created, parsed: urls.length, note };
 }

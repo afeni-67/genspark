@@ -430,7 +430,7 @@ export async function probeJournal(rawUrl: string): Promise<JournalProbe> {
   if (ojsArchive || /\/issue\/view\//i.test(html) || /pkp|open journal systems/i.test(html)) {
     const archBase = (ojsArchive?.href || abs(finalUrl, "issue/archive")).replace(/\/+$/, "");
     const allOjs: JournalIssue[] = [];
-    for (let page = 1; page <= 5; page++) {
+    for (let page = 1; page <= 3; page++) {
       const archUrl = page === 1 ? archBase : `${archBase}/${page}`;
       try {
         const arch = await fetchText(archUrl);
@@ -493,19 +493,7 @@ export async function probeJournal(rawUrl: string): Promise<JournalProbe> {
     }
   }
 
-  if (issues.length < 8) {
-    const groq = await groqMapJournal(
-      finalUrl,
-      html.slice(0, 6000),
-      extractLinks(html, finalUrl).slice(0, 60),
-    );
-    if (groq.issues.length) {
-      issues = dedupeIssues([...issues, ...groq.issues]);
-      if (groq.notes) {
-        // keep for reason below
-      }
-    }
-  }
+  // Groq mapping runs on GitHub matrix during extraction — not on Render identify.
 
   issues = issues.slice(0, 800);
   if (!archives.length) {
