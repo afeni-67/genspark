@@ -59,7 +59,22 @@ def reclaim_stale() -> int:
     return result.modified_count
 
 
+_indexes_ready = False
+
+def _ensure_job_indexes() -> None:
+    global _indexes_ready
+    if _indexes_ready:
+        return
+    try:
+        db().jobs.create_index([("status", 1), ("priority", -1), ("createdAt", -1)], background=True)
+        db().jobs.create_index([("status", 1), ("type", 1), ("createdAt", -1)], background=True)
+        _indexes_ready = True
+    except Exception:
+        pass
+
+
 def claim_next(worker_id: str, job_types: list[str] | None = None) -> dict[str, Any] | None:
+    _ensure_job_indexes()
     """Atomically claim the oldest queued job (one worker only — findOneAndUpdate).
 
     job_types:
@@ -75,6 +90,8 @@ def claim_next(worker_id: str, job_types: list[str] | None = None) -> dict[str, 
         else:
             query["type"] = {"$in": job_types}
 
+    # Newest + high-priority first so interactive bulk jobs are not stuck
+    # behind a long backlog of old issue jobs.
     doc = db().jobs.find_one_and_update(
         query,
         {
@@ -88,7 +105,7 @@ def claim_next(worker_id: str, job_types: list[str] | None = None) -> dict[str, 
             },
             "$inc": {"attempts": 1},
         },
-        sort=[("createdAt", 1)],
+        sort=[("priority", -1), ("createdAt", -1)],
         return_document=ReturnDocument.AFTER,
     )
     return doc

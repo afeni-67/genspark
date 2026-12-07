@@ -632,6 +632,7 @@ export async function enqueue(input: {
     ownerId: (input.ownerId || "").slice(0, 64),
     bulkId: (input.bulkId || "").slice(0, 64) || undefined,
     targetEmails: input.targetEmails || undefined,
+    priority: input.targetEmails && input.targetEmails > 0 ? 100 : input.type === "ai-agent" ? 80 : 50,
   };
   // Track spend but never block the queue
   await setCredits(Math.max(0, credits - cost));
@@ -1005,6 +1006,7 @@ export async function enqueueJournalIssues(input: {
       ownerId: input.ownerId,
       bulkId,
       targetEmails: target,
+      // claim_next sorts by priority desc
     });
     const wake = await wakeEmailMatrix();
     const note = `Queued 1 bulk job toward ${target} unique emails across ${issues.length} issues (newest→oldest). ${wake}`;
