@@ -1073,8 +1073,9 @@ export async function enqueueJournalIssues(input: {
         .collection("jobs")
         .find(
           { type: "email-extraction", status: { $in: ["queued", "running", "completed"] } },
-          { projection: { sourceUrl: 1 }, limit: 400 },
+          { projection: { sourceUrl: 1 } },
         )
+        .limit(400)
         .toArray();
       for (const row of recent) {
         const u = String((row as { sourceUrl?: string }).sourceUrl || "")
