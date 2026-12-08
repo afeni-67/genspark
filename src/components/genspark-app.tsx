@@ -133,7 +133,7 @@ function downloadCsv(job: Job) {
   URL.revokeObjectURL(a.href);
 }
 
-export function GensparkApp({ initialView = "home" }: { initialView?: View } = {}) {
+export function GensparkApp({ initialView = "home", initialJobId }: { initialView?: View; initialJobId?: string } = {}) {
   const [theme, setTheme] = useState<"dark" | "light">("dark");
   const [view, setView] = useState<View>(initialView);
   const [navOpen, setNavOpen] = useState(false);
@@ -183,7 +183,10 @@ export function GensparkApp({ initialView = "home" }: { initialView?: View } = {
 
   useEffect(() => {
     const path = VIEW_PATHS[view];
-    if (window.location.pathname !== path) {
+    const cur = window.location.pathname.replace(/\/+$/, "") || "/";
+    // Keep /extract/:jobId deep links intact while on journal view
+    if (view === "journal" && cur.startsWith("/extract/")) return;
+    if (cur !== path) {
       window.history.pushState({ view }, "", path);
     }
   }, [view]);
@@ -191,6 +194,10 @@ export function GensparkApp({ initialView = "home" }: { initialView?: View } = {
   useEffect(() => {
     const onPop = () => {
       const path = window.location.pathname.replace(/\/+$/, "") || "/";
+      if (path.startsWith("/extract/")) {
+        setView("journal");
+        return;
+      }
       const found = (Object.entries(VIEW_PATHS) as [View, string][]).find(([, value]) => value === path);
       if (found) setView(found[0]);
     };
@@ -509,6 +516,7 @@ export function GensparkApp({ initialView = "home" }: { initialView?: View } = {
             onBack={() => setView("home")}
             onOpenLibrary={() => setView("library")}
             ownerId={authUser?.id}
+            initialJobId={initialJobId}
           />
         ) : null}
 
@@ -2803,6 +2811,16 @@ function EmailHistoryPanel({
                 </button>
                 {open ? (
                   <div className="border-t border-line px-3 py-2">
+                    <button
+                      type="button"
+                      className="mb-2 rounded-full border border-line px-3 py-1 text-[11px] font-medium text-indigo"
+                      onClick={() => {
+                        const path = `/extract/${encodeURIComponent(job.id)}`;
+                        window.location.assign(path);
+                      }}
+                    >
+                      Open session · /extract/{job.id.slice(0, 12)}…
+                    </button>
                     {n === 0 ? (
                       <p className="py-2 text-xs text-muted">
                         {live ? "Collecting…" : "No emails stored on this job yet."}
@@ -2858,14 +2876,47 @@ function EmailHistoryPanel({
 }
 
 
+type ExtractSession = {
+  jobIds: string[];
+  url: string;
+  probe: JournalProbe | null;
+  targetEmails: number;
+  mode: ExtractMode;
+  savedAt: string;
+};
+
+function saveExtractSession(jobId: string, session: ExtractSession) {
+  try {
+    localStorage.setItem(`genspark-extract:${jobId}`, JSON.stringify(session));
+    const idxRaw = localStorage.getItem("genspark-extract-index");
+    const idx: string[] = idxRaw ? JSON.parse(idxRaw) : [];
+    const next = [jobId, ...idx.filter((id) => id !== jobId)].slice(0, 40);
+    localStorage.setItem("genspark-extract-index", JSON.stringify(next));
+  } catch {
+    /* ignore quota */
+  }
+}
+
+function loadExtractSession(jobId: string): ExtractSession | null {
+  try {
+    const raw = localStorage.getItem(`genspark-extract:${jobId}`);
+    if (!raw) return null;
+    return JSON.parse(raw) as ExtractSession;
+  } catch {
+    return null;
+  }
+}
+
 function JournalExtractPage({
   onBack,
   onOpenLibrary,
   ownerId,
+  initialJobId,
 }: {
   onBack: () => void;
   onOpenLibrary: () => void;
   ownerId?: string;
+  initialJobId?: string;
 }) {
   const [url, setUrl] = useState("");
   const [probing, setProbing] = useState(false);
@@ -2877,12 +2928,49 @@ function JournalExtractPage({
   const [starting, setStarting] = useState(false);
   const [note, setNote] = useState("");
   const [liveEmails, setLiveEmails] = useState<EmailHit[]>([]);
-  const [activeJobIds, setActiveJobIds] = useState<string[]>([]);
+  const [activeJobIds, setActiveJobIds] = useState<string[]>(initialJobId ? [initialJobId] : []);
   const [showHistory, setShowHistory] = useState(false);
+  const [sessionJobId, setSessionJobId] = useState<string | undefined>(initialJobId);
 
   // Full set known from the queue (may jump); we reveal one-by-one on the right.
   const knownEmailsRef = useRef<EmailHit[]>([]);
   const revealTimerRef = useRef<number | null>(null);
+
+  // Restore session from URL job id (refresh-safe)
+  useEffect(() => {
+    if (!initialJobId) return;
+    const session = loadExtractSession(initialJobId);
+    if (session) {
+      if (session.probe) setProbe(session.probe);
+      if (session.url) setUrl(session.url);
+      if (session.targetEmails) setTargetEmails(session.targetEmails);
+      if (session.mode) setMode(session.mode);
+      if (session.jobIds?.length) setActiveJobIds(session.jobIds);
+      setSessionJobId(initialJobId);
+      setNote("Restored session from URL — polling job progress…");
+    } else {
+      setActiveJobIds([initialJobId]);
+      setSessionJobId(initialJobId);
+      setNote("Resumed job from URL — loading emails…");
+    }
+    // Pull latest job payload
+    void (async () => {
+      try {
+        const snap = await getWorkspace({ data: { ownerId } });
+        const job = (snap.jobs || []).find((j) => j.id === initialJobId);
+        if (!job) return;
+        const emails = (job.emails || []).filter((h) => isRealEmail(h.email));
+        knownEmailsRef.current = emails;
+        setLiveEmails(emails);
+        setNote(job.stage || "Loaded from job history");
+        if (!session?.probe && job.sourceUrl) {
+          setUrl(job.sourceUrl);
+        }
+      } catch {
+        /* ignore */
+      }
+    })();
+  }, [initialJobId, ownerId]);
 
   // Poll workspace so new emails from matrix workers enter the known pool
   useEffect(() => {
@@ -3038,7 +3126,24 @@ function JournalExtractPage({
       setNote(result.note);
       setLiveEmails([]);
       knownEmailsRef.current = [];
-      setActiveJobIds(result.jobs.map((j) => j.id));
+      const ids = result.jobs.map((j) => j.id);
+      setActiveJobIds(ids);
+      const primary = ids[0];
+      if (primary) {
+        setSessionJobId(primary);
+        saveExtractSession(primary, {
+          jobIds: ids,
+          url: probe.url || url,
+          probe,
+          targetEmails: bulkTarget > 0 ? bulkTarget : targetEmails,
+          mode,
+          savedAt: new Date().toISOString(),
+        });
+        const path = `/extract/${encodeURIComponent(primary)}`;
+        if (window.location.pathname !== path) {
+          window.history.pushState({ view: "journal", jobId: primary }, "", path);
+        }
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not queue extraction");
     } finally {
@@ -3071,7 +3176,11 @@ function JournalExtractPage({
         </button>
         <div className="min-w-0 flex-1">
           <h1 className="truncate text-base font-semibold">Extract Email — Journal</h1>
-          <p className="truncate text-xs text-muted">Paper PDFs only · archive × issue · matrix workers · no duplicates</p>
+          <p className="truncate text-xs text-muted">
+            {sessionJobId
+              ? `Session ${sessionJobId} · refresh-safe link`
+              : "Paper PDFs only · archive × issue · matrix workers · no duplicates"}
+          </p>
         </div>
         <div className="flex items-center gap-2">
           <button
