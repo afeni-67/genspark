@@ -79,12 +79,18 @@ def handle(job: dict, wid: str) -> None:
 
     if kind == "email-extraction":
         """
-        ScholarReach-style continuous extract:
-        - Stream issue → PDFs → emails immediately
-        - Hard-stop only when unique emails >= targetEmails
-        - Expand archive listings when URL list is exhausted but target not met
-        - Never complete as a token partial (1–2 emails) while work remains
+        Bulk (targetEmails > 0): Mongo frontier shared by matrix workers.
+        Single-issue jobs: in-process continuous extract (legacy path).
         """
+        target_early = int(job.get("targetEmails") or 0)
+        if target_early > 0:
+            from genspark.frontier import run_frontier_bulk
+            import time as _time
+            deadline = _time.time() + 5 * 3600 + 30 * 60  # ~5h30m
+            print(f"[{wid}] frontier bulk job {job_id} target={target_early}", flush=True)
+            run_frontier_bulk(job, wid, deadline)
+            return
+
         queue.patch(job_id, stage="Starting continuous extract…", progress=2)
         mode = job.get("extractMode") or "emails-only"
         target = int(job.get("targetEmails") or 0)
