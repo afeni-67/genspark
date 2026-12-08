@@ -293,12 +293,11 @@ def handle(job: dict, wid: str) -> None:
                     else:
                         pct = min(95, 10 + issues_done * 5)
                         stage = f"Extracting… {hits_now} emails · {issues_done} issues · {len(pdfs_all)} PDFs"
-                    queue.patch(
-                        job_id,
-                        stage=stage[:240],
-                        progress=pct,
-                        emails=list(merged.values()),
-                    )
+                    patch_fields = {"stage": stage[:240], "progress": pct}
+                    # Full email array only every 3 issues — avoids multi-MB Mongo + Render polls
+                    if issues_done % 3 == 0 or (target > 0 and hits_now >= target):
+                        patch_fields["emails"] = list(merged.values())[:250]
+                    queue.patch(job_id, **patch_fields)
                     print(f"[{wid}] {stage}", flush=True)
 
                     if target > 0 and hits_now >= target:
@@ -307,9 +306,9 @@ def handle(job: dict, wid: str) -> None:
             if target > 0 and len(merged) >= target:
                 break
 
-            # Guard: avoid infinite loop if nothing new processed
             if not batch:
-                break
+                # Should not happen if remaining was non-empty; keep looping for expand
+                continue
 
         hits = sorted(
             merged.values(),
