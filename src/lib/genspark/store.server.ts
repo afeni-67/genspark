@@ -156,21 +156,40 @@ async function upsertWorker(worker: WorkerBeat) {
   await database.collection("workers").updateOne({ id: worker.id }, { $set: worker }, { upsert: true });
 }
 
+function slimJob(job: Job): Job {
+  // Cap payload size so getWorkspace polling cannot OOM / abort Render.
+  const emails = Array.isArray(job.emails) ? job.emails : [];
+  const isHot = job.status === "running" || job.status === "queued";
+  const cap = isHot ? 120 : 40;
+  return {
+    ...job,
+    emails: emails.slice(0, cap),
+    resultText: (job.resultText || "").slice(0, isHot ? 4000 : 500),
+    pdfs: Array.isArray(job.pdfs) ? job.pdfs.slice(0, 30) : [],
+  };
+}
+
 async function readJobs(ownerId?: string): Promise<Job[]> {
   const database = await db();
   if (!database) {
     let rows = [...mem().jobs];
     if (ownerId) rows = rows.filter((j) => !j.ownerId || j.ownerId === ownerId);
-    return rows.sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1)).slice(0, 300);
+    return rows
+      .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))
+      .slice(0, 80)
+      .map(slimJob);
   }
   const filter = ownerId ? { ownerId } : {};
   const rows = await database
     .collection<Job & { _id?: unknown }>("jobs")
-    .find(filter)
+    .find(filter, {
+      // Avoid shipping multi-MB resultText blobs on every 1–3s poll
+      projection: { resultText: 0 },
+    })
     .sort({ createdAt: -1 })
-    .limit(300)
+    .limit(80)
     .toArray();
-  return rows.map((row) => withoutMongoId(row));
+  return rows.map((row) => slimJob(withoutMongoId({ ...row, resultText: "" })));
 }
 
 async function writeJob(job: Job) {
@@ -447,7 +466,15 @@ async function tick() {
 }
 
 function ensureLoop() {
-  const g = globalThis as typeof globalThis & { __gensparkLoop?: boolean };
+  const g = globalThis as typeof globalThis & { __gensparkLoop?: boolean; __gensparkAbortGuard?: boolean };
+  if (!g.__gensparkAbortGuard) {
+    g.__gensparkAbortGuard = true;
+    process.on("unhandledRejection", (reason) => {
+      const msg = reason instanceof Error ? reason.message : String(reason);
+      if (/aborted|AbortError|ECONNRESET/i.test(msg)) return;
+      console.warn("[unhandledRejection]", msg.slice(0, 200));
+    });
+  }
   if (g.__gensparkLoop) return;
   g.__gensparkLoop = true;
   const beat = previewWorker();

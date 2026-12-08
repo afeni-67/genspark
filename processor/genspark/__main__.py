@@ -212,7 +212,7 @@ def handle(job: dict, wid: str) -> None:
 
         batch_size = 6 if target > 0 else 2
         expansions = 0
-        max_expansions = 8 if target > 0 else 1
+        max_expansions = 24 if target > 0 else 1
         issues_done = 0
 
         while True:
@@ -223,26 +223,45 @@ def handle(job: dict, wid: str) -> None:
             if not remaining:
                 if target > 0 and expansions < max_expansions and len(merged) < target:
                     seed = single_url or (urls[0] if urls else "")
-                    # Prefer journal root for expansion
                     try:
                         from urllib.parse import urlparse
                         p = urlparse(seed)
-                        root = f"{p.scheme}://{p.netloc}/"
+                        root = f"{p.scheme}://{p.netloc}"
                     except Exception:
-                        root = seed
-                    more = _expand_archive(root) or _expand_archive(seed)
+                        root = seed.rstrip("/")
+                    candidates = [
+                        root + "/",
+                        root + "/issue/archive",
+                        root + "/issue/archive/" + str((expansions % 10) + 1),
+                        root + "/archives",
+                        root + "/index.php/jss/issue/archive",
+                        seed,
+                    ]
+                    more: list[str] = []
+                    for cand in candidates:
+                        try:
+                            got = _expand_archive(cand)
+                        except Exception:
+                            got = []
+                        for u in got or []:
+                            if u not in processed and u not in urls and u not in more:
+                                more.append(u)
+                        if len(more) >= 20:
+                            break
                     expansions += 1
                     if more:
                         urls.extend(more)
                         queue.patch(
                             job_id,
-                            stage=f"Expanded archive +{len(more)} listings · {len(merged)}/{target or '∞'} emails",
+                            stage=f"Expanded archive +{len(more)} listings · {len(merged)}/{target or '∞'} emails · try {expansions}",
                             progress=min(95, 5 + int(90 * len(merged) / max(target or 1, 1))),
-                            emails=list(merged.values()),
                         )
                         remaining = [u for u in urls if u not in processed]
-                    if not remaining:
+                    # Only stop after several empty expansion attempts under target
+                    if not remaining and expansions >= max_expansions:
                         break
+                    if not remaining:
+                        continue
                 else:
                     break
 

@@ -1971,6 +1971,10 @@ function AuthScreen({ onAuthed }: { onAuthed: (user: { id: string; email: string
 
 
 
+function isRealEmail(s: string): boolean {
+  return /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/i.test((s || "").trim());
+}
+
 function sanitizeHarnessText(raw: string): string {
   const s = raw || "";
   // Render/Cloudflare error pages must never paint as chat
