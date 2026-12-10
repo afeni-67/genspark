@@ -463,6 +463,38 @@ def process_item(job_id: str, item: dict[str, Any], worker_id: str) -> int:
             return 0
 
         # PDF item
+        # ONE-TIME opt-in: skipFirstPdfs on job, gated to jisem-journal.com only.
+        # Counts each PDF touch once via atomic skipPdfsProcessed on the job doc.
+        try:
+            job_meta = queue.db().jobs.find_one(
+                {"id": job_id},
+                {"skipFirstPdfs": 1, "sourceUrl": 1},
+            ) or {}
+            skip_n = int(job_meta.get("skipFirstPdfs") or 0)
+            src_u = (job_meta.get("sourceUrl") or "").lower()
+            if skip_n > 0 and "jisem-journal.com" in src_u:
+                updated = queue.db().jobs.find_one_and_update(
+                    {
+                        "id": job_id,
+                        "$or": [
+                            {"skipPdfsProcessed": {"$exists": False}},
+                            {"skipPdfsProcessed": {"$lt": skip_n}},
+                        ],
+                    },
+                    {"$inc": {"skipPdfsProcessed": 1}},
+                    return_document=ReturnDocument.AFTER,
+                )
+                if updated is not None:
+                    used = int(updated.get("skipPdfsProcessed") or 0)
+                    mark_skip(job_id, key, f"skip-first-{skip_n}")
+                    print(
+                        f"[{worker_id}] JISEM skip PDF {used}/{skip_n} (no extract) {url[:70]}",
+                        flush=True,
+                    )
+                    return 0
+        except Exception as skip_exc:  # noqa: BLE001
+            print(f"[{worker_id}] skipFirstPdfs check failed: {skip_exc}", flush=True)
+
         slow = bool(item.get("slow"))
         data, final = fetch_pdf(url, slow=slow)
         text = pdf_text_window(data)
