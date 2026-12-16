@@ -145,11 +145,15 @@ def fetch_pdf(url: str, *, slow: bool = False) -> tuple[bytes, str]:
             r'citation_pdf_url"\s+content="([^"]+)"',
             r'href=["\'](https?://[^"\']*bitstream[^"\']+)["\']',
             r'href=["\']([^"\']*article/download/[^"\']+)["\']',
+            r'href=["\']([^"\']*/article/view/(\d+)/(\d+)[^"\']*)["\']',
             r'(https?://rua\.ua\.es/bitstreams/[^\s"\']+/download)',
         ):
             m = re.search(pat, wrap, re.I)
             if m:
-                data, ctype = tough_get(urljoin(url, m.group(1)), timeout=35.0, retries=3)
+                target = urljoin(url, m.group(1))
+                if '/article/view/' in target:
+                    target = re.sub(r'/article/view/(\d+)/(\d+)', r'/article/download/\1/\2', target, count=1)
+                data, ctype = tough_get(target, timeout=35.0, retries=3)
                 if data[:4] == b"%PDF":
                     break
     if data[:4] != b"%PDF":
@@ -656,6 +660,9 @@ def run_frontier_bulk(job: dict[str, Any], worker_id: str, deadline: float) -> d
     last_emails_at = 0.0
     idle_rounds = 0
     while time.time() < deadline:
+        cur = queue.db().jobs.find_one({"id": job_id}, {"status": 1}) or {}
+        if cur.get("status") not in ("running", "queued"):
+            return {"summary": "stopped", "count": unique_count(job_id)}
         uniq = unique_count(job_id)
         if target > 0 and uniq >= target:
             _try_finish_bulk(job_id, worker_id, target)
@@ -724,22 +731,16 @@ def run_frontier_bulk(job: dict[str, Any], worker_id: str, deadline: float) -> d
                     print(f"[{worker_id}] groq navigation failed: {exc}", flush=True)
             idle_rounds += 1
             if idle_rounds >= 3:
-                hits = list_emails(job_id, limit=max(target or 5000, 5000))
-                if not hits:
-                    warntext = (
-                        "0 emails extracted: no paper PDFs were opened "
-                        f"(target was {target}). "
-                        "Check the journal link or start a new extraction."
-                    )
-                    queue.fail(job_id, warntext)
-                    return {"summary": "failed-0-emails", "count": 0}
-                summary = (
-                    f"Done — {len(hits)} unique emails"
-                    + (f" (target was {target}; archive exhausted)" if target else "")
-                    + " via frontier."
-                )
-                queue.complete(job_id, stage=summary[:240], emails=hits, progress=100)
-                return {"summary": summary, "count": len(hits)}
+                # Finish only under the shared finisher lock, and only after a
+                # last re-check that no URLs appeared meanwhile.
+                _try_finish_bulk(job_id, worker_id, target)
+                cur = queue.db().jobs.find_one({"id": job_id}, {"status": 1}) or {}
+                if cur.get("status") not in ("running", "queued"):
+                    hits = list_emails(job_id, limit=max(target or 5000, 5000))
+                    return {"summary": "finished", "count": len(hits)}
+                idle_rounds = 0
+                time.sleep(2)
+                continue
         else:
             # others working — wait briefly
             time.sleep(3)
@@ -807,6 +808,10 @@ def _try_finish_bulk(job_id: str, worker_id: str, target: int) -> None:
     if not claimed:
         return
     try:
+        cur_job = db.jobs.find_one({"id": job_id}, {"status": 1}) or {}
+        if cur_job.get("status") != "running":
+            db.jobs.update_one({"id": job_id}, {"$set": {"finisher": "", "finisherAt": ""}})
+            return
         uniq = unique_count(job_id)
         if target > 0 and uniq >= target:
             hits = list_emails(job_id, limit=target)
@@ -849,6 +854,10 @@ def _try_finish_bulk(job_id: str, worker_id: str, target: int) -> None:
                     return
             except Exception as exc:  # noqa: BLE001
                 print(f"[{worker_id}] groq navigation failed: {exc}", flush=True)
+        # Final guard: never complete while any frontier item can still run.
+        if pending_or_leased(job_id) > 0:
+            db.jobs.update_one({"id": job_id}, {"$set": {"finisher": "", "finisherAt": "", "updatedAt": _iso()}})
+            return
         hits = list_emails(job_id, limit=max(target or 5000, 5000))
         if not hits:
             queue.fail(

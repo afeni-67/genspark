@@ -51,10 +51,31 @@ def beat(worker_id: str, status: str, claimed: int, current_job_id: str = "") ->
 
 
 def reclaim_stale() -> int:
+    """Requeue running jobs whose worker stopped refreshing the lease.
+
+    No attempts cap: an old job that was requeued many times before must not
+    stay stuck as "running" forever when its worker dies.
+    """
     cutoff = iso(now() - timedelta(minutes=12))
     result = db().jobs.update_many(
-        {"status": "running", "leaseUntil": {"$lt": cutoff}, "attempts": {"$lt": 4}},
-        {"$set": {"status": "queued", "stage": "Requeued after a stale claim", "claimedBy": "", "updatedAt": iso()}},
+        {
+            "status": "running",
+            "$or": [
+                {"leaseUntil": {"$lt": cutoff}},
+                {"leaseUntil": {"$exists": False}, "updatedAt": {"$lt": cutoff}},
+            ],
+        },
+        {
+            "$set": {
+                "status": "queued",
+                "stage": "Requeued after a stale claim — continuing",
+                "claimedBy": "",
+                "finisher": "",
+                "finisherAt": "",
+                "priority": 100,
+                "updatedAt": iso(),
+            }
+        },
     )
     return result.modified_count
 
@@ -114,7 +135,11 @@ def claim_next(worker_id: str, job_types: list[str] | None = None) -> dict[str, 
 def patch(job_id: str, **fields: Any) -> None:
     fields["updatedAt"] = iso()
     fields["leaseUntil"] = iso(now() + timedelta(minutes=10))
-    db().jobs.update_one({"id": job_id}, {"$set": fields})
+    # Never let a late worker patch overwrite a finished job's status/stage.
+    db().jobs.update_one(
+        {"id": job_id, "status": {"$nin": ["completed", "failed", "cancelled"]}},
+        {"$set": fields},
+    )
 
 
 def _clean_text(s: str, n: int = 240) -> str:
@@ -125,15 +150,17 @@ def _clean_text(s: str, n: int = 240) -> str:
 
 
 def complete(job_id: str, **fields: Any) -> None:
-    fields.update({"status": "completed", "progress": 100, "updatedAt": iso(), "error": ""})
-    db().jobs.update_one({"id": job_id}, {"$set": fields})
+    fields.update({"status": "completed", "progress": 100, "updatedAt": iso(), "error": "", "claimedBy": "", "leaseUntil": ""})
+    db().jobs.update_one({"id": job_id, "status": {"$in": ["running", "queued"]}}, {"$set": fields})
 
 
 def fail(job_id: str, message: str) -> None:
-    db().jobs.update_one(
-        {"id": job_id},
-        {"$set": {"status": "failed", "stage": "Failed", "progress": 100, "error": message[:500], "updatedAt": iso()}},
+    res = db().jobs.update_one(
+        {"id": job_id, "status": {"$nin": ["completed", "failed", "cancelled"]}},
+        {"$set": {"status": "failed", "stage": "Failed", "progress": 100, "error": message[:500], "updatedAt": iso(), "claimedBy": "", "leaseUntil": ""}},
     )
+    if not res.matched_count:
+        return
     job = db().jobs.find_one({"id": job_id}, {"creditsUsed": 1})
     cost = int((job or {}).get("creditsUsed") or 0)
     if cost:
