@@ -22,7 +22,7 @@ except Exception:  # pragma: no cover
 
 EMAIL_RE = re.compile(
     r"\b[a-zA-Z0-9](?:[a-zA-Z0-9._%+-]{0,62}[a-zA-Z0-9])?@"
-    r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z]{2,24})+\b"
+    r"(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,24}\b"
 )
 BAD_TLD = {
     "png", "jpg", "jpeg", "gif", "svg", "webp", "css", "js", "map",

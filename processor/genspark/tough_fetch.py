@@ -9,6 +9,22 @@ from urllib.parse import urlparse
 
 import requests
 
+try:
+    import brotli as _brotli  # type: ignore
+    _HAS_BROTLI = True
+except Exception:
+    try:
+        import brotlicffi as _brotli  # type: ignore
+        _HAS_BROTLI = True
+    except Exception:
+        _brotli = None  # type: ignore
+        _HAS_BROTLI = False
+
+# Never advertise brotli unless requests can decode it. Without the brotli
+# package, requests leaves the response as raw brotli bytes (garbage), which
+# made whole journal sites look like they had 0 PDF links and 0 emails.
+ACCEPT_ENCODING = "gzip, deflate, br" if _HAS_BROTLI else "gzip, deflate"
+
 CHROME_UAS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36",
@@ -37,6 +53,31 @@ CHALLENGE_MARKERS = (
     "ddos-guard",
     "challenge-platform",
 )
+
+
+def looks_garbled(data: bytes, content_type: str = "") -> bool:
+    """True when a text response still looks compressed/binary."""
+    if not data or len(data) < 200:
+        return False
+    ct = (content_type or "").lower()
+    if "pdf" in ct or data[:4] == b"%PDF":
+        return False
+    if not any(x in ct for x in ("html", "text", "xml", "json")):
+        return False
+    head = data[:4000]
+    if b"\x00" in head:
+        return True
+    bad = sum(1 for b in head if b < 9 or 13 < b < 32)
+    return bad > max(4, int(len(head) * 0.02))
+
+
+def _brotli_decode(data: bytes) -> bytes | None:
+    if not _brotli or not data:
+        return None
+    try:
+        return _brotli.decompress(data)
+    except Exception:
+        return None
 
 
 def is_challenge(html_or_bytes: str | bytes, content_type: str = "") -> bool:
@@ -68,7 +109,7 @@ def _headers(url: str, ua: str) -> dict[str, str]:
         "User-Agent": ua,
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9",
-        "Accept-Encoding": "gzip, deflate, br",
+        "Accept-Encoding": ACCEPT_ENCODING,
         "Cache-Control": "no-cache",
         "Pragma": "no-cache",
         "Upgrade-Insecure-Requests": "1",
@@ -133,7 +174,8 @@ def tough_get(
         retries = max(retries, 2)
 
     saw_challenge = False
-    for attempt in range(retries):
+    identity_only = False
+    for attempt in range(max(retries, 4)):
         ua = CHROME_UAS[attempt % len(CHROME_UAS)]
         if session is not None:
             sess = session
@@ -145,6 +187,8 @@ def tough_get(
         # refresh UA each attempt when using shared session
         try:
             hdrs = _headers(url, ua)
+            if identity_only:
+                hdrs["Accept-Encoding"] = "identity"
             if any(x in low for x in ("bitstream", "/download", ".pdf", "article/view/", "article/download/")):
                 hdrs["Accept"] = "application/pdf,application/octet-stream,*/*;q=0.8"
                 hdrs["Referer"] = "https://raei.ua.es/"
@@ -153,6 +197,24 @@ def tough_get(
             resp = sess.get(url, timeout=timeout, allow_redirects=True)
             data = resp.content or b""
             ctype = resp.headers.get("Content-Type", "") or ""
+            encoding = (resp.headers.get("Content-Encoding") or "").lower()
+            if "br" in encoding and not _HAS_BROTLI:
+                decoded = _brotli_decode(data)
+                if decoded is None:
+                    last_err = RuntimeError("brotli response could not be decoded")
+                    identity_only = True
+                    time.sleep(0.3)
+                    continue
+                data = decoded
+            elif looks_garbled(data, ctype):
+                decoded = _brotli_decode(data)
+                if decoded is not None:
+                    data = decoded
+                else:
+                    last_err = RuntimeError("undecoded compressed body")
+                    identity_only = True
+                    time.sleep(0.3)
+                    continue
             # Soft accept 403/503 bodies — sometimes still HTML we can parse
             challenged = is_challenge(data, ctype)
             if resp.status_code >= 400 and not data:

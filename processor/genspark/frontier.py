@@ -539,8 +539,13 @@ def process_item(job_id: str, item: dict[str, Any], worker_id: str) -> int:
                     mark_done(job_id, key)
                     return 0
             if not pdfs and kind == "issue":
-                # try treat as pdf directly
-                pdfs = [url]
+                # The issue page has no paper/PDF links. Do NOT requeue the same
+                # URL as a PDF (the unique key drops it silently). Record it so
+                # the job does not look like a clean "archive exhausted" run.
+                queue.db().jobs.update_one({"id": job_id}, {"$inc": {"emptyIssues": 1}})
+                mark_skip(job_id, key, "no_pdf_links")
+                print(f"[{worker_id}] no PDF links on issue {url[:80]}", flush=True)
+                return 0
             n = enqueue_urls(job_id, pdfs, kind="pdf", rank_base=int(item.get("rank") or 0) * 100)
             mark_done(job_id, key)
             print(f"[{worker_id}] expand {kind} → {n} pdfs · {url[:80]}", flush=True)
@@ -720,6 +725,14 @@ def run_frontier_bulk(job: dict[str, Any], worker_id: str, deadline: float) -> d
             idle_rounds += 1
             if idle_rounds >= 3:
                 hits = list_emails(job_id, limit=max(target or 5000, 5000))
+                if not hits:
+                    warntext = (
+                        "0 emails extracted: no paper PDFs were opened "
+                        f"(target was {target}). "
+                        "Check the journal link or start a new extraction."
+                    )
+                    queue.fail(job_id, warntext)
+                    return {"summary": "failed-0-emails", "count": 0}
                 summary = (
                     f"Done — {len(hits)} unique emails"
                     + (f" (target was {target}; archive exhausted)" if target else "")
@@ -837,6 +850,13 @@ def _try_finish_bulk(job_id: str, worker_id: str, target: int) -> None:
             except Exception as exc:  # noqa: BLE001
                 print(f"[{worker_id}] groq navigation failed: {exc}", flush=True)
         hits = list_emails(job_id, limit=max(target or 5000, 5000))
+        if not hits:
+            queue.fail(
+                job_id,
+                f"0 emails extracted: no paper PDFs were opened (target was {target}). "
+                "Check the journal link or start a new extraction.",
+            )
+            return
         summary = (
             f"Done — {len(hits)} unique emails"
             + (f" (target was {target}; archive exhausted)" if target else "")

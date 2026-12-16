@@ -316,6 +316,15 @@ def handle(job: dict, wid: str) -> None:
                 # Should not happen if remaining was non-empty; keep looping for expand
                 continue
 
+        if not hits:
+            msg = (
+                f"0 emails extracted from {issues_done} issue(s), "
+                f"{len(pdfs_all)} PDFs opened. The site may have blocked the fetch "
+                "or had no paper PDFs. Retry the job."
+            )
+            queue.fail(job_id, msg)
+            print(f"[{wid}] email job {job_id}: FAILED {msg}", flush=True)
+            return
         hits = sorted(
             merged.values(),
             key=lambda h: (-float(h.get("confidence") or 0), str(h.get("email") or "")),
