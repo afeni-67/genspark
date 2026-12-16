@@ -916,7 +916,13 @@ def run_frontier_help(job: dict[str, Any], worker_id: str, deadline: float) -> d
                 break
             item = claim_item(job_id, worker_id)
             if not item:
-                break
+                # All remaining items may be leased by other workers or by a
+                # dead worker whose lease has not expired yet. Wait for them
+                # instead of quitting and leaving the job stuck as "running".
+                if pending_or_leased(job_id) <= 0:
+                    break
+                time.sleep(2)
+                continue
             process_item(job_id, item, worker_id)
             processed += 1
             uniq = unique_count(job_id)

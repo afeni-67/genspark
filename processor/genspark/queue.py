@@ -309,7 +309,17 @@ def find_helpable_bulk(max_age_minutes: int = 20) -> dict[str, Any] | None:
             jid = job.get("id") or ""
             if not jid:
                 continue
-            if database.frontier.count_documents({"job": jid, "state": "pending"}, limit=1):
+            now_s = iso()
+            if database.frontier.count_documents(
+                {
+                    "job": jid,
+                    "$or": [
+                        {"state": "pending"},
+                        {"state": "leased", "lease": {"$lt": now_s}},
+                    ],
+                },
+                limit=1,
+            ):
                 return job
     except Exception:
         return None
