@@ -316,7 +316,7 @@ def handle(job: dict, wid: str) -> None:
                 # Should not happen if remaining was non-empty; keep looping for expand
                 continue
 
-        if not hits:
+        if not merged:
             msg = (
                 f"0 emails extracted from {issues_done} issue(s), "
                 f"{len(pdfs_all)} PDFs opened. The site may have blocked the fetch "
