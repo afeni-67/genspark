@@ -1,4 +1,5 @@
 node_modules/
+processor/.venv/
 .output/
 .vercel/
 .grok/

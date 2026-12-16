@@ -288,7 +288,7 @@ async function groqMapJournal(seedUrl: string, htmlSnippet: string, linkHints: {
   const key = process.env.GROQ_API_KEY || (process.env.GROQ_API_KEYS || "").split(",")[0]?.trim();
   if (!key) return { issues: [], notes: "" };
   const body = {
-    model: process.env.GROQ_MODEL || "llama-3.3-70b-versatile",
+    model: process.env.GROQ_MODEL || "openai/gpt-oss-120b",
     temperature: 0.15,
     max_tokens: 900,
     messages: [

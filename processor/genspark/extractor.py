@@ -300,24 +300,10 @@ def _llm_extract_emails(text: str, source: str) -> list[dict]:
     text = (text or "").strip()
     if len(text) < 40:
         return []
-    import os
     import json as _json
-    import urllib.request as _req
-
-    keys: list[str] = []
-    raw = os.environ.get("GROQ_API_KEYS") or os.environ.get("GROQ_API_KEY") or ""
-    keys = [k.strip() for k in raw.split(",") if k.strip()]
-    if not keys:
-        try:
-            from genspark.queue import db as _db
-
-            rows = list(
-                _db().groq_keys.find({"enabled": {"$ne": False}}, {"key": 1}).limit(8)
-            )
-            keys = [str(r.get("key") or "").strip() for r in rows if r.get("key")]
-        except Exception:
-            keys = []
-    if not keys:
+    try:
+        from genspark.journal_nav import _groq_chat
+    except Exception:
         return []
 
     prompt = (
@@ -325,62 +311,38 @@ def _llm_extract_emails(text: str, source: str) -> list[dict]:
         'Return ONLY a JSON array of lowercase strings, e.g. ["a@b.edu"]. '
         "No commentary.\n\n" + text[:12000]
     )
-    body = _json.dumps(
-        {
-            "model": os.environ.get("GROQ_MODEL") or "llama-3.3-70b-versatile",
-            "temperature": 0.1,
-            "max_tokens": 512,
-            "messages": [
+    out = _groq_chat(
+        [
+            {
+                "role": "system",
+                "content": "You extract email addresses. Reply with JSON array only.",
+            },
+            {"role": "user", "content": prompt},
+        ]
+    )
+    m = re.search(r"\[[\s\S]*\]", out or "")
+    if not m:
+        return []
+    try:
+        arr = _json.loads(m.group(0))
+    except Exception:
+        return []
+    hits = []
+    for em in arr:
+        em = str(em).strip().lower()
+        ok, conf, role = _score(em)
+        if ok:
+            hits.append(
                 {
-                    "role": "system",
-                    "content": "You extract email addresses. Reply with JSON array only.",
-                },
-                {"role": "user", "content": prompt},
-            ],
-        }
-    ).encode()
-
-    for key in keys[:5]:
-        try:
-            r = _req.Request(
-                "https://api.groq.com/openai/v1/chat/completions",
-                data=body,
-                headers={
-                    "Content-Type": "application/json",
-                    "Authorization": f"Bearer {key}",
-                },
-                method="POST",
+                    "email": em,
+                    "confidence": max(conf, 0.7),
+                    "role": role or "author",
+                    "context": "groq-assist",
+                    "source": source,
+                    "name": "",
+                }
             )
-            with _req.urlopen(r, timeout=40) as resp:
-                data = _json.loads(resp.read().decode("utf-8", "ignore"))
-            out = (
-                ((data.get("choices") or [{}])[0].get("message") or {}).get("content")
-                or ""
-            )
-            m = re.search(r"\[[\s\S]*\]", out)
-            if not m:
-                continue
-            arr = _json.loads(m.group(0))
-            hits = []
-            for em in arr:
-                em = str(em).strip().lower()
-                ok, conf, role = _score(em)
-                if ok:
-                    hits.append(
-                        {
-                            "email": em,
-                            "confidence": max(conf, 0.7),
-                            "role": role or "author",
-                            "context": "groq-assist",
-                            "source": source,
-                            "name": "",
-                        }
-                    )
-            if hits:
-                return hits
-        except Exception:
-            continue
-    return []
+    return hits
 
 
 def extract_source(text: str = "", url: str = "", mode: str = "emails-only") -> dict:

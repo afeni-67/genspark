@@ -326,7 +326,22 @@ def pending_or_leased(job_id: str) -> int:
     )
 
 
-def discover_issues_from_seed(seed: str, max_pages: int = 12) -> list[str]:
+def _journal_base(seed: str) -> str:
+    """Keep the journal install prefix, e.g. https://host/index.php/journal."""
+    p = urlparse((seed or "").strip())
+    base = f"{p.scheme}://{p.netloc}"
+    path = (p.path or "").rstrip("/")
+    m = re.search(r"/(?:issue|article|announcement)(?:/|$)", path, re.I)
+    if m:
+        path = path[: m.start()]
+    if path.lower().endswith("/index.php"):
+        path = path[: -len("/index.php")]
+    if re.search(r"\.(html?|php|aspx?)$", path, re.I):
+        path = path.rsplit("/", 1)[0]
+    return base + path
+
+
+def discover_issues_from_seed(seed: str, max_pages: int = 40) -> list[str]:
     """Enumerate OJS-style issue archive pages until a page adds nothing."""
     seed = (seed or "").strip()
     if not seed.startswith("http"):
@@ -337,14 +352,18 @@ def discover_issues_from_seed(seed: str, max_pages: int = 12) -> list[str]:
     except Exception:
         return []
 
+    jbase = _journal_base(seed)
     candidates = [
-        seed if "/issue/" in seed or "archive" in seed else f"{root}/issue/archive",
+        seed if "/issue/" in seed or "archive" in seed else "",
+        f"{jbase}/issue/archive",
+        f"{jbase}/issue/current",
         f"{root}/issue/archive",
         f"{root}/index.php/issue/archive",
     ]
     # host-specific common paths
     if "jstatsoft" in root:
         candidates.insert(0, f"{root}/index.php/jss/issue/archive")
+    candidates = [c for c in dict.fromkeys(candidates) if c]
 
     found: list[str] = []
     seen: set[str] = set()
@@ -440,6 +459,14 @@ def expand_issue_to_pdfs(issue_url: str) -> list[str]:
             if c not in seen:
                 seen.add(c)
                 out.append(c)
+    if not out:
+        # Heuristics found nothing (unusual journal platform) — let Groq map it.
+        try:
+            from genspark.journal_nav import enrich_issue_pdfs
+
+            out = [u for u in enrich_issue_pdfs(issue_url) if isinstance(u, str) and u.startswith("http")]
+        except Exception:
+            out = []
     return out[:80]
 
 
@@ -588,13 +615,40 @@ def run_frontier_bulk(job: dict[str, Any], worker_id: str, deadline: float) -> d
         if pending == 0:
             # try one more discovery expansion from sourceUrl
             seed = (job.get("sourceUrl") or "").strip()
-            more = discover_issues_from_seed(seed, max_pages=8) if seed else []
+            more = discover_issues_from_seed(seed, max_pages=40) if seed else []
             # only enqueue truly new
             added = enqueue_urls(job_id, more, kind="issue", rank_base=10_000)
             if added:
                 queue.patch(job_id, stage=f"Re-enumerated +{added} issue URLs", progress=15)
                 idle_rounds = 0
                 continue
+            # Groq navigator: find issues/papers the heuristics missed.
+            if seed and idle_rounds == 0 and (target == 0 or uniq < target):
+                try:
+                    from genspark.journal_nav import map_journal
+
+                    mapped = map_journal(seed, max_steps=6)
+                    nav_pdf = [u for u in (mapped.get("pdf_urls") or []) if isinstance(u, str)]
+                    nav_page = [
+                        u
+                        for u in list(mapped.get("issue_urls") or [])
+                        + list(mapped.get("article_urls") or [])
+                        if isinstance(u, str)
+                    ]
+                    added = enqueue_urls(job_id, nav_page, kind="issue", rank_base=20_000)
+                    added += enqueue_urls(job_id, nav_pdf, kind="pdf", rank_base=20_000)
+                    if added:
+                        queue.patch(
+                            job_id,
+                            stage=f"Groq navigator +{added} URLs · {uniq}"
+                            + (f"/{target}" if target else "")
+                            + " emails",
+                            progress=15,
+                        )
+                        idle_rounds = 0
+                        continue
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[{worker_id}] groq navigation failed: {exc}", flush=True)
             idle_rounds += 1
             if idle_rounds >= 3:
                 hits = list_emails(job_id, limit=max(target or 5000, 5000))

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import urllib.error
 import urllib.request
 from typing import Any
 from urllib.parse import urljoin, urlparse
@@ -68,39 +69,118 @@ def _link_digest(html: str, base: str, limit: int = 80) -> list[dict[str, str]]:
     return links
 
 
-def _groq_chat(messages: list[dict[str, str]], model: str | None = None) -> str:
-    keys = _groq_keys()
+DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
+GROQ_UA = "GensparkProcessor/1.1 (+research)"
+_models_cache: dict[str, list[str]] = {}
+
+
+def _is_chat_model(name: str) -> bool:
+    low = (name or "").lower()
+    bad = ("whisper", "orpheus", "prompt-guard", "guard", "tts", "embed")
+    return bool(low) and not any(b in low for b in bad)
+
+
+def groq_models(keys: list[str] | None = None) -> list[str]:
+    """Return usable chat model ids for the first working key, in preference order."""
+    keys = keys if keys is not None else _groq_keys()
     if not keys:
-        return ""
-    model = model or os.environ.get("GROQ_MODEL") or "llama-3.3-70b-versatile"
+        return [os.environ.get("GROQ_MODEL") or DEFAULT_GROQ_MODEL]
+    cache_key = keys[0][:12]
+    cached = _models_cache.get(cache_key)
+    available: list[str] = []
+    if cached:
+        available = cached
+    else:
+        for key in keys[:2]:
+            try:
+                req = urllib.request.Request(
+                    "https://api.groq.com/openai/v1/models",
+                    headers={
+                        "Authorization": f"Bearer {key}",
+                        "User-Agent": GROQ_UA,
+                    },
+                )
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    data = json.loads(resp.read().decode("utf-8", "ignore"))
+                available = [
+                    str(m.get("id"))
+                    for m in (data.get("data") or [])
+                    if _is_chat_model(str(m.get("id") or ""))
+                ]
+                if available:
+                    _models_cache[cache_key] = available
+                    break
+            except Exception:
+                continue
+    preferred: list[str] = []
+    env_model = (os.environ.get("GROQ_MODEL") or "").strip()
+    for m in [env_model, DEFAULT_GROQ_MODEL, "openai/gpt-oss-20b", "qwen/qwen3.8-27b"]:
+        if m and m not in preferred:
+            preferred.append(m)
+    if available:
+        # Put models confirmed by the API first, then any configured model.
+        ordered = [m for m in preferred if m in available]
+        ordered += [m for m in available if m not in ordered]
+        ordered += [m for m in preferred if m not in ordered]
+        return ordered
+    return preferred
+
+
+def _groq_post(key: str, model: str, messages: list[dict[str, str]], max_tokens: int = 1200) -> tuple[int, str]:
     body = json.dumps(
         {
             "model": model,
             "temperature": 0.15,
-            "max_tokens": 1200,
+            "max_tokens": max_tokens,
             "messages": messages,
         }
     ).encode()
+    req = urllib.request.Request(
+        "https://api.groq.com/openai/v1/chat/completions",
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {key}",
+            "User-Agent": GROQ_UA,
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            data = json.loads(resp.read().decode("utf-8", "ignore"))
+        return 200, (
+            ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+        ).strip()
+    except urllib.error.HTTPError as exc:
+        try:
+            detail = exc.read().decode("utf-8", "ignore")[:300]
+        except Exception:
+            detail = ""
+        return exc.code, detail
+
+
+def _groq_chat(messages: list[dict[str, str]], model: str | None = None) -> str:
+    keys = _groq_keys()
+    if not keys:
+        return ""
+    models = groq_models(keys)
+    if model:
+        models = [model] + [m for m in models if m != model]
     last = ""
     for key in keys[:4]:
-        try:
-            req = urllib.request.Request(
-                "https://api.groq.com/openai/v1/chat/completions",
-                data=body,
-                headers={
-                    "Content-Type": "application/json",
-                    "Authorization": f"Bearer {key}",
-                },
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=45) as resp:
-                data = json.loads(resp.read().decode("utf-8", "ignore"))
-            return (
-                ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
-            ).strip()
-        except Exception as exc:  # noqa: BLE001
-            last = str(exc)
-            continue
+        for candidate in models[:6]:
+            code, text = _groq_post(key, candidate, messages)
+            if code == 200:
+                return text
+            last = f"{candidate}: HTTP {code} {text[:120]}"
+            low = text.lower()
+            # Model gone or no access: try the next available model.
+            if code in (400, 404) and any(
+                w in low for w in ("model_not_found", "does not exist", "not found", "no access")
+            ):
+                continue
+            # Auth / rate limit: move to the next key.
+            break
     return last
 
 
