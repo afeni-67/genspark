@@ -611,8 +611,16 @@ def process_item(job_id: str, item: dict[str, Any], worker_id: str) -> int:
                 mark_done(job_id, key)
                 print(f"[{worker_id}] groq-recover {url[:70]}: {exc}", flush=True)
                 return 0
-        if "not_pdf" in msg or "too_large" in msg:
+        if "too_large" in msg:
             mark_skip(job_id, key, msg[:80])
+            return 0
+        if "not_pdf" in msg:
+            # Files can fail once (rate limit, garbled body, temporary HTML
+            # error page). Retry before giving up instead of silently skipping.
+            if attempts <= 1:
+                mark_retry(job_id, key, attempts, slow=False)
+            else:
+                mark_skip(job_id, key, msg[:80])
             return 0
         mark_retry(job_id, key, attempts, slow=True)
         print(f"[{worker_id}] retry {url[:70]}: {exc}", flush=True)
