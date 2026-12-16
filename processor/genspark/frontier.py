@@ -210,7 +210,7 @@ def claim_item(job_id: str, worker_id: str) -> dict[str, Any] | None:
     db = queue.db()
     now = _now()
     now_s = _iso(now)
-    lease = _iso(now + timedelta(minutes=10))
+    lease = _iso(now + timedelta(minutes=3))
     return db.frontier.find_one_and_update(
         {
             "job": job_id,
@@ -333,6 +333,47 @@ def pending_or_leased(job_id: str) -> int:
     return queue.db().frontier.count_documents(
         {"job": job_id, "state": {"$in": ["pending", "leased"]}}
     )
+
+
+def release_dead_leases(job_id: str, max_age_seconds: int = 75) -> int:
+    """Return frontier items held by dead workers to pending immediately.
+
+    Cancelled GitHub runs leave leased items behind; without this, a new run
+    waits for the full lease before it can continue.
+    """
+    db = queue.db()
+    cutoff = _iso(_now() - timedelta(seconds=max_age_seconds))
+    alive: set[str] = set()
+    for w in db.workers.find({"lastSeen": {"$gt": cutoff}}, {"id": 1}):
+        wid = str(w.get("id") or "")
+        if wid:
+            alive.add(wid)
+    leased = list(
+        db.frontier.find(
+            {"job": job_id, "state": "leased"},
+            {"_id": 1, "owner": 1, "lease": 1},
+        )
+    )
+    released = 0
+    now_s = _iso()
+    for item in leased:
+        owner = str(item.get("owner") or "")
+        expired = str(item.get("lease") or "") < now_s
+        if expired or not owner or owner not in alive:
+            res = db.frontier.update_one(
+                {"_id": item["_id"], "state": "leased"},
+                {
+                    "$set": {
+                        "state": "pending",
+                        "owner": "",
+                        "lease": "",
+                        "not_before": now_s,
+                        "updatedAt": now_s,
+                    }
+                },
+            )
+            released += res.modified_count
+    return released
 
 
 def _journal_base(seed: str) -> str:
@@ -661,6 +702,10 @@ def run_frontier_bulk(job: dict[str, Any], worker_id: str, deadline: float) -> d
     if seeded:
         queue.patch(job_id, stage=f"Frontier seeded with {seeded} issue URLs", progress=5)
 
+    released = release_dead_leases(job_id)
+    if released:
+        print(f"[{worker_id}] released {released} dead leases", flush=True)
+
     # Mark enumeration intent on job
     queue.patch(job_id, stage="Frontier workers extracting…", progress=8)
 
@@ -898,6 +943,9 @@ def run_frontier_help(job: dict[str, Any], worker_id: str, deadline: float) -> d
     target = int(job.get("targetEmails") or 0)
     ensure_indexes()
     db = queue.db()
+    released = release_dead_leases(job_id)
+    if released:
+        print(f"[{worker_id}] helper released {released} dead leases", flush=True)
     try:
         lanes = max(1, min(6, int(os.environ.get("FRONTIER_LANES") or 3)))
     except Exception:
