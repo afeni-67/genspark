@@ -7,6 +7,7 @@ import {
   enqueueJournalIssues,
   enqueueShopifyStores,
   probeJournalUrl,
+  progressSnapshot,
   startEmailMatrix,
   startProcessors,
   refillCredits,
@@ -45,12 +46,35 @@ export const getWorkspace = createServerFn({ method: "GET" })
           log: [],
           githubConfigured: false,
           workers: [],
-          relay: { armed: false, repo: "", branch: "", tokenSet: false },
+          relay: {
+            armed: false,
+            repo: "",
+            branch: "",
+            tokenSet: false,
+            mongoSet: false,
+            anchorStart: "",
+            nextLaunchAt: "",
+            launches: [],
+            lastError: "",
+          },
         };
       }
       throw err;
     }
   });
+
+export const getWorkspaceProgress = createServerFn({ method: "GET" })
+  .validator((input: unknown) => {
+    if (input == null || input === undefined) return {};
+    return z
+      .object({
+        ownerId: z.string().max(64).optional(),
+        jobIds: z.array(z.string().max(90)).max(60).optional(),
+        types: z.array(z.string().max(40)).max(6).optional(),
+      })
+      .parse(input);
+  })
+  .handler(async ({ data }) => progressSnapshot(data));
 
 const enqueueSchema = z.object({
   type: z.enum(["email-extraction", "ai-agent", "shopify-extraction"]),

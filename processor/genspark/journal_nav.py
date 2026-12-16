@@ -27,7 +27,7 @@ def _groq_keys() -> list[str]:
 
 
 def _fetch_page(url: str) -> tuple[str, str]:
-    data, ctype = tough_get(url, timeout=45, retries=4)
+    data, ctype = tough_get(url, timeout=25, retries=3)
     text = data.decode("utf-8", "ignore") if data[:4] != b"%PDF" else ""
     return text, ctype
 
@@ -323,12 +323,75 @@ def map_journal(seed_url: str, max_steps: int = 6) -> dict[str, Any]:
     }
 
 
+def _local_alt_urls(url: str) -> list[str]:
+    """Cheap local alternates (view ↔ download) before asking Groq."""
+    alts: list[str] = []
+    m = re.search(r"(https?://[^/]+(?:/index\.php/[^/]+)?)/article/view/(\d+)/(\d+)", url)
+    if m:
+        alts.append(f"{m.group(1)}/article/download/{m.group(2)}/{m.group(3)}")
+    m = re.search(r"(https?://[^/]+(?:/index\.php/[^/]+)?)/article/download/(\d+)/(\d+)", url)
+    if m:
+        alts.append(f"{m.group(1)}/article/view/{m.group(2)}/{m.group(3)}")
+    m = re.search(r"(https?://[^/]+(?:/index\.php/[^/]+)?)/article/view/(\d+)/?$", url)
+    if m:
+        alts.append(f"{m.group(1)}/article/download/{m.group(2)}")
+    base = url.split("?")[0]
+    if base != url:
+        alts.append(base)
+    seen: set[str] = set()
+    out: list[str] = []
+    for u in alts:
+        if u and u != url and u not in seen:
+            seen.add(u)
+            out.append(u)
+    return out
+
+
+def groq_recover_links(url: str, error: str = "", kind: str = "pdf", limit: int = 10) -> list[str]:
+    """Spin up Groq when a page/PDF fails, to propose replacement URLs."""
+    out = _local_alt_urls(url)
+    prompt = (
+        "A journal extraction request failed. Find replacement URLs to try.\n"
+        f"URL: {url}\nKind: {kind}\nError: {error[:300]}\n"
+        "Reply with ONLY JSON: {\"urls\": [\"https://...\"]}.\n"
+        "Rules: same journal host is preferred. Use the site's real URL patterns "
+        "(OJS: /article/view/ID/GALLEY, /article/download/ID/GALLEY, /issue/view/ID; "
+        "WordPress: /issues/files/*.pdf). Suggest archive/issue pages if the PDF is gone. "
+        "Never invent unrelated hosts. Return at most 8 URLs."
+    )
+    out_text = _groq_chat(
+        [
+            {
+                "role": "system",
+                "content": "Journal URL repair assistant. JSON only. Never return the failed URL itself.",
+            },
+            {"role": "user", "content": prompt},
+        ]
+    )
+    m = re.search(r"\{[\s\S]*\}", out_text or "")
+    if not m:
+        m = re.search(r"\[[\s\S]*\]", out_text or "")
+    if m:
+        try:
+            parsed = json.loads(m.group(0))
+            rows = parsed.get("urls") if isinstance(parsed, dict) else parsed
+            for u in rows or []:
+                if isinstance(u, str) and u.startswith("http") and u != url and u not in out:
+                    out.append(u.strip())
+        except Exception:
+            pass
+    return out[:limit]
+
+
 def enrich_issue_pdfs(issue_url: str) -> list[str]:
     """Map a single issue page → paper/galley URLs via heuristics + Groq."""
     try:
         html, _ = _fetch_page(issue_url)
-    except Exception:
-        return []
+    except Exception as exc:  # noqa: BLE001
+        try:
+            return [u for u in groq_recover_links(issue_url, str(exc), kind="issue") if u.startswith("http")]
+        except Exception:
+            return []
     links = _link_digest(html, issue_url, limit=120)
     pdfs = [L["url"] for L in links if L["kind"] in ("pdf", "article")]
     # Groq refine if thin

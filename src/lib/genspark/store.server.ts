@@ -156,11 +156,11 @@ async function upsertWorker(worker: WorkerBeat) {
   await database.collection("workers").updateOne({ id: worker.id }, { $set: worker }, { upsert: true });
 }
 
-function slimJob(job: Job): Job {
+function slimJob(job: Job, hotCap = 120): Job {
   // Cap payload size so getWorkspace polling cannot OOM / abort Render.
   const emails = Array.isArray(job.emails) ? job.emails : [];
   const isHot = job.status === "running" || job.status === "queued";
-  const cap = isHot ? 120 : 40;
+  const cap = isHot ? hotCap : 30;
   return {
     ...job,
     emails: emails.slice(0, cap),
@@ -169,27 +169,56 @@ function slimJob(job: Job): Job {
   };
 }
 
-async function readJobs(ownerId?: string): Promise<Job[]> {
+async function readJobs(
+  ownerId?: string,
+  opts?: { jobIds?: string[]; types?: string[]; hotCap?: number; limit?: number },
+): Promise<Job[]> {
   const database = await db();
+  const hotCap = opts?.hotCap ?? 120;
+  const limit = opts?.limit ?? 80;
+  const jobIds = opts?.jobIds?.length ? opts.jobIds : undefined;
+  const types = opts?.types?.length ? opts.types : undefined;
   if (!database) {
     let rows = [...mem().jobs];
     if (ownerId) rows = rows.filter((j) => !j.ownerId || j.ownerId === ownerId);
+    if (jobIds) rows = rows.filter((j) => jobIds.includes(j.id));
+    if (types) rows = rows.filter((j) => types.includes(j.type));
     return rows
       .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))
-      .slice(0, 80)
-      .map(slimJob);
+      .slice(0, limit)
+      .map((j) => slimJob(j, hotCap));
   }
-  const filter = ownerId ? { ownerId } : {};
+  const filter: Record<string, unknown> = ownerId ? { ownerId } : {};
+  if (jobIds) filter.id = { $in: jobIds };
+  if (types) filter.type = { $in: types };
   const rows = await database
     .collection<Job & { _id?: unknown }>("jobs")
     .find(filter, {
-      // Avoid shipping multi-MB resultText blobs on every 1–3s poll
+      // Avoid shipping multi-MB resultText blobs on every poll
       projection: { resultText: 0 },
     })
     .sort({ createdAt: -1 })
-    .limit(80)
+    .limit(limit)
     .toArray();
-  return rows.map((row) => slimJob(withoutMongoId({ ...row, resultText: "" })));
+  return rows.map((row) => slimJob(withoutMongoId({ ...row, resultText: "" }), hotCap));
+}
+
+/** Lightweight job list for 0.5s live progress polling. */
+export async function progressSnapshot(input: {
+  ownerId?: string;
+  jobIds?: string[];
+  types?: string[];
+}): Promise<Job[]> {
+  try {
+    return await readJobs(input.ownerId, {
+      jobIds: input.jobIds,
+      types: input.types,
+      hotCap: 200,
+      limit: 60,
+    });
+  } catch {
+    return [];
+  }
 }
 
 async function writeJob(job: Job) {

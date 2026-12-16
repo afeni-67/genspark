@@ -406,7 +406,7 @@ def run_loop(max_runtime_seconds: int = 5 * 3600 + 45 * 60, idle_sleep: float | 
     is_matrix = bool(os.environ.get("MATRIX_INDEX"))
     # The single harness polls twice a second for near-instant pickup, like AI
     # Studio. Matrix workers poll slower to keep MongoDB writes reasonable.
-    poll_sleep = idle_sleep if idle_sleep is not None else (2.0 if is_matrix else 0.5)
+    poll_sleep = idle_sleep if idle_sleep is not None else (1.0 if is_matrix else 0.5)
     # Exactly one harness may run. Matrix workers are not counted here.
     if not is_matrix:
         try:
@@ -432,6 +432,18 @@ def run_loop(max_runtime_seconds: int = 5 * 3600 + 45 * 60, idle_sleep: float | 
                 queue.reclaim_stale()
             job = queue.claim_next(wid, job_types=job_types)
             if not job:
+                # All matrix workers help drain a running bulk job's frontier.
+                if is_matrix and (not job_types or "email-extraction" in job_types):
+                    helper = queue.find_helpable_bulk()
+                    if helper:
+                        from genspark.frontier import run_frontier_help
+
+                        print(
+                            f"[{wid}] joining bulk job {helper.get('id')} as helper",
+                            flush=True,
+                        )
+                        queue.beat(wid, "busy", claimed, helper.get("id") or "")
+                        run_frontier_help(helper, wid, time.time() + 5 * 3600 + 30 * 60)
                 queue.beat(wid, "idle", claimed)
                 time.sleep(poll_sleep)
                 continue

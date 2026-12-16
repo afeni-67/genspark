@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import hashlib
 import io
+import os
 import re
 import time
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import urljoin, urlparse
@@ -133,8 +135,8 @@ def pdf_text_window(data: bytes) -> str:
 
 
 def fetch_pdf(url: str, *, slow: bool = False) -> tuple[bytes, str]:
-    timeout = 90.0 if slow else 35.0
-    retries = 5 if slow else 3
+    timeout = 45.0 if slow else 25.0
+    retries = 3 if slow else 2
     data, ctype = tough_get(url, timeout=timeout, retries=retries)
     if data[:4] != b"%PDF" and "pdf" not in (ctype or "").lower():
         # HTML wrapper — dig for download / bitstream
@@ -147,7 +149,7 @@ def fetch_pdf(url: str, *, slow: bool = False) -> tuple[bytes, str]:
         ):
             m = re.search(pat, wrap, re.I)
             if m:
-                data, ctype = tough_get(urljoin(url, m.group(1)), timeout=90.0, retries=5)
+                data, ctype = tough_get(urljoin(url, m.group(1)), timeout=35.0, retries=3)
                 if data[:4] == b"%PDF":
                     break
     if data[:4] != b"%PDF":
@@ -163,6 +165,7 @@ def enqueue_urls(
     *,
     kind: str = "issue",
     rank_base: int = 0,
+    recovered: bool = False,
 ) -> int:
     ensure_indexes()
     db = queue.db()
@@ -185,6 +188,8 @@ def enqueue_urls(
             "owner": "",
             "updatedAt": _iso(),
         }
+        if recovered:
+            doc["recovered"] = True
         try:
             db.frontier.insert_one(doc)
             n += 1
@@ -447,18 +452,19 @@ def expand_issue_to_pdfs(issue_url: str) -> list[str]:
             pdfs.append(abs_u)
         elif re.search(r"/article/view/\d+$", low):
             pdfs.append(abs_u)
-    # rewrite view/A/G → download/A/G
+    # Rewrite view/A/G → download/A/G. Use only download when we can rewrite:
+    # the old code queued both, doubling the frontier and PDF work.
     out: list[str] = []
     seen: set[str] = set()
     for u in pdfs:
-        m = re.search(r"(https?://[^/]+)/article/view/(\d+)/(\d+)", u)
-        candidates = [u]
+        m = re.search(r"(https?://[^/]+(?:/index\.php/[^/]+)?)/article/view/(\d+)/(\d+)", u)
         if m:
-            candidates.insert(0, f"{m.group(1)}/article/download/{m.group(2)}/{m.group(3)}")
-        for c in candidates:
-            if c not in seen:
-                seen.add(c)
-                out.append(c)
+            c = f"{m.group(1)}/article/download/{m.group(2)}/{m.group(3)}"
+        else:
+            c = u
+        if c not in seen:
+            seen.add(c)
+            out.append(c)
     if not out:
         # Heuristics found nothing (unusual journal platform) — let Groq map it.
         try:
@@ -468,6 +474,41 @@ def expand_issue_to_pdfs(issue_url: str) -> list[str]:
         except Exception:
             out = []
     return out[:80]
+
+
+def _groq_fix_budget(job_id: str, limit: int = 30) -> bool:
+    """Allow a limited number of Groq recovery calls per job."""
+    try:
+        res = queue.db().jobs.find_one_and_update(
+            {
+                "id": job_id,
+                "$or": [{"groqFixes": {"$exists": False}}, {"groqFixes": {"$lt": limit}}],
+            },
+            {"$inc": {"groqFixes": 1}},
+            return_document=ReturnDocument.AFTER,
+        )
+        return res is not None
+    except Exception:
+        return False
+
+
+def _recover_urls(job_id: str, url: str, err: str, kind: str, *, rank: int = 0) -> int:
+    """Ask Groq for replacement URLs when a journal page/PDF fails."""
+    if not _groq_fix_budget(job_id):
+        return 0
+    try:
+        from genspark.journal_nav import groq_recover_links
+
+        alts = groq_recover_links(url, err, kind=kind)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[groq-fix] failed for {url[:70]}: {exc}", flush=True)
+        return 0
+    alts = [u for u in alts if u and u != url]
+    if not alts:
+        return 0
+    n = enqueue_urls(job_id, alts, kind=kind, rank_base=rank, recovered=True)
+    print(f"[groq-fix] {kind} {url[:60]} → +{n} URLs ({err[:70]})", flush=True)
+    return n
 
 
 def process_item(job_id: str, item: dict[str, Any], worker_id: str) -> int:
@@ -480,7 +521,23 @@ def process_item(job_id: str, item: dict[str, Any], worker_id: str) -> int:
 
     try:
         if kind in ("issue", "article"):
-            pdfs = expand_issue_to_pdfs(url)
+            pdfs: list[str] = []
+            try:
+                pdfs = expand_issue_to_pdfs(url)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[{worker_id}] expand error {url[:70]}: {exc}", flush=True)
+            if not pdfs and not item.get("recovered"):
+                # Groq fix when the issue page is blocked, broken, or has no PDF links.
+                added = _recover_urls(
+                    job_id,
+                    url,
+                    "no PDF links found on this issue page",
+                    "issue",
+                    rank=int(item.get("rank") or 0) * 100,
+                )
+                if added:
+                    mark_done(job_id, key)
+                    return 0
             if not pdfs and kind == "issue":
                 # try treat as pdf directly
                 pdfs = [url]
@@ -538,6 +595,13 @@ def process_item(job_id: str, item: dict[str, Any], worker_id: str) -> int:
         return new_n
     except Exception as exc:  # noqa: BLE001
         msg = str(exc).lower()
+        # Journal error → spin up Groq for a replacement URL (one hop only).
+        if not item.get("recovered") and attempts <= 2:
+            added = _recover_urls(job_id, url, str(exc), "pdf", rank=int(item.get("rank") or 0))
+            if added:
+                mark_done(job_id, key)
+                print(f"[{worker_id}] groq-recover {url[:70]}: {exc}", flush=True)
+                return 0
         if "not_pdf" in msg or "too_large" in msg:
             mark_skip(job_id, key, msg[:80])
             return 0
@@ -583,15 +647,17 @@ def run_frontier_bulk(job: dict[str, Any], worker_id: str, deadline: float) -> d
     # Mark enumeration intent on job
     queue.patch(job_id, stage="Frontier workers extracting…", progress=8)
 
+    last_emails_n = -1
+    last_emails_at = 0.0
     idle_rounds = 0
     while time.time() < deadline:
         uniq = unique_count(job_id)
         if target > 0 and uniq >= target:
+            _try_finish_bulk(job_id, worker_id, target)
             hits = list_emails(job_id, limit=target)
             summary = (
                 f"Done — {len(hits)} unique emails (hit target {target}) via frontier."
             )
-            queue.complete(job_id, stage=summary[:240], emails=hits[:target], progress=100)
             return {"summary": summary, "count": len(hits)}
 
         item = claim_item(job_id, worker_id)
@@ -600,13 +666,15 @@ def run_frontier_bulk(job: dict[str, Any], worker_id: str, deadline: float) -> d
             process_item(job_id, item, worker_id)
             uniq = unique_count(job_id)
             pct = min(95, 5 + int(90 * uniq / max(target or 1, 1))) if target else min(95, 10 + uniq // 5)
-            # throttle full email list
             patch: dict[str, Any] = {
                 "stage": f"Frontier… {uniq}" + (f"/{target}" if target else "") + " unique emails",
                 "progress": pct,
             }
-            if uniq % 5 == 0:
-                patch["emails"] = list_emails(job_id, limit=200)
+            now_t = time.time()
+            if uniq != last_emails_n and (now_t - last_emails_at >= 0.8 or uniq - last_emails_n >= 5):
+                patch["emails"] = list_emails(job_id, limit=300)
+                last_emails_n = uniq
+                last_emails_at = now_t
             queue.patch(job_id, **patch)
             continue
 
@@ -685,6 +753,171 @@ def run_frontier_bulk(job: dict[str, Any], worker_id: str, deadline: float) -> d
         stage=f"Lease ended with {uniq}" + (f"/{target}" if target else "") + " emails — continuing on next worker",
         progress=min(95, 5 + int(90 * uniq / max(target or 1, 1))) if target else 50,
         claimedBy="",
+        finisher="",
         emails=hits,
     )
     return {"summary": "redispatch", "count": uniq}
+
+
+def _owner_alive(job: dict[str, Any], max_age_seconds: int = 90) -> bool:
+    claimed = (job.get("claimedBy") or "").strip()
+    if not claimed:
+        return False
+    try:
+        w = queue.db().workers.find_one({"id": claimed}, {"lastSeen": 1}) or {}
+        seen = str(w.get("lastSeen") or "")
+        if not seen:
+            return False
+        dt = datetime.fromisoformat(seen.replace("Z", "+00:00"))
+        return (_now() - dt).total_seconds() < max_age_seconds
+    except Exception:
+        return False
+
+
+def _try_finish_bulk(job_id: str, worker_id: str, target: int) -> None:
+    """One worker completes the job; may also expand with Groq if still under target."""
+    db = queue.db()
+    stale_cutoff = _iso(_now() - timedelta(minutes=2))
+    claimed = db.jobs.find_one_and_update(
+        {
+            "id": job_id,
+            "status": "running",
+            "$or": [
+                {"finisher": {"$exists": False}},
+                {"finisher": ""},
+                {"finisherAt": {"$lt": stale_cutoff}},
+            ],
+        },
+        {"$set": {"finisher": worker_id, "finisherAt": _iso(), "updatedAt": _iso()}},
+        return_document=ReturnDocument.AFTER,
+    )
+    if not claimed:
+        return
+    try:
+        uniq = unique_count(job_id)
+        if target > 0 and uniq >= target:
+            hits = list_emails(job_id, limit=target)
+            summary = f"Done — {len(hits)} unique emails (hit target {target}) via frontier."
+            queue.complete(job_id, stage=summary[:240], emails=hits[:target], progress=100)
+            return
+        if pending_or_leased(job_id) > 0:
+            db.jobs.update_one({"id": job_id}, {"$set": {"finisher": "", "finisherAt": "", "updatedAt": _iso()}})
+            return
+        job = db.jobs.find_one({"id": job_id}, {"sourceUrl": 1, "sourceText": 1}) or {}
+        seed = (job.get("sourceUrl") or "").strip()
+        added = 0
+        if seed:
+            try:
+                more = discover_issues_from_seed(seed, max_pages=40)
+                added = enqueue_urls(job_id, more, kind="issue", rank_base=30_000)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[{worker_id}] re-enumerate failed: {exc}", flush=True)
+        if added:
+            db.jobs.update_one({"id": job_id}, {"$set": {"finisher": "", "finisherAt": "", "updatedAt": _iso()}})
+            queue.patch(job_id, stage=f"Re-enumerated +{added} issue URLs", progress=15)
+            return
+        if seed:
+            try:
+                from genspark.journal_nav import map_journal
+
+                mapped = map_journal(seed, max_steps=6)
+                nav_page = [
+                    u
+                    for u in list(mapped.get("issue_urls") or [])
+                    + list(mapped.get("article_urls") or [])
+                    if isinstance(u, str)
+                ]
+                nav_pdf = [u for u in (mapped.get("pdf_urls") or []) if isinstance(u, str)]
+                added = enqueue_urls(job_id, nav_page, kind="issue", rank_base=40_000)
+                added += enqueue_urls(job_id, nav_pdf, kind="pdf", rank_base=40_000)
+                if added:
+                    db.jobs.update_one({"id": job_id}, {"$set": {"finisher": "", "finisherAt": "", "updatedAt": _iso()}})
+                    queue.patch(job_id, stage=f"Groq navigator +{added} URLs · {uniq} emails", progress=15)
+                    return
+            except Exception as exc:  # noqa: BLE001
+                print(f"[{worker_id}] groq navigation failed: {exc}", flush=True)
+        hits = list_emails(job_id, limit=max(target or 5000, 5000))
+        summary = (
+            f"Done — {len(hits)} unique emails"
+            + (f" (target was {target}; archive exhausted)" if target else "")
+            + " via frontier."
+        )
+        queue.complete(job_id, stage=summary[:240], emails=hits, progress=100)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[{worker_id}] finish failed: {exc}", flush=True)
+        db.jobs.update_one({"id": job_id}, {"$set": {"finisher": "", "finisherAt": "", "updatedAt": _iso()}})
+
+
+def run_frontier_help(job: dict[str, Any], worker_id: str, deadline: float) -> dict[str, Any]:
+    """Extra matrix workers join a running bulk job and drain its frontier.
+
+    Each matrix worker runs several parallel lanes (FRONTIER_LANES, default 3)
+    so a single slow PDF cannot block the worker and 15 workers give ~45
+    concurrent fetches.
+    """
+    job_id = job.get("id") or ""
+    if not job_id:
+        return {"summary": "no job", "count": 0}
+    target = int(job.get("targetEmails") or 0)
+    ensure_indexes()
+    db = queue.db()
+    try:
+        lanes = max(1, min(6, int(os.environ.get("FRONTIER_LANES") or 3)))
+    except Exception:
+        lanes = 3
+
+    def _lane() -> int:
+        processed = 0
+        last_emails_n = -1
+        last_emails_at = 0.0
+        while time.time() < deadline:
+            cur = db.jobs.find_one({"id": job_id}, {"status": 1}) or {}
+            if cur.get("status") != "running":
+                break
+            uniq = unique_count(job_id)
+            if target > 0 and uniq >= target:
+                break
+            item = claim_item(job_id, worker_id)
+            if not item:
+                break
+            process_item(job_id, item, worker_id)
+            processed += 1
+            uniq = unique_count(job_id)
+            pct = (
+                min(95, 5 + int(90 * uniq / max(target or 1, 1)))
+                if target
+                else min(95, 10 + uniq // 5)
+            )
+            patch: dict[str, Any] = {
+                "stage": f"Frontier… {uniq}" + (f"/{target}" if target else "") + " unique emails",
+                "progress": pct,
+            }
+            now_t = time.time()
+            if uniq != last_emails_n and (now_t - last_emails_at >= 0.8 or uniq - last_emails_n >= 5):
+                patch["emails"] = list_emails(job_id, limit=300)
+                last_emails_n = uniq
+                last_emails_at = now_t
+            queue.patch(job_id, **patch)
+            if target > 0 and uniq >= target:
+                _try_finish_bulk(job_id, worker_id, target)
+                break
+        return processed
+
+    total = 0
+    with ThreadPoolExecutor(max_workers=lanes) as pool:
+        futs = [pool.submit(_lane) for _ in range(lanes)]
+        for fut in futs:
+            try:
+                total += int(fut.result() or 0)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[{worker_id}] helper lane failed: {exc}", flush=True)
+
+    try:
+        cur = db.jobs.find_one({"id": job_id}, {"status": 1, "claimedBy": 1}) or {}
+        if cur.get("status") == "running" and pending_or_leased(job_id) == 0:
+            uniq = unique_count(job_id)
+            if (target > 0 and uniq >= target) or not _owner_alive(cur):
+                _try_finish_bulk(job_id, worker_id, target)
+    except Exception:
+        pass
+    return {"summary": f"helper processed {total} items", "count": unique_count(job_id)}

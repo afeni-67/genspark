@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import random
+import threading
 import time
 from typing import Optional
 from urllib.parse import urlparse
@@ -83,7 +84,20 @@ def _headers(url: str, ua: str) -> dict[str, str]:
     }
 
 
+_local = threading.local()
+
+
+def _plain_session() -> requests.Session:
+    """Reuse one plain requests session per thread (fast path, no scraper)."""
+    sess = getattr(_local, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        _local.session = sess
+    return sess
+
+
 def _make_session(ua: str):
+    """Cloudscraper session for pages that actually hit a bot wall."""
     try:
         import cloudscraper  # type: ignore
 
@@ -115,12 +129,19 @@ def tough_get(
     # Institutional repos (RAEI → rua.ua.es bitstreams) need longer timeouts
     low = (url or "").lower()
     if any(x in low for x in ("rua.ua.es", "bitstream", "/download", "article/view/", "article/download/")):
-        timeout = max(timeout, 75.0)
-        retries = max(retries, 6)
+        timeout = max(timeout, 40.0)
+        retries = max(retries, 2)
 
+    saw_challenge = False
     for attempt in range(retries):
         ua = CHROME_UAS[attempt % len(CHROME_UAS)]
-        sess = session or _make_session(ua)
+        if session is not None:
+            sess = session
+        elif saw_challenge:
+            sess = _make_session(ua)
+        else:
+            sess = _plain_session()
+            sess.headers["User-Agent"] = ua
         # refresh UA each attempt when using shared session
         try:
             hdrs = _headers(url, ua)
@@ -139,7 +160,8 @@ def tough_get(
                 time.sleep(0.8 + attempt * 1.1 + random.random())
                 continue
             if challenged and attempt < retries - 1:
-                time.sleep(1.2 + attempt * 1.4 + random.random())
+                saw_challenge = True
+                time.sleep(0.8 + attempt * 1.1 + random.random() * 0.5)
                 # new session next attempt
                 session = None
                 continue

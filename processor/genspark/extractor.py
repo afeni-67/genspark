@@ -192,7 +192,7 @@ def _is_challenge(data, ctype: str = "") -> bool:
 def _fetch(url: str) -> tuple[bytes, str]:
     """Browser-like GET resilient to bot interstitials."""
     from genspark.tough_fetch import tough_get, is_challenge
-    data, ctype = tough_get(url, timeout=32, retries=4)
+    data, ctype = tough_get(url, timeout=25, retries=3)
     return data, ctype
 
 
@@ -452,13 +452,15 @@ def extract_source(text: str = "", url: str = "", mode: str = "emails-only") -> 
             article_urls = list(dict.fromkeys(article_urls))
             pdfs.extend(galley_pdfs)
 
-            # Resolve each article landing → PDF galley + citation_pdf_url
-            for aid in article_ids[:100]:
+            # Resolve article landing pages in parallel (was serial → very slow).
+            def _resolve_article(aid: str) -> tuple[list[str], list[str], list[tuple[str, str]], list[str]]:
+                found_pdfs: list[str] = []
+                found_pages: list[str] = []
+                found_blobs: list[tuple[str, str]] = []
                 candidates = [
                     urljoin(url, f"../article/view/{aid}"),
                     urljoin(url, f"/article/view/{aid}"),
                 ]
-                # recover absolute with journal path prefix
                 try:
                     base = f"{urlparse(url).scheme}://{host}"
                     prefix_m = re.search(r"(https?://[^/]+(?:/index\.php/[^/]+)?/)", url)
@@ -477,13 +479,12 @@ def extract_source(text: str = "", url: str = "", mode: str = "emails-only") -> 
                     except Exception:
                         continue
                     if adata[:4] == b"%PDF":
-                        pdfs.append(cand)
+                        found_pdfs.append(cand)
                         art_url = cand
                         break
                     ahtml = adata.decode("utf-8", "ignore")
                     if _is_challenge(ahtml):
                         continue
-                    # success if page has galley or title
                     if re.search(r"/article/view/\d+/\d+|citation_pdf_url|application/pdf", ahtml, re.I):
                         art_url = cand
                         break
@@ -491,60 +492,77 @@ def extract_source(text: str = "", url: str = "", mode: str = "emails-only") -> 
                         art_url = cand
                         break
                 if not art_url:
-                    continue
+                    return found_pdfs, found_pages, found_blobs, []
 
-                pages.append(art_url)
+                found_pages.append(art_url)
                 if not ahtml:
                     try:
                         adata, _ = _fetch(art_url)
                         if adata[:4] == b"%PDF":
-                            pdfs.append(art_url)
-                            continue
+                            found_pdfs.append(art_url)
+                            return found_pdfs, found_pages, found_blobs, []
                         ahtml = adata.decode("utf-8", "ignore")
                     except Exception:
-                        continue
+                        return found_pdfs, found_pages, found_blobs, []
 
-                # meta citation_pdf_url
                 meta = re.search(r'citation_pdf_url"\s+content="([^"]+)"', ahtml, re.I)
                 if meta:
-                    pdfs.append(urljoin(art_url, meta.group(1)))
-
-                # galley links on article page: view/id/galley or download
+                    found_pdfs.append(urljoin(art_url, meta.group(1)))
                 for gm in re.finditer(r'href=["\']([^"\']*article/view/\d+/\d+[^"\']*)["\']', ahtml, re.I):
-                    pdfs.append(urljoin(art_url, gm.group(1).replace("&amp;", "&")))
+                    found_pdfs.append(urljoin(art_url, gm.group(1).replace("&amp;", "&")))
                 for dm in re.finditer(r'href=["\']([^"\']*article/download/\d+[^"\']*)["\']', ahtml, re.I):
-                    pdfs.append(urljoin(art_url, dm.group(1).replace("&amp;", "&")))
+                    found_pdfs.append(urljoin(art_url, dm.group(1).replace("&amp;", "&")))
                 for pm in re.finditer(r'href=["\']([^"\']+\.pdf[^"\']*)["\']', ahtml, re.I):
                     href = urljoin(art_url, pm.group(1))
                     if re.search(r"copyright|template|form|guide", href, re.I):
                         continue
-                    pdfs.append(href)
+                    found_pdfs.append(href)
+                found_blobs.append((art_url, BeautifulSoup(ahtml, "html.parser").get_text(" ", strip=True)[:25000]))
+                return found_pdfs, found_pages, found_blobs, [art_url]
 
-                # HTML fallback emails from article page (corresponding author blocks)
-                blobs.append((art_url, BeautifulSoup(ahtml, "html.parser").get_text(" ", strip=True)[:25000]))
-
-            # Generic non-OJS article URLs
-            for art_url in article_urls[:80]:
-                if re.search(r"/article/view/\d+", art_url):
-                    continue
+            def _resolve_generic(art_url: str) -> tuple[list[str], list[str], list[tuple[str, str]]]:
+                found_pdfs: list[str] = []
+                found_pages: list[str] = []
+                found_blobs: list[tuple[str, str]] = []
                 try:
                     adata, _ = _fetch(art_url)
                 except Exception:
-                    continue
+                    return found_pdfs, found_pages, found_blobs
                 if adata[:4] == b"%PDF":
-                    pdfs.append(art_url)
-                    continue
+                    found_pdfs.append(art_url)
+                    return found_pdfs, found_pages, found_blobs
                 ahtml = adata.decode("utf-8", "ignore")
-                pages.append(art_url)
+                found_pages.append(art_url)
                 meta = re.search(r'citation_pdf_url"\s+content="([^"]+)"', ahtml, re.I)
                 if meta:
-                    pdfs.append(urljoin(art_url, meta.group(1)))
+                    found_pdfs.append(urljoin(art_url, meta.group(1)))
                 for pm in re.finditer(r'href=["\']([^"\']+\.pdf[^"\']*)["\']', ahtml, re.I):
                     href = urljoin(art_url, pm.group(1))
                     if re.search(r"copyright|template|form|guide", href, re.I):
                         continue
-                    pdfs.append(href)
-                blobs.append((art_url, BeautifulSoup(ahtml, "html.parser").get_text(" ", strip=True)[:20000]))
+                    found_pdfs.append(href)
+                found_blobs.append((art_url, BeautifulSoup(ahtml, "html.parser").get_text(" ", strip=True)[:20000]))
+                return found_pdfs, found_pages, found_blobs
+
+            generic_urls = [u for u in article_urls[:80] if not re.search(r"/article/view/\d+", u)]
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                futs = [pool.submit(_resolve_article, aid) for aid in article_ids[:100]]
+                futs += [pool.submit(_resolve_generic, u) for u in generic_urls]
+                for fut in as_completed(futs):
+                    try:
+                        res = fut.result()
+                    except Exception:
+                        continue
+                    if len(res) == 4:
+                        fpdfs, fpages, fblobs, _ = res
+                        pdfs.extend(fpdfs)
+                        pages.extend(fpages)
+                        blobs.extend(fblobs)
+                    else:
+                        fpdfs, fpages, fblobs = res
+                        pdfs.extend(fpdfs)
+                        pages.extend(fpages)
+                        blobs.extend(fblobs)
 
             pdfs = [
                 p
@@ -569,7 +587,7 @@ def extract_source(text: str = "", url: str = "", mode: str = "emails-only") -> 
                     pdata, ctype = b"", ""
                     for cand in candidates:
                         try:
-                            pdata, ctype = tough_get(cand, timeout=75, retries=6)
+                            pdata, ctype = tough_get(cand, timeout=30, retries=3)
                             if pdata[:4] == b"%PDF" or "pdf" in (ctype or "").lower():
                                 break
                             # HTML wrapper — dig for bitstream / citation pdf
@@ -582,7 +600,7 @@ def extract_source(text: str = "", url: str = "", mode: str = "emails-only") -> 
                             ):
                                 mm = re.search(pat, wrap, re.I)
                                 if mm:
-                                    pdata, ctype = tough_get(urljoin(cand, mm.group(1)), timeout=90, retries=6)
+                                    pdata, ctype = tough_get(urljoin(cand, mm.group(1)), timeout=35, retries=3)
                                     if pdata[:4] == b"%PDF":
                                         break
                             if pdata[:4] == b"%PDF":

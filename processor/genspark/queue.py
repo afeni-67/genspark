@@ -259,6 +259,36 @@ def maybe_fire_scheduled() -> None:
     print(f"dispatched overlap processor {slot}; next window {iso(following)}", flush=True)
 
 
+def find_helpable_bulk(max_age_minutes: int = 20) -> dict[str, Any] | None:
+    """Return a running bulk job whose frontier still has pending items.
+
+    Matrix workers call this when they have no queued job to claim, so all 15
+    workers drain the same bulk frontier instead of only the worker that
+    claimed the job.
+    """
+    database = db()
+    cutoff = iso(now() - timedelta(minutes=max_age_minutes))
+    try:
+        candidates = database.jobs.find(
+            {
+                "type": "email-extraction",
+                "status": "running",
+                "targetEmails": {"$gt": 0},
+                "updatedAt": {"$gte": cutoff},
+            },
+            {"emails": 0, "pdfs": 0, "resultText": 0},
+        ).sort("updatedAt", -1).limit(4)
+        for job in candidates:
+            jid = job.get("id") or ""
+            if not jid:
+                continue
+            if database.frontier.count_documents({"job": jid, "state": "pending"}, limit=1):
+                return job
+    except Exception:
+        return None
+    return None
+
+
 def bulk_email_count(bulk_id: str) -> int:
     """Unique emails already collected for a bulk run."""
     if not bulk_id:

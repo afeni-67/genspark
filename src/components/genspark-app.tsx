@@ -31,6 +31,7 @@ import {
   cancelWorkspaceJob,
   enqueueWorkspaceJob,
   getWorkspace,
+  getWorkspaceProgress,
   probeJournal,
   refillWorkspaceCredits,
   startJournalExtraction,
@@ -205,9 +206,15 @@ export function GensparkApp({ initialView = "home", initialJobId }: { initialVie
     return () => window.removeEventListener("popstate", onPop);
   }, []);
 
+  const hasLiveJob = Boolean(
+    state?.jobs?.some((j) => j.status === "running" || j.status === "queued"),
+  );
   useEffect(() => {
     let stop = false;
+    let inFlight = false;
     const pull = async () => {
+      if (inFlight) return;
+      inFlight = true;
       try {
         const next = await getWorkspace({ data: { ownerId: authUser?.id } });
         if (!stop) {
@@ -216,15 +223,18 @@ export function GensparkApp({ initialView = "home", initialJobId }: { initialVie
         }
       } catch (err) {
         if (!stop) setError(err instanceof Error ? err.message : "The workspace could not be read.");
+      } finally {
+        inFlight = false;
       }
     };
     void pull();
-    const id = window.setInterval(() => void pull(), 2000);
+    // 0.5s live progress while a job is active; calm 2.5s when idle.
+    const id = window.setInterval(() => void pull(), hasLiveJob ? 500 : 2500);
     return () => {
       stop = true;
       window.clearInterval(id);
     };
-  }, [authUser?.id]);
+  }, [authUser?.id, hasLiveJob]);
 
   useEffect(() => {
     scroller.current?.scrollTo({ top: scroller.current.scrollHeight, behavior: "smooth" });
@@ -2084,7 +2094,7 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
       }
     };
     void tick();
-    const id = window.setInterval(() => void tick(), 1200);
+    const id = window.setInterval(() => void tick(), 500);
     return () => {
       stop = true;
       window.clearInterval(id);
@@ -2375,9 +2385,8 @@ function ShopifyExtractPage({
     let stop = false;
     const tick = async () => {
       try {
-        const snap = await getWorkspace({ data: { ownerId } });
+        const jobs = await getWorkspaceProgress({ data: { ownerId, jobIds: activeJobIds } });
         if (stop) return;
-        const jobs = (snap.jobs || []).filter((j) => activeJobIds.includes(j.id));
         const merged = new Map<string, EmailHit>();
         for (const job of jobs) {
           for (const hit of job.emails || []) {
@@ -2393,7 +2402,7 @@ function ShopifyExtractPage({
       }
     };
     void tick();
-    const id = window.setInterval(() => void tick(), 2000);
+    const id = window.setInterval(() => void tick(), 500);
     return () => {
       stop = true;
       window.clearInterval(id);
@@ -2680,11 +2689,10 @@ function EmailHistoryPanel({
     let stop = false;
     const tick = async () => {
       try {
-        const snap = await getWorkspace({ data: { ownerId } });
+        const list = await getWorkspaceProgress({
+          data: { ownerId, types: ["email-extraction", "shopify-extraction"] },
+        });
         if (stop) return;
-        const list = (snap.jobs || []).filter(
-          (j) => j.type === "email-extraction" || j.type === "shopify-extraction",
-        );
         setJobs(groupExtractionJobs(list));
         setError("");
       } catch (err) {
@@ -2695,7 +2703,7 @@ function EmailHistoryPanel({
       }
     };
     void tick();
-    const id = window.setInterval(() => void tick(), 3000);
+    const id = window.setInterval(() => void tick(), 500);
     return () => {
       stop = true;
       window.clearInterval(id);
@@ -2722,7 +2730,7 @@ function EmailHistoryPanel({
         <div className="flex items-center justify-between border-b border-line px-4 py-3">
           <div>
             <h2 className="text-base font-semibold">Email extraction history</h2>
-            <p className="text-[11px] text-muted">Grouped by job · live 1.5s · bulk over issues</p>
+            <p className="text-[11px] text-muted">Grouped by job · live 0.5s · bulk over issues</p>
           </div>
           <button type="button" onClick={onClose} className="rounded-full border border-line px-3 py-1 text-sm">
             Close
@@ -2887,7 +2895,12 @@ type ExtractSession = {
 
 function saveExtractSession(jobId: string, session: ExtractSession) {
   try {
-    localStorage.setItem(`genspark-extract:${jobId}`, JSON.stringify(session));
+    try {
+      localStorage.setItem(`genspark-extract:${jobId}`, JSON.stringify(session));
+    } catch {
+      // Probe trees can exceed the quota; keep the job link and re-probe on refresh.
+      localStorage.setItem(`genspark-extract:${jobId}`, JSON.stringify({ ...session, probe: null }));
+    }
     const idxRaw = localStorage.getItem("genspark-extract-index");
     const idx: string[] = idxRaw ? JSON.parse(idxRaw) : [];
     const next = [jobId, ...idx.filter((id) => id !== jobId)].slice(0, 40);
@@ -2936,51 +2949,75 @@ function JournalExtractPage({
   const knownEmailsRef = useRef<EmailHit[]>([]);
   const revealTimerRef = useRef<number | null>(null);
 
-  // Restore session from URL job id (refresh-safe)
+  // Restore session from URL job id (refresh-safe, also shows live emails after refresh)
   useEffect(() => {
+    setSessionJobId(initialJobId);
     if (!initialJobId) return;
-    const session = loadExtractSession(initialJobId);
-    if (session) {
-      if (session.probe) setProbe(session.probe);
-      if (session.url) setUrl(session.url);
-      if (session.targetEmails) setTargetEmails(session.targetEmails);
-      if (session.mode) setMode(session.mode);
-      if (session.jobIds?.length) setActiveJobIds(session.jobIds);
-      setSessionJobId(initialJobId);
-      setNote("Restored session from URL — polling job progress…");
-    } else {
-      setActiveJobIds([initialJobId]);
-      setSessionJobId(initialJobId);
-      setNote("Resumed job from URL — loading emails…");
-    }
-    // Pull latest job payload
+    // Always keep this job active so polling and streaming resume after refresh.
+    setActiveJobIds((prev) => (prev.includes(initialJobId) ? prev : [initialJobId]));
+    let cancelled = false;
     void (async () => {
       try {
-        const snap = await getWorkspace({ data: { ownerId } });
-        const job = (snap.jobs || []).find((j) => j.id === initialJobId);
+        const session = loadExtractSession(initialJobId);
+        if (session) {
+          if (session.url) setUrl(session.url);
+          if (session.targetEmails) setTargetEmails(session.targetEmails);
+          if (session.mode) setMode(session.mode);
+          if (session.probe) setProbe(session.probe);
+          if (session.jobIds?.length) {
+            setActiveJobIds((prev) => Array.from(new Set([...session.jobIds!, ...prev])));
+          }
+        }
+        const jobs = await getWorkspaceProgress({ data: { ownerId, jobIds: [initialJobId] } });
+        if (cancelled) return;
+        const job = jobs[0];
         if (!job) return;
         const emails = (job.emails || []).filter((h) => isRealEmail(h.email));
-        knownEmailsRef.current = emails;
-        setLiveEmails(emails);
+        if (emails.length) {
+          knownEmailsRef.current = emails;
+          setLiveEmails((prev) => {
+            if (prev.length) return prev;
+            return emails;
+          });
+        }
         setNote(job.stage || "Loaded from job history");
-        if (!session?.probe && job.sourceUrl) {
-          setUrl(job.sourceUrl);
+        const jobUrl = job.sourceUrl || "";
+        if (jobUrl) {
+          setUrl((cur) => cur || jobUrl);
+          if (!session?.probe) {
+            // localStorage probe may be too big; rebuild the left panel from the job URL.
+            try {
+              const restored = await probeJournal({ data: { url: jobUrl } });
+              if (!cancelled && restored) {
+                setProbe(restored);
+                if (!session?.targetEmails && job.targetEmails) setTargetEmails(job.targetEmails);
+                setNote("Restored session from URL — polling job progress…");
+              }
+            } catch {
+              /* keep the live email panel working even if probe fails */
+            }
+          }
         }
       } catch {
         /* ignore */
       }
     })();
+    return () => {
+      cancelled = true;
+    };
   }, [initialJobId, ownerId]);
 
-  // Poll workspace so new emails from matrix workers enter the known pool
+  // Poll only the active jobs every 0.5s so new emails enter the known pool fast.
   useEffect(() => {
     if (!activeJobIds.length) return;
     let cancelled = false;
+    let inFlight = false;
     const tick = async () => {
+      if (inFlight) return;
+      inFlight = true;
       try {
-        const snap = await getWorkspace({ data: { ownerId } });
+        const jobs = await getWorkspaceProgress({ data: { ownerId, jobIds: activeJobIds } });
         if (cancelled) return;
-        const jobs = (snap.jobs || []).filter((j) => activeJobIds.includes(j.id));
         const merged = new Map<string, EmailHit>();
         for (const job of jobs) {
           for (const hit of job.emails || []) {
@@ -2994,15 +3031,17 @@ function JournalExtractPage({
         knownEmailsRef.current = sorted;
       } catch {
         /* ignore */
+      } finally {
+        inFlight = false;
       }
     };
     void tick();
-    const id = window.setInterval(() => void tick(), 2000);
+    const id = window.setInterval(() => void tick(), 500);
     return () => {
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [activeJobIds]);
+  }, [activeJobIds, ownerId]);
 
   // Reveal emails one-by-one (fast ChatGPT-style stream), not in big chunks
   useEffect(() => {
