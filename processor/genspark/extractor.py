@@ -576,7 +576,11 @@ def extract_source(text: str = "", url: str = "", mode: str = "emails-only") -> 
                     from genspark.tough_fetch import tough_get
                     # Prefer /article/download/ when given /article/view/id/galley
                     candidates = [pdf]
-                    mview = re.search(r"(https?://[^/]+)/article/view/(\d+)/(\d+)", pdf)
+                    # Keep the OJS install prefix (e.g. /index.php/IJLLIS) so
+                    # sites with a journal path also rewrite view -> download.
+                    mview = re.search(
+                        r"(https?://[^/]+(?:/index\.php/[^/]+)?)/article/view/(\d+)/(\d+)", pdf
+                    )
                     if mview:
                         base, aid, gid = mview.group(1), mview.group(2), mview.group(3)
                         candidates = [
