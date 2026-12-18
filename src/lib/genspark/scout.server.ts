@@ -415,6 +415,7 @@ export async function scoutSendEmail(input: {
   const res = await composio("/tools/execute/GMAIL_SEND_EMAIL", {
     method: "POST",
     body: {
+      user_id: userFor(input.ownerId),
       connected_account_id: acc.id,
       arguments: {
         recipient_email: to,
