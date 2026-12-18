@@ -10,6 +10,37 @@ from urllib.parse import urlparse
 import requests
 
 try:
+    import urllib3
+
+    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+except Exception:
+    pass
+
+# Hosts whose TLS chain is incomplete (missing intermediate cert). Python
+# rejects them while browsers still open them. Retry those hosts with
+# verify=False instead of failing the whole journal.
+_INSECURE_HOSTS: set[str] = set()
+_INSECURE_LOCK = threading.Lock()
+
+
+def _host_of(url: str) -> str:
+    try:
+        return (urlparse(url).hostname or "").lower()
+    except Exception:
+        return ""
+
+
+def _is_insecure_host(host: str) -> bool:
+    with _INSECURE_LOCK:
+        return host in _INSECURE_HOSTS
+
+
+def _mark_insecure_host(host: str) -> None:
+    if host:
+        with _INSECURE_LOCK:
+            _INSECURE_HOSTS.add(host)
+
+try:
     import brotli as _brotli  # type: ignore
     _HAS_BROTLI = True
 except Exception:
@@ -194,7 +225,14 @@ def tough_get(
                 hdrs["Referer"] = "https://raei.ua.es/"
                 hdrs["Sec-Fetch-Site"] = "cross-site"
             sess.headers.update(hdrs)
-            resp = sess.get(url, timeout=timeout, allow_redirects=True)
+            insecure = _is_insecure_host(_host_of(url))
+            if insecure:
+                try:
+                    resp = sess.get(url, timeout=timeout, allow_redirects=True, verify=False)
+                except TypeError:
+                    resp = sess.get(url, timeout=timeout, allow_redirects=True)
+            else:
+                resp = sess.get(url, timeout=timeout, allow_redirects=True)
             data = resp.content or b""
             ctype = resp.headers.get("Content-Type", "") or ""
             encoding = (resp.headers.get("Content-Encoding") or "").lower()
@@ -235,6 +273,13 @@ def tough_get(
             return data, ctype
         except Exception as exc:  # noqa: BLE001
             last_err = exc
+            msg = str(exc).lower()
+            if "certificate verify failed" in msg or "ssl" in msg and "certificate" in msg:
+                host = _host_of(url)
+                if host and not _is_insecure_host(host):
+                    _mark_insecure_host(host)
+                    print(f"[tough_fetch] incomplete TLS chain on {host} — retrying without cert check", flush=True)
+                    continue
             time.sleep(0.7 + attempt * 0.9 + random.random() * 0.5)
             session = None
 
