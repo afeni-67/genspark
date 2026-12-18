@@ -131,9 +131,10 @@ function useCountdown(end: number) {
 }
 
 function downloadCsv(job: Job) {
-  const header = "email,name,role,confidence,source,context";
+  const full = job.extractMode === "full-details";
+  const header = full ? "author_name,email" : "email";
   const lines = job.emails.map((hit: EmailHit) =>
-    [hit.email, hit.name, hit.role, String(hit.confidence), hit.source, hit.context]
+    (full ? [hit.name, hit.email] : [hit.email])
       .map((cell) => `"${String(cell).replaceAll('"', '""')}"`)
       .join(","),
   );
@@ -1313,8 +1314,14 @@ function JobCard({ job, onDownload, onCancel }: { job: Job; onDownload: () => vo
         <ul className="mt-3 space-y-1">
           {job.emails.slice(0, 8).map((hit) => (
             <li key={hit.email}>
-              <span className="font-medium">{hit.email}</span>
-              <span className="text-muted"> · {hit.name || hit.role || "address"} · {hit.confidence}</span>
+              {job.extractMode === "full-details" ? (
+                <>
+                  <span className="font-medium">{hit.name || "Name unavailable"}</span>
+                  <span className="text-muted"> · {hit.email}</span>
+                </>
+              ) : (
+                <span className="font-medium">{hit.email}</span>
+              )}
             </li>
           ))}
         </ul>
@@ -3702,9 +3709,10 @@ function JournalExtractPage({
   }
 
   function downloadLiveCsv() {
-    const header = "email,name,role,confidence,source,context";
+    const full = mode === "full-details";
+    const header = full ? "author_name,email" : "email";
     const lines = liveEmails.map((hit) =>
-      [hit.email, hit.name, hit.role, String(hit.confidence), hit.source, hit.context]
+      (full ? [hit.name, hit.email] : [hit.email])
         .map((cell) => `"${String(cell).replaceAll('"', '""')}"`)
         .join(","),
     );
@@ -3861,6 +3869,9 @@ function JournalExtractPage({
                     </button>
                   </div>
                   <p className="mt-3 text-xs leading-relaxed text-muted">
+                    {mode === "full-details"
+                      ? "Full details gives author name and email address only — no role or extra fields."
+                      : "Emails only gives email addresses only."}{" "}
                     Each issue is one job. Matrix workers open the paper PDFs inside that issue and pull author emails — not editorial-board addresses.
                   </p>
 
@@ -3962,21 +3973,18 @@ function JournalExtractPage({
                     key={hit.email}
                     className="animate-in fade-in slide-in-from-bottom-1 rounded-xl border border-line bg-menu px-3 py-2 duration-200"
                   >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="flex min-w-0 items-start gap-2">
-                        <span className="mt-0.5 w-6 shrink-0 text-right font-mono text-[11px] text-muted">
-                          {index + 1}
-                        </span>
-                        <div className="min-w-0">
-                          <p className="truncate font-mono text-sm font-medium">{hit.email}</p>
-                          <p className="mt-0.5 text-xs text-muted">
-                            {[hit.name, hit.role].filter(Boolean).join(" · ") || "author"}
-                          </p>
-                        </div>
-                      </div>
-                      <span className="shrink-0 rounded-full bg-surface-2 px-2 py-0.5 text-[10px] text-muted">
-                        {Math.round(hit.confidence * 100)}%
+                    <div className="flex min-w-0 items-start gap-2">
+                      <span className="mt-0.5 w-6 shrink-0 text-right font-mono text-[11px] text-muted">
+                        {index + 1}
                       </span>
+                      <div className="min-w-0">
+                        {mode === "full-details" ? (
+                          <p className="truncate text-sm font-medium">{hit.name || "Name unavailable"}</p>
+                        ) : null}
+                        <p className={`truncate font-mono ${mode === "full-details" ? "text-xs text-muted" : "text-sm font-medium"}`}>
+                          {hit.email}
+                        </p>
+                      </div>
                     </div>
                   </li>
                 ))}

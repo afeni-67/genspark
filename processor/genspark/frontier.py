@@ -280,26 +280,63 @@ def mark_skip(job_id: str, key: str, reason: str = "") -> None:
     )
 
 
-def save_email(job_id: str, email: str, score: float, src: str) -> bool:
+def save_email(
+    job_id: str,
+    email: str,
+    score: float,
+    src: str,
+    name: str = "",
+    role: str = "author",
+    context: str = "",
+) -> bool:
     """Return True if this email is newly inserted for the job."""
     ensure_indexes()
     db = queue.db()
     email = email.strip().lower()
+    name = (name or "").strip()[:120]
+    role = (role or "author").strip()[:40]
+    context = (context or "").strip()[:300]
     try:
         res = db.job_emails.update_one(
             {"job": job_id, "email": email},
             {
                 "$max": {"score": float(score)},
-                "$setOnInsert": {"src": src[:300], "createdAt": _iso()},
+                "$setOnInsert": {
+                    "src": src[:300],
+                    "name": name,
+                    "role": role,
+                    "context": context,
+                    "createdAt": _iso(),
+                },
             },
             upsert=True,
         )
-        return bool(res.upserted_id)
+        if res.upserted_id:
+            return True
+        if name:
+            db.job_emails.update_one(
+                {
+                    "job": job_id,
+                    "email": email,
+                    "$or": [{"name": ""}, {"name": {"$exists": False}}],
+                },
+                {"$set": {"name": name, "role": role, "context": context}},
+            )
+        return False
     except DuplicateKeyError:
         db.job_emails.update_one(
             {"job": job_id, "email": email},
             {"$max": {"score": float(score)}},
         )
+        if name:
+            db.job_emails.update_one(
+                {
+                    "job": job_id,
+                    "email": email,
+                    "$or": [{"name": ""}, {"name": {"$exists": False}}],
+                },
+                {"$set": {"name": name, "role": role, "context": context}},
+            )
         return False
 
 
@@ -319,11 +356,11 @@ def list_emails(job_id: str, limit: int = 5000) -> list[dict[str, Any]]:
         hits.append(
             {
                 "email": r.get("email") or "",
-                "name": "",
-                "role": "author",
+                "name": r.get("name") or "",
+                "role": r.get("role") or "author",
                 "confidence": float(r.get("score") or 0.8),
                 "source": r.get("src") or "",
-                "context": "frontier",
+                "context": r.get("context") or "frontier",
             }
         )
     return hits
@@ -687,12 +724,39 @@ def process_item(job_id: str, item: dict[str, Any], worker_id: str) -> int:
         slow = bool(item.get("slow"))
         data, final = fetch_pdf(url, slow=slow)
         text = pdf_text_window(data)
-        emails = extract_emails(text)
-        for em in emails:
-            score = 0.85
+        try:
+            from genspark.extractor import extract_from_text
+
+            meta = queue.db().jobs.find_one({"id": job_id}, {"extractMode": 1}) or {}
+            mode = meta.get("extractMode") or "full-details"
+            hits = extract_from_text(text, final or url, mode)
+        except Exception:
+            hits = [
+                {
+                    "email": em,
+                    "confidence": 0.85,
+                    "role": "author",
+                    "name": "",
+                    "context": "frontier",
+                }
+                for em in extract_emails(text)
+            ]
+        for hit in hits:
+            em = str(hit.get("email") or "").strip().lower()
+            if not em:
+                continue
+            score = float(hit.get("confidence") or 0.85)
             if any(k in text.lower() for k in ("corresponding", "e-mail", "email", "orcid")):
-                score = 0.92
-            if save_email(job_id, em, score, final or url):
+                score = max(score, 0.92)
+            if save_email(
+                job_id,
+                em,
+                score,
+                final or url,
+                name=str(hit.get("name") or ""),
+                role=str(hit.get("role") or "author"),
+                context=str(hit.get("context") or ""),
+            ):
                 new_n += 1
         mark_done(job_id, key)
         if new_n:

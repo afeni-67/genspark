@@ -8,7 +8,7 @@ import traceback
 from pathlib import Path
 
 from genspark.agent import run_gemini
-from genspark.extractor import extract_source
+from genspark.extractor import _better_hit, extract_source
 from genspark.shopify import extract_batch, parse_urls
 from genspark import queue
 
@@ -129,9 +129,7 @@ def handle(job: dict, wid: str) -> None:
                 email = str(h.get("email") or "").strip().lower()
                 if not email:
                     continue
-                prev = merged.get(email)
-                if not prev or float(prev.get("confidence") or 0) < float(h.get("confidence") or 0):
-                    merged[email] = h
+                merged[email] = _better_hit(merged.get(email), h)
 
         def _expand_archive(seed: str) -> list[str]:
             """Discover more issue/article listing URLs when still under target."""

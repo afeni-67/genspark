@@ -120,20 +120,236 @@ def _score(email: str) -> tuple[bool, float, str]:
     return confidence >= 0.45, max(0, min(0.99, confidence)), role
 
 
-def _name(context: str, email: str) -> str:
-    before = context.split(email)[0]
-    named = re.search(r"([A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,2})\s*[<(,]?\s*$", before)
-    if named:
-        return named.group(1)
+_NAME_STOP = {
+    "abstract", "keywords", "journal", "article", "research", "review", "university", "college",
+    "institute", "school", "faculty", "department", "division", "center", "centre", "professor",
+    "lecturer", "teacher", "student", "author", "authors", "corresponding", "email", "e-mail",
+    "mail", "orcid", "editor", "editorial", "board", "volume", "vol", "issue", "issn", "doi",
+    "published", "copyright", "received", "accepted", "available", "online", "introduction",
+    "conclusion", "references", "figure", "table", "english", "language", "studies", "saudi",
+    "arabia", "united", "states", "america", "emirates", "philippines", "oman", "spain", "russia",
+    "development", "london", "page", "kingdom", "publishing", "publisher", "jlds",
+}
+_NAME_PARTICLES = {
+    "de", "del", "della", "der", "den", "da", "di", "du", "la", "le", "van", "von",
+    "bin", "binti", "al", "el", "st", "and", "ya", "y",
+}
+
+
+def _fold(value: str) -> str:
+    import unicodedata
+    return "".join(
+        ch for ch in unicodedata.normalize("NFKD", value or "") if not unicodedata.combining(ch)
+    )
+
+
+def _clean_name(raw: str) -> str:
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    s = re.sub(r"\b(?:corresponding\s+author[s]?|author[s]?|by)\b\s*[:：-]?", " ", s, flags=re.I)
+    s = re.sub(r"\b(?:e-?mail|email|mail|correspondence|orcid)\b\s*[:：]?.*$", " ", s, flags=re.I)
+    s = re.sub(r"^(?:(?:dr|prof|mr|mrs|ms|miss)\.?\s+)+", "", s.strip(), flags=re.I)
+    s = re.sub(r"[\d*†‡✉©®]+\s*", " ", s)
+    s = re.sub(r"\s+", " ", s).strip(" ,;:-<>()[]")
+    if not s or len(s) > 90:
+        return ""
+    tokens = s.split()
+    if not (1 <= len(tokens) <= 5):
+        return ""
+    out: list[str] = []
+    for token in tokens:
+        core = token.strip(".,;:()[]")
+        if not core:
+            continue
+        low = core.lower()
+        if low in _NAME_STOP:
+            return ""
+        if low in _NAME_PARTICLES:
+            out.append(core)
+            continue
+        if re.fullmatch(r"[A-Z]\.?", core):
+            out.append(core)
+            continue
+        if not re.match(r"^[A-ZÀ-ÖØ-ÞĀ-Ž][A-Za-zÀ-ÖØ-öø-ÿĀ-ž'’.-]*$", core):
+            return ""
+        out.append(core)
+    if not out:
+        return ""
+    # At least one real name token (not just an initial or particle).
+    if not any(len(t.strip(".")) >= 2 and t.lower() not in _NAME_PARTICLES for t in out):
+        return ""
+    return " ".join(out)
+
+
+def _names_in(blob: str) -> list[str]:
+    out: list[str] = []
+    text = re.sub(r"\([^)]*\)", " ", blob or "")
+    text = re.sub(r"\b(?:e-?mail|email)\b\s*[:：].*$", " ", text, flags=re.I)
+    for part in re.split(r"\s*(?:,|;|\n|\||&|\band\b)\s*", text):
+        name = _clean_name(part)
+        if name and name not in out:
+            out.append(name)
+    return out
+
+
+def _name_match_score(name: str, email: str) -> float:
+    local = _fold(email.split("@")[0]).lower()
+    tokens = [
+        t for t in re.findall(r"[a-z]+", _fold(name).lower())
+        if len(t) >= 2 and t not in _NAME_PARTICLES
+    ]
+    if not tokens:
+        return 0.0
+    score = 0.0
+    for token in tokens:
+        if token in local:
+            score += 2.0 + min(len(token), 8) / 10.0
+    full = "".join(tokens)
+    if full and full in local:
+        score += 4.0
+    if len(tokens) >= 2:
+        initials = "".join(t[0] for t in tokens)
+        if tokens[-1] in local and local.startswith(initials[0]):
+            score += 0.8
+    return score
+
+
+def _front_authors(text: str) -> list[str]:
+    """Author names from the title block on the first page."""
+    head = (text or "")[:3500]
+    cut = re.search(r"\b(?:abstract|summary|introduction)\b", head, re.I)
+    if cut:
+        head = head[: cut.start()]
+    names: list[str] = []
+    for line in head.splitlines():
+        line = re.sub(r"\s+", " ", line).strip()
+        if not line or len(line) > 240:
+            continue
+        low = line.lower()
+        if any(
+            word in low
+            for word in (
+                "university", "college", "institute", "school", "faculty", "department",
+                "professor", "lecturer", "research article", "journal", "issn", "doi:",
+                "corresponding author", "e-mail", "email:", "abstract",
+            )
+        ):
+            continue
+        if len(line) > 300:
+            continue
+        for name in _names_in(line):
+            if name not in names:
+                names.append(name)
+    return names
+
+
+def _names_from_label(before: str, email: str) -> str:
+    """Parse 'Corresponding Author: Name, E-mail: ...' style blocks."""
+    label = None
+    for label in re.finditer(r"\b(?:corresponding\s+author[s]?|author[s]?)\b\s*[:：]", before, re.I):
+        pass
+    if not label:
+        return ""
+    block = before[label.end() :]
+    block = re.sub(r"\b(?:e-?mail|email|mail)\b\s*[:：]?.*$", " ", block, flags=re.I | re.S)
+    block = block[:500]
+    names = _names_in(block)
+    if not names:
+        return ""
+    if len(names) == 1:
+        return names[0]
+    scored = sorted(((_name_match_score(n, email), i, n) for i, n in enumerate(names)), reverse=True)
+    if scored and scored[0][0] > 0:
+        return scored[0][2]
+    return names[0]
+
+
+def _name_for_email(
+    clean: str,
+    start: int,
+    end: int,
+    email: str,
+    front_authors: list[str],
+    ordered_emails: list[str],
+) -> str:
+    before = clean[max(0, start - 1400) : start]
+    after = clean[end : end + 160]
+
+    # 1) Explicit author / corresponding-author label near the email.
+    name = _names_from_label(before, email)
+    if name:
+        return name
+
+    # 2) Name directly before the email, e.g. 'John Doe <john@example.com>'.
+    tail = re.sub(r"\s+", " ", before[-220:]).strip()
+    tail = re.sub(r"(?:e-?mail[s]?|email[s]?|mail)\s*[:：]?\s*$", "", tail, flags=re.I).strip()
+    tail = tail.strip(" ,;:-<([")
+    if tail:
+        recent_low = tail[-120:].lower()
+        affiliation = any(
+            word in recent_low
+            for word in (
+                "university", "college", "institute", "school", "faculty", "department",
+                "professor", "lecturer", "division", "center", "centre", "street", "road",
+                "saudi arabia", "philippines", "united arab emirates", "oman", "spain",
+            )
+        )
+        if not affiliation:
+            m = re.search(
+                r"((?:[A-ZÀ-ÖØ-ÞĀ-Ž][A-Za-zÀ-ÖØ-öø-ÿĀ-ž'’.-]*\.?\s+){0,4}[A-ZÀ-ÖØ-ÞĀ-Ž][A-Za-zÀ-ÖØ-öø-ÿĀ-ž'’.-]*\.?)$",
+                tail,
+            )
+            if m:
+                candidate = _clean_name(m.group(1))
+                if candidate and len(candidate.split()) >= 2:
+                    return candidate
+
+    # 3) Name directly after the email, e.g. 'john@example.com (John Doe)'.
+    m_after = re.match(r"\s*[),;:-]?\s*[\(\[]?([A-ZÀ-ÖØ-ÞĀ-Ž][A-Za-zÀ-ÖØ-öø-ÿĀ-ž'’.-]+(?:\s+[A-ZÀ-ÖØ-ÞĀ-Ž][A-Za-zÀ-ÖØ-öø-ÿĀ-ž'’.-]+){1,3})[\)\]]?", after)
+    if m_after:
+        candidate = _clean_name(m_after.group(1))
+        if candidate:
+            return candidate
+
+    # 4) Match against author names from the paper's title block.
+    if front_authors:
+        scored = sorted(
+            ((_name_match_score(n, email), i, n) for i, n in enumerate(front_authors)),
+            reverse=True,
+        )
+        if scored and scored[0][0] > 0:
+            return scored[0][2]
+        if len(front_authors) == 1:
+            return front_authors[0]
+        if len(front_authors) == len(ordered_emails) and len(front_authors) <= 10:
+            idx = ordered_emails.index(email)
+            return front_authors[idx]
+
+    # 5) Last resort: derive from the email local part (first.last).
     local = email.split("@")[0]
     if re.fullmatch(r"[a-z]+[._-][a-z]+", local, re.I):
         return " ".join(part.capitalize() for part in re.split(r"[._-]", local))
     return ""
 
 
+def _better_hit(prev: dict | None, hit: dict) -> dict:
+    if not prev:
+        return hit
+    if hit["confidence"] > prev["confidence"] or (not prev.get("name") and hit.get("name")):
+        if not hit.get("name") and prev.get("name"):
+            hit = {**hit, "name": prev["name"]}
+        return hit
+    if not prev.get("name") and hit.get("name"):
+        return {**prev, "name": hit["name"]}
+    return prev
+
+
 def extract_from_text(text: str, source: str, mode: str) -> list[dict]:
     clean = _decode(text)
-    found: dict[str, dict] = {}
+    front_authors = _front_authors(clean)
+    matches: list[tuple[re.Match[str], str, float, str]] = []
+    ordered_emails: list[str] = []
     for match in EMAIL_RE.finditer(clean):
         raw = match.group(0)
         ok, confidence, role = _score(raw)
@@ -142,6 +358,12 @@ def extract_from_text(text: str, source: str, mode: str) -> list[dict]:
         if mode == "emails-only" and (role == "system" or confidence < 0.50):
             continue
         email = raw.lower()
+        if email not in ordered_emails:
+            ordered_emails.append(email)
+        matches.append((match, email, confidence, role))
+
+    found: dict[str, dict] = {}
+    for match, email, confidence, role in matches:
         start = max(0, match.start() - 72)
         context = re.sub(r"\s+", " ", clean[start : match.end() + 72]).strip()
         before_raw = clean[max(0, match.start() - 90) : match.start()]
@@ -159,11 +381,11 @@ def extract_from_text(text: str, source: str, mode: str) -> list[dict]:
             "role": role,
             "context": context,
             "source": source,
-            "name": _name(context, email),
+            "name": _name_for_email(
+                clean, match.start(), match.end(), email, front_authors, ordered_emails
+            ),
         }
-        prev = found.get(email)
-        if not prev or prev["confidence"] < hit["confidence"]:
-            found[email] = hit
+        found[email] = _better_hit(found.get(email), hit)
     return sorted(found.values(), key=lambda hit: (-hit["confidence"], hit["email"]))
 
 
@@ -345,6 +567,17 @@ def _llm_extract_emails(text: str, source: str) -> list[dict]:
     return hits
 
 
+def _html_text_with_authors(html: str, limit: int = 25000) -> str:
+    soup = BeautifulSoup(html or "", "html.parser")
+    authors: list[str] = []
+    for meta in soup.find_all("meta", attrs={"name": re.compile(r"^citation_author$", re.I)}):
+        value = (meta.get("content") or "").strip()
+        if value and value not in authors:
+            authors.append(value)
+    prefix = ("Authors: " + "; ".join(authors) + "\n") if authors else ""
+    return (prefix + soup.get_text(" ", strip=True))[:limit]
+
+
 def extract_source(text: str = "", url: str = "", mode: str = "emails-only") -> dict:
     """Prefer paper PDFs. HTML body is secondary so editorial-board pages do not dominate."""
     blobs: list[tuple[str, str]] = []
@@ -517,7 +750,7 @@ def extract_source(text: str = "", url: str = "", mode: str = "emails-only") -> 
                     if re.search(r"copyright|template|form|guide", href, re.I):
                         continue
                     found_pdfs.append(href)
-                found_blobs.append((art_url, BeautifulSoup(ahtml, "html.parser").get_text(" ", strip=True)[:25000]))
+                found_blobs.append((art_url, _html_text_with_authors(ahtml, 25000)))
                 return found_pdfs, found_pages, found_blobs, [art_url]
 
             def _resolve_generic(art_url: str) -> tuple[list[str], list[str], list[tuple[str, str]]]:
@@ -541,7 +774,7 @@ def extract_source(text: str = "", url: str = "", mode: str = "emails-only") -> 
                     if re.search(r"copyright|template|form|guide", href, re.I):
                         continue
                     found_pdfs.append(href)
-                found_blobs.append((art_url, BeautifulSoup(ahtml, "html.parser").get_text(" ", strip=True)[:20000]))
+                found_blobs.append((art_url, _html_text_with_authors(ahtml, 20000)))
                 return found_pdfs, found_pages, found_blobs
 
             generic_urls = [u for u in article_urls[:80] if not re.search(r"/article/view/\d+", u)]
@@ -635,9 +868,7 @@ def extract_source(text: str = "", url: str = "", mode: str = "emails-only") -> 
     hits: dict[str, dict] = {}
     for source, blob in blobs:
         for hit in extract_from_text(blob, source, mode):
-            prev = hits.get(hit["email"])
-            if not prev or prev["confidence"] < hit["confidence"]:
-                hits[hit["email"]] = hit
+            hits[hit["email"]] = _better_hit(hits.get(hit["email"]), hit)
     # Gemini assist when regex is thin but we have paper text (RAEI/scanned-ish PDFs)
     if len(hits) < 2:
         for source, blob in blobs:
@@ -648,9 +879,7 @@ def extract_source(text: str = "", url: str = "", mode: str = "emails-only") -> 
                 if source == url:
                     continue
             for hit in _llm_extract_emails(blob, source):
-                prev = hits.get(hit["email"])
-                if not prev or prev["confidence"] < hit["confidence"]:
-                    hits[hit["email"]] = hit
+                hits[hit["email"]] = _better_hit(hits.get(hit["email"]), hit)
             if len(hits) >= 8:
                 break
     ordered = sorted(hits.values(), key=lambda hit: (-hit["confidence"], hit["email"]))
@@ -666,7 +895,5 @@ def merge(groups: Iterable[list[dict]]) -> list[dict]:
     hits: dict[str, dict] = {}
     for group in groups:
         for hit in group:
-            prev = hits.get(hit["email"])
-            if not prev or prev["confidence"] < hit["confidence"]:
-                hits[hit["email"]] = hit
+            hits[hit["email"]] = _better_hit(hits.get(hit["email"]), hit)
     return sorted(hits.values(), key=lambda hit: (-hit["confidence"], hit["email"]))
