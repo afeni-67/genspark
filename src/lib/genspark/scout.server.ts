@@ -129,6 +129,23 @@ function userFor(ownerId: string): string {
   return `scout-${clean}`;
 }
 
+function errorText(json: Record<string, unknown>): string {
+  const err = json.error;
+  if (typeof err === "string" && err) return err;
+  if (err && typeof err === "object") {
+    const obj = err as Record<string, unknown>;
+    const parts: string[] = [];
+    if (typeof obj.message === "string" && obj.message) parts.push(obj.message);
+    if (Array.isArray(obj.errors) && obj.errors.length) {
+      parts.push(obj.errors.map((e) => String(e)).join("; "));
+    }
+    if (typeof obj.suggested_fix === "string" && obj.suggested_fix) parts.push(obj.suggested_fix);
+    if (parts.length) return parts.join(" — ");
+  }
+  if (typeof json.message === "string" && json.message) return json.message;
+  return "";
+}
+
 async function composio(
   path: string,
   init: { method?: string; body?: unknown } = {},
@@ -158,10 +175,7 @@ async function composio(
       }
     }
     if (!res.ok) {
-      const msg =
-        (typeof json.message === "string" && json.message) ||
-        (typeof json.error === "string" && json.error) ||
-        `Composio HTTP ${res.status}`;
+      const msg = errorText(json) || `Composio HTTP ${res.status}`;
       return { ok: false, status: res.status, json, error: msg };
     }
     return { ok: true, status: res.status, json };
@@ -402,7 +416,6 @@ export async function scoutSendEmail(input: {
     method: "POST",
     body: {
       connected_account_id: acc.id,
-      user_id: "me",
       arguments: {
         recipient_email: to,
         subject: input.subject,
@@ -412,7 +425,7 @@ export async function scoutSendEmail(input: {
   });
   const failed = !res.ok || res.json.successful === false || Boolean(res.json.error);
   const errText = failed
-    ? (typeof res.json.error === "string" && res.json.error) ||
+    ? errorText(res.json) ||
       (typeof res.error === "string" && res.error) ||
       "Gmail send failed"
     : undefined;
