@@ -467,58 +467,116 @@ def discover_issues_from_seed(seed: str, max_pages: int = 40) -> list[str]:
     return found[:400]
 
 
-def expand_issue_to_pdfs(issue_url: str) -> list[str]:
-    """Issue page → article/galley/pdf URLs."""
+def _page_host(url: str) -> str:
+    try:
+        return (urlparse(url).hostname or "").lower()
+    except Exception:
+        return ""
+
+
+def _extract_issue_links(base_url: str, html: str) -> list[str]:
+    """Links to issue/view pages and archive pagination from a page."""
+    host = _page_host(base_url)
+    out: list[str] = []
+    seen: set[str] = set()
+    for href in re.findall(r'href=["\']([^"\']+)["\']', html, re.I):
+        abs_u = urljoin(base_url, href).split("#")[0]
+        low = abs_u.lower()
+        if _page_host(abs_u) != host:
+            continue
+        if abs_u.rstrip("/") == base_url.rstrip("/"):
+            continue
+        if (
+            re.search(r"/issue/view/v?\d+", low)
+            or re.search(r"/issue/archive/\d+", low)
+        ):
+            if abs_u not in seen:
+                seen.add(abs_u)
+                out.append(abs_u)
+    return out
+
+
+def _extract_pdf_links(base_url: str, html: str) -> list[str]:
+    """Article/PDF links from an issue page. One URL per article."""
+    pdfs: list[str] = []
     try:
         from genspark.extractor import _issue_pdf_urls
+
+        pdfs = list(_issue_pdf_urls(base_url, html) or [])
     except Exception:
-        _issue_pdf_urls = None  # type: ignore
-    try:
-        data, _ = tough_get(issue_url, timeout=30, retries=3)
-        html = data.decode("utf-8", "ignore")
-    except Exception:
-        return []
-    pdfs: list[str] = []
-    if _issue_pdf_urls:
-        try:
-            pdfs = list(_issue_pdf_urls(issue_url, html) or [])
-        except Exception:
-            pdfs = []
-    # Always collect galley + download patterns
+        pdfs = []
     for href in re.findall(r'href=["\']([^"\']+)["\']', html, re.I):
-        abs_u = urljoin(issue_url, href).split("#")[0]
+        abs_u = urljoin(base_url, href).split("#")[0]
         low = abs_u.lower()
         if (
             re.search(r"/article/view/\d+/\d+", low)
             or "/article/download/" in low
             or low.endswith(".pdf")
             or "bitstream" in low
+            or re.search(r"/article/view/\d+$", low)
         ):
             pdfs.append(abs_u)
-        elif re.search(r"/article/view/\d+$", low):
-            pdfs.append(abs_u)
-    # Rewrite view/A/G → download/A/G. Use only download when we can rewrite:
-    # the old code queued both, doubling the frontier and PDF work.
-    out: list[str] = []
-    seen: set[str] = set()
+    # Prefer a galley/download URL for each article; skip the bare article page
+    # when a galley link already exists on the issue page.
+    by_article: dict[str, str] = {}
+    extras: list[str] = []
     for u in pdfs:
         m = re.search(r"(https?://[^/]+(?:/index\.php/[^/]+)?)/article/view/(\d+)/(\d+)", u)
         if m:
             c = f"{m.group(1)}/article/download/{m.group(2)}/{m.group(3)}"
-        else:
-            c = u
-        if c not in seen:
-            seen.add(c)
-            out.append(c)
-    if not out:
-        # Heuristics found nothing (unusual journal platform) — let Groq map it.
-        try:
-            from genspark.journal_nav import enrich_issue_pdfs
+            by_article.setdefault(m.group(2), c)
+            continue
+        md = re.search(r"/article/download/(\d+)(?:/(\d+))?", u)
+        if md:
+            by_article.setdefault(md.group(1), u)
+            continue
+        mv = re.search(r"/article/view/(\d+)$", u)
+        if mv:
+            by_article.setdefault(mv.group(1), u)
+            continue
+        extras.append(u)
+    out: list[str] = []
+    seen: set[str] = set()
+    for u in list(by_article.values()) + extras:
+        if u not in seen:
+            seen.add(u)
+            out.append(u)
+    return out[:120]
 
-            out = [u for u in enrich_issue_pdfs(issue_url) if isinstance(u, str) and u.startswith("http")]
-        except Exception:
-            out = []
-    return out[:80]
+
+def expand_issue_page(page_url: str) -> tuple[str, list[str]]:
+    """Link extraction only, no guessing.
+
+    Archive or volume page → ("issue", issue links).
+    Issue page → ("pdf", article/PDF links).
+    """
+    try:
+        data, _ = tough_get(page_url, timeout=30, retries=3)
+        html = data.decode("utf-8", "ignore")
+    except Exception:
+        return "pdf", []
+    low_url = page_url.lower()
+    issue_links = _extract_issue_links(page_url, html)
+    pdf_links = _extract_pdf_links(page_url, html)
+    # An issue/view page lists papers, not child issues. Sidebars on article
+    # pages also show issue links, so only treat archive-like pages as listings.
+    is_issue_page = "/issue/view/" in low_url
+    is_archive = (
+        "/issue/archive" in low_url
+        or re.search(r"/issues?/?$", low_url) is not None
+        or low_url.rstrip("/").count("/") <= 3
+    )
+    if issue_links and not is_issue_page and (is_archive or not pdf_links):
+        return "issue", issue_links
+    return "pdf", pdf_links
+
+
+def expand_issue_to_pdfs(issue_url: str) -> list[str]:
+    """Issue page → article/galley/pdf URLs (link extraction only)."""
+    kind, links = expand_issue_page(issue_url)
+    if kind == "issue":
+        return []
+    return links
 
 
 def _groq_fix_budget(job_id: str, limit: int = 30) -> bool:
@@ -566,34 +624,31 @@ def process_item(job_id: str, item: dict[str, Any], worker_id: str) -> int:
 
     try:
         if kind in ("issue", "article"):
-            pdfs: list[str] = []
+            next_kind, links = "pdf", []
             try:
-                pdfs = expand_issue_to_pdfs(url)
+                next_kind, links = expand_issue_page(url)
             except Exception as exc:  # noqa: BLE001
                 print(f"[{worker_id}] expand error {url[:70]}: {exc}", flush=True)
-            if not pdfs and not item.get("recovered"):
-                # Groq fix when the issue page is blocked, broken, or has no PDF links.
-                added = _recover_urls(
+            if links and next_kind == "issue":
+                # Archive / volume page: enqueue the real issue links.
+                n = enqueue_urls(
                     job_id,
-                    url,
-                    "no PDF links found on this issue page",
-                    "issue",
-                    rank=int(item.get("rank") or 0) * 100,
+                    links,
+                    kind="issue",
+                    rank_base=int(item.get("rank") or 0) * 100,
                 )
-                if added:
-                    mark_done(job_id, key)
-                    return 0
-            if not pdfs and kind == "issue":
-                # The issue page has no paper/PDF links. Do NOT requeue the same
-                # URL as a PDF (the unique key drops it silently). Record it so
-                # the job does not look like a clean "archive exhausted" run.
+                mark_done(job_id, key)
+                print(f"[{worker_id}] archive → {n} issues · {url[:80]}", flush=True)
+                return 0
+            if not links:
+                # No guessing. Extract links only; record empty pages honestly.
                 queue.db().jobs.update_one({"id": job_id}, {"$inc": {"emptyIssues": 1}})
                 mark_skip(job_id, key, "no_pdf_links")
-                print(f"[{worker_id}] no PDF links on issue {url[:80]}", flush=True)
+                print(f"[{worker_id}] no paper links on page {url[:80]}", flush=True)
                 return 0
-            n = enqueue_urls(job_id, pdfs, kind="pdf", rank_base=int(item.get("rank") or 0) * 100)
+            n = enqueue_urls(job_id, links, kind="pdf", rank_base=int(item.get("rank") or 0) * 100)
             mark_done(job_id, key)
-            print(f"[{worker_id}] expand {kind} → {n} pdfs · {url[:80]}", flush=True)
+            print(f"[{worker_id}] expand {kind} → {n} papers · {url[:80]}", flush=True)
             return 0
 
         # PDF item
@@ -645,13 +700,7 @@ def process_item(job_id: str, item: dict[str, Any], worker_id: str) -> int:
         return new_n
     except Exception as exc:  # noqa: BLE001
         msg = str(exc).lower()
-        # Journal error → spin up Groq for a replacement URL (one hop only).
-        if not item.get("recovered") and attempts <= 2:
-            added = _recover_urls(job_id, url, str(exc), "pdf", rank=int(item.get("rank") or 0))
-            if added:
-                mark_done(job_id, key)
-                print(f"[{worker_id}] groq-recover {url[:70]}: {exc}", flush=True)
-                return 0
+        # Do not guess replacement PDF URLs. Only use real links from pages.
         if "too_large" in msg:
             mark_skip(job_id, key, msg[:80])
             return 0
@@ -761,15 +810,14 @@ def run_frontier_bulk(job: dict[str, Any], worker_id: str, deadline: float) -> d
                     from genspark.journal_nav import map_journal
 
                     mapped = map_journal(seed, max_steps=6)
-                    nav_pdf = [u for u in (mapped.get("pdf_urls") or []) if isinstance(u, str)]
                     nav_page = [
                         u
                         for u in list(mapped.get("issue_urls") or [])
                         + list(mapped.get("article_urls") or [])
                         if isinstance(u, str)
                     ]
+                    # Only page links; never enqueue guessed PDF URLs.
                     added = enqueue_urls(job_id, nav_page, kind="issue", rank_base=20_000)
-                    added += enqueue_urls(job_id, nav_pdf, kind="pdf", rank_base=20_000)
                     if added:
                         queue.patch(
                             job_id,
@@ -898,9 +946,8 @@ def _try_finish_bulk(job_id: str, worker_id: str, target: int) -> None:
                     + list(mapped.get("article_urls") or [])
                     if isinstance(u, str)
                 ]
-                nav_pdf = [u for u in (mapped.get("pdf_urls") or []) if isinstance(u, str)]
+                # Only page links; never enqueue guessed PDF URLs.
                 added = enqueue_urls(job_id, nav_page, kind="issue", rank_base=40_000)
-                added += enqueue_urls(job_id, nav_pdf, kind="pdf", rank_base=40_000)
                 if added:
                     db.jobs.update_one({"id": job_id}, {"$set": {"finisher": "", "finisherAt": "", "updatedAt": _iso()}})
                     queue.patch(job_id, stage=f"Groq navigator +{added} URLs · {uniq} emails", progress=15)
