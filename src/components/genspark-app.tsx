@@ -2,6 +2,13 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   ArrowUp,
   BookOpen,
+  CloudUpload,
+  List,
+  Play,
+  Send,
+  Square,
+  Upload,
+  Zap,
   Building2,
   ChevronDown,
   CircleHelp,
@@ -47,6 +54,9 @@ import {
   addWorkspaceGeminiKey,
   removeWorkspaceGeminiKey,
   toggleWorkspaceGeminiKey,
+  connectScoutGmail,
+  getScoutStatus,
+  sendScoutEmail,
 } from "@/lib/genspark/fns";
 import {
   SAMPLE_SOURCE,
@@ -60,7 +70,7 @@ import {
 
 type Phase = "idle" | "need-source" | "need-mode";
 type ChatMsg = { role: "user" | "assistant"; text: string };
-type View = "home" | "chat" | "library" | "settings" | "journal" | "shopify" | "aistudio";
+type View = "home" | "chat" | "library" | "settings" | "journal" | "shopify" | "aistudio" | "scout";
 
 const VIEW_PATHS: Record<View, string> = {
   home: "/",
@@ -70,6 +80,7 @@ const VIEW_PATHS: Record<View, string> = {
   journal: "/extract",
   shopify: "/shopify",
   aistudio: "/aistudio",
+  scout: "/scout",
 };
 
 const SALE_END = Date.parse("2026-12-02T23:59:59Z");
@@ -542,6 +553,10 @@ export function GensparkApp({ initialView = "home", initialJobId }: { initialVie
           <AiStudioPage onBack={() => setView("home")} ownerId={authUser?.id} />
         ) : null}
 
+        {view === "scout" ? (
+          <MegaScoutPage onBack={() => setView("home")} ownerId={authUser?.id} />
+        ) : null}
+
         {view === "settings" ? (
           <SettingsPanel
             state={state}
@@ -586,6 +601,10 @@ export function GensparkApp({ initialView = "home", initialJobId }: { initialVie
             }
             if (prompt === "__OPEN_AI_STUDIO__") {
               setView("aistudio");
+              return;
+            }
+            if (prompt === "__OPEN_MEGA_SCOUT__") {
+              setView("scout");
               return;
             }
             void handleUtterance(prompt);
@@ -1729,6 +1748,7 @@ function AppsPanel({
           <AppTile label="AI MEDIA STUDIO" onClick={() => onPick("__OPEN_AI_STUDIO__")} />
           <AppTile label="EXTRACT EMAIL" onClick={() => onPick("__OPEN_JOURNAL_EXTRACT__")} />
           <AppTile label="SHOPIFY EXTRACT" onClick={() => onPick("__OPEN_SHOPIFY_EXTRACT__")} />
+          <AppTile label="MEGA SCOUT" onClick={() => onPick("__OPEN_MEGA_SCOUT__")} />
         </Section>
         <Section label="GENERAL">
           <AppTile label="Super Agent" onClick={() => onPick("Super agent: what should we extract next?")} />
@@ -2918,6 +2938,487 @@ function loadExtractSession(jobId: string): ExtractSession | null {
   } catch {
     return null;
   }
+}
+
+const SCOUT_SLOTS = 15;
+const SCOUT_COLORS = [
+  "#22c55e", "#3b82f6", "#a855f7", "#f59e0b", "#06b6d4",
+  "#ec4899", "#14b8a6", "#6366f1", "#ef4444", "#84cc16",
+  "#f97316", "#0ea5e9", "#d946ef", "#10b981", "#eab308",
+];
+
+type ScoutData = Awaited<ReturnType<typeof getScoutStatus>>;
+
+function parseScoutEmails(raw: string): string[] {
+  const found = raw.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g) || [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const e of found) {
+    const k = e.toLowerCase();
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(k);
+  }
+  return out;
+}
+
+function MegaScoutPage({ onBack, ownerId }: { onBack: () => void; ownerId?: string }) {
+  const [status, setStatus] = useState<ScoutData | null>(null);
+  const [rawText, setRawText] = useState("");
+  const [speed, setSpeed] = useState(1);
+  const [active, setActive] = useState(false);
+  const [slotState, setSlotState] = useState<Record<number, string>>({});
+  const [note, setNote] = useState("");
+  const [error, setError] = useState("");
+  const [logOpen, setLogOpen] = useState(false);
+  const [composeOpen, setComposeOpen] = useState(false);
+  const [subject, setSubject] = useState("");
+  const [body, setBody] = useState("");
+  const fileRef = useRef<HTMLInputElement>(null);
+  const sendingRef = useRef(false);
+  const speedRef = useRef(1);
+
+  useEffect(() => {
+    try {
+      setSubject(localStorage.getItem("scout-subject") || "");
+      setBody(localStorage.getItem("scout-body") || "");
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  useEffect(() => {
+    speedRef.current = speed;
+  }, [speed]);
+
+  async function refreshStatus() {
+    try {
+      const next = await getScoutStatus({ data: { ownerId } });
+      setStatus(next);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not read Mega Scout status.");
+    }
+  }
+
+  useEffect(() => {
+    void refreshStatus();
+    const id = window.setInterval(() => void refreshStatus(), 5000);
+    return () => window.clearInterval(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ownerId]);
+
+  const recipients = useMemo(() => parseScoutEmails(rawText), [rawText]);
+  const slots = status?.slots ?? [];
+  const connectedCount = slots.filter((s) => s.connected).length;
+
+  async function connectSlot(slot: number) {
+    setError("");
+    setNote("");
+    setSlotState((p) => ({ ...p, [slot]: "Opening Gmail…" }));
+    try {
+      const res = await connectScoutGmail({ data: { ownerId, slot } });
+      if (res.connected) {
+        setNote(`Slot ${slot} is already connected.`);
+        await refreshStatus();
+      } else if (res.url) {
+        window.open(res.url, "_blank", "noopener,noreferrer");
+        setNote(`Slot ${slot}: approve Gmail access in the new tab, then come back.`);
+      } else {
+        setError(res.error || "Could not start the Gmail connection.");
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not start the Gmail connection.");
+    } finally {
+      setSlotState((p) => {
+        const next = { ...p };
+        if (!String(next[slot] || "").startsWith("Sending")) delete next[slot];
+        return next;
+      });
+    }
+  }
+
+  async function onUploadFile(file: File) {
+    try {
+      const text = await file.text();
+      setRawText((prev) => (prev ? prev + "\n" : "") + text);
+    } catch {
+      setError("Could not read that file.");
+    }
+  }
+
+  function openCompose() {
+    setError("");
+    setNote("");
+    if (!recipients.length) {
+      setError("Upload or paste recipient emails first.");
+      return;
+    }
+    if (!connectedCount) {
+      setError("Connect at least one Gmail slot first.");
+      return;
+    }
+    setComposeOpen(true);
+  }
+
+  function stopSending() {
+    sendingRef.current = false;
+    setNote("Stopping after the current email…");
+  }
+
+  async function startSending() {
+    const list = recipients;
+    const connected = slots.filter((s) => s.connected).map((s) => s.slot);
+    if (!list.length) {
+      setError("Upload or paste recipient emails first.");
+      return;
+    }
+    if (!connected.length) {
+      setError("Connect at least one Gmail slot first.");
+      return;
+    }
+    try {
+      localStorage.setItem("scout-subject", subject);
+      localStorage.setItem("scout-body", body);
+    } catch {
+      /* ignore */
+    }
+    setComposeOpen(false);
+    setError("");
+    setNote("");
+    sendingRef.current = true;
+    setActive(true);
+    let nextIdx = 0;
+    let sent = 0;
+    let failed = 0;
+    const total = list.length;
+    const finalSubject = subject.trim() || "Hello";
+
+    const worker = async (slot: number) => {
+      while (sendingRef.current) {
+        const idx = nextIdx;
+        nextIdx += 1;
+        if (idx >= total) break;
+        const to = list[idx]!;
+        setSlotState((p) => ({ ...p, [slot]: `Sending to ${to}` }));
+        try {
+          const res = await sendScoutEmail({
+            data: {
+              ownerId,
+              slot,
+              to,
+              subject: finalSubject,
+              body: (body.trim() || "Hello,").replaceAll("{{email}}", to),
+            },
+          });
+          if (res.ok) sent += 1;
+          else failed += 1;
+        } catch {
+          failed += 1;
+        }
+        void refreshStatus();
+        await new Promise((r) =>
+          window.setTimeout(r, Math.max(120, Math.round(1000 / Math.max(0.2, speedRef.current)))),
+        );
+      }
+      setSlotState((p) => ({ ...p, [slot]: "Idle" }));
+    };
+
+    await Promise.all(connected.map((slot) => worker(slot)));
+    sendingRef.current = false;
+    setActive(false);
+    await refreshStatus();
+    setNote(`Scout finished: ${sent} sent${failed ? `, ${failed} failed` : ""} of ${total}.`);
+  }
+
+  return (
+    <div className="flex h-full min-h-0 flex-col overflow-hidden bg-[#f5f7fb] text-slate-900">
+      <input
+        ref={fileRef}
+        type="file"
+        accept=".txt,.csv,text/plain,text/csv"
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) void onUploadFile(f);
+          e.target.value = "";
+        }}
+      />
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        <div className="mx-auto w-full max-w-[1440px] px-4 pb-6 pt-4 sm:px-6">
+          {/* Header */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={onBack}
+                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50"
+              >
+                ← Back
+              </button>
+              <span className="grid size-12 place-items-center rounded-2xl bg-white text-[#2563eb] shadow-sm ring-1 ring-slate-200">
+                <Send className="size-7 -rotate-12" />
+              </span>
+              <div>
+                <h1 className="text-2xl font-extrabold leading-tight tracking-tight">Mega Scout</h1>
+                <p className="text-sm font-medium text-[#2563eb]">Send. Track. Grow.</p>
+              </div>
+            </div>
+            {active ? (
+              <button
+                type="button"
+                onClick={stopSending}
+                className="inline-flex h-12 items-center gap-2 rounded-xl bg-red-600 px-5 text-sm font-bold text-white shadow-md hover:bg-red-700"
+              >
+                <Square className="size-4 fill-white" /> Stop Mega Scout
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={openCompose}
+                className="inline-flex h-12 items-center gap-2 rounded-xl bg-[#1d63f2] px-5 text-sm font-bold text-white shadow-md hover:bg-[#1552d4]"
+              >
+                <Play className="size-4 fill-white" /> Activate Mega Scout
+              </button>
+            )}
+          </div>
+
+          {status && !status.configured ? (
+            <div className="mt-4 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+              <strong>Composio is not configured yet.</strong> Add <code className="rounded bg-amber-100 px-1">COMPOSIO_API_KEY</code> to
+              the site environment (Render → Environment). Then each slot can connect its own Gmail account.
+            </div>
+          ) : null}
+          {error ? (
+            <div className="mt-4 rounded-xl border border-red-300 bg-red-50 px-4 py-3 text-sm text-red-800">{error}</div>
+          ) : null}
+          {note ? (
+            <div className="mt-4 rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-blue-900">{note}</div>
+          ) : null}
+
+          {/* Toolbar */}
+          <div className="mt-5 grid grid-cols-1 gap-3 lg:grid-cols-[auto_auto_minmax(260px,1fr)_auto_auto]">
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={() => setLogOpen((v) => !v)}
+                className="inline-flex h-14 items-center gap-2 rounded-xl border border-slate-200 bg-white px-5 text-sm font-semibold shadow-sm hover:bg-slate-50"
+              >
+                <List className="size-5 text-[#2563eb]" /> Log
+              </button>
+              <button
+                type="button"
+                onClick={() => fileRef.current?.click()}
+                className="inline-flex h-14 items-center gap-2 rounded-xl bg-[#1d63f2] px-6 text-sm font-bold text-white shadow-md hover:bg-[#1552d4]"
+              >
+                <Upload className="size-5" /> Upload
+              </button>
+            </div>
+            <div />
+            <div
+              onDragOver={(e) => e.preventDefault()}
+              onDrop={(e) => {
+                e.preventDefault();
+                const f = e.dataTransfer.files?.[0];
+                if (f) void onUploadFile(f);
+              }}
+              className="rounded-xl border-2 border-dashed border-[#9db8f5] bg-white/70 p-2"
+            >
+              <p className="text-xs font-bold text-slate-800">Upload Emails (Optional)</p>
+              <div className="mt-1 flex items-center gap-2">
+                <CloudUpload className="size-8 shrink-0 text-[#2563eb]" />
+                <textarea
+                  value={rawText}
+                  onChange={(e) => setRawText(e.target.value)}
+                  rows={2}
+                  placeholder="Paste emails or drop files here (TXT, CSV, or any text file)"
+                  className="min-h-[44px] w-full resize-y bg-transparent text-xs text-slate-700 outline-none placeholder:text-slate-500"
+                />
+              </div>
+              {recipients.length ? (
+                <p className="text-[11px] font-semibold text-[#1d63f2]">{recipients.length} unique emails ready</p>
+              ) : null}
+            </div>
+            <div className="rounded-xl border border-slate-200 bg-white px-4 py-2 shadow-sm">
+              <p className="text-xs font-bold">Send Speed (Per Slot)</p>
+              <div className="mt-1 flex h-9 items-center gap-1.5 rounded-lg border border-slate-200 px-2">
+                <Zap className="size-4 text-[#2563eb]" />
+                <select
+                  value={speed}
+                  onChange={(e) => setSpeed(Number(e.target.value))}
+                  className="h-full w-full bg-transparent text-sm font-medium outline-none"
+                >
+                  <option value={1}>1 email / sec</option>
+                  <option value={2}>2 emails / sec</option>
+                  <option value={3}>3 emails / sec</option>
+                  <option value={5}>5 emails / sec</option>
+                </select>
+              </div>
+            </div>
+            <div className="flex items-center gap-5 rounded-xl border border-slate-200 bg-white px-4 py-2 shadow-sm">
+              <div>
+                <p className="text-[11px] font-medium text-slate-500">Total Emails Today</p>
+                <p className="text-2xl font-extrabold leading-tight">{status?.todayTotal ?? 0}</p>
+              </div>
+              <div className="h-10 w-px bg-slate-200" />
+              <div>
+                <p className="text-[11px] font-medium text-slate-500">Overall Total</p>
+                <p className="text-2xl font-extrabold leading-tight">{status?.overallTotal ?? 0}</p>
+              </div>
+            </div>
+          </div>
+
+          {logOpen ? (
+            <div className="mt-4 rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-bold">Send log</h2>
+                <button type="button" onClick={() => setLogOpen(false)} className="text-xs text-slate-500">
+                  Close
+                </button>
+              </div>
+              {status?.log?.length ? (
+                <ul className="mt-2 max-h-60 space-y-1 overflow-y-auto text-xs">
+                  {status.log.map((row, i) => (
+                    <li key={`${row.at}-${row.to}-${i}`} className="flex flex-wrap gap-2 rounded-lg bg-slate-50 px-2 py-1.5">
+                      <span className="text-slate-500">{new Date(row.at).toLocaleTimeString()}</span>
+                      <span className="font-semibold">Slot {row.slot}</span>
+                      <span className="font-mono">{row.to}</span>
+                      <span className={row.status === "sent" ? "font-semibold text-green-600" : "font-semibold text-red-600"}>
+                        {row.status}
+                        {row.error ? ` — ${row.error}` : ""}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="mt-2 text-xs text-slate-500">No emails sent yet.</p>
+              )}
+            </div>
+          ) : null}
+
+          {/* Slot grid */}
+          <div className="mt-5 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+            {(slots.length ? slots : Array.from({ length: SCOUT_SLOTS }, (_, i) => null)).map((slot, index) => {
+              const n = slot?.slot ?? index + 1;
+              const color = SCOUT_COLORS[index % SCOUT_COLORS.length]!;
+              const connected = Boolean(slot?.connected);
+              const stateText = slotState[n] || (connected ? "Idle" : "Idle");
+              const isSending = stateText.startsWith("Sending") || stateText === "Opening Gmail…";
+              return (
+                <div key={n} className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-2">
+                      <span className="size-2.5 rounded-full" style={{ background: color }} />
+                      <span className="text-sm font-bold">Slot {n}</span>
+                    </div>
+                    <span
+                      className={`rounded-full px-2.5 py-0.5 text-[11px] font-bold ${
+                        connected ? "bg-green-100 text-green-700" : "bg-emerald-50 text-emerald-600"
+                      }`}
+                    >
+                      {connected ? "Connected" : "Ready"}
+                    </span>
+                  </div>
+                  <div className="mt-3 flex justify-center">
+                    {connected ? (
+                      <span className="inline-flex h-11 max-w-full items-center gap-2 rounded-xl border border-green-200 bg-green-50 px-4 text-xs font-bold text-green-800">
+                        <span className="grid size-5 shrink-0 place-items-center rounded-full bg-white text-sm font-black text-[#4285F4] shadow-sm">G</span>
+                        <span className="truncate">{slot?.email || `Gmail · ${slot?.alias}`}</span>
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={isSending}
+                        onClick={() => void connectSlot(n)}
+                        className="inline-flex h-11 items-center gap-2 rounded-xl bg-[#1d63f2] px-5 text-sm font-bold text-white shadow-md hover:bg-[#1552d4] disabled:opacity-60"
+                      >
+                        <span className="grid size-5 place-items-center rounded-full bg-white text-sm font-black text-[#4285F4]">G</span>
+                        Connect Gmail
+                      </button>
+                    )}
+                  </div>
+                  <div className="mt-3 flex items-center justify-center gap-3 text-xs text-slate-600">
+                    <span className="inline-flex items-center gap-1">
+                      <Mail className="size-3.5 text-[#2563eb]" /> Today:{" "}
+                      <strong className="text-slate-900">{status?.todayBySlot?.[String(n)] ?? 0}</strong>
+                    </span>
+                    <span className="h-3 w-px bg-slate-200" />
+                    <span className="inline-flex items-center gap-1">
+                      <Send className="size-3.5 text-[#2563eb]" /> Total:{" "}
+                      <strong className="text-slate-900">{status?.totalBySlot?.[String(n)] ?? 0}</strong>
+                    </span>
+                  </div>
+                  <div className="mt-3 flex h-9 items-center justify-center gap-1.5 rounded-lg bg-slate-100 px-3 text-xs font-medium text-slate-600">
+                    <span
+                      className={`size-2 rounded-full ${isSending ? "animate-pulse bg-[#1d63f2]" : connected ? "bg-green-500" : "bg-slate-400"}`}
+                    />
+                    <span className="truncate">
+                      {stateText === "Idle" ? (connected ? "Status: Connected" : "Status: Idle") : `Status: ${stateText}`}
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Footer */}
+          <div className="mt-6 flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-4 text-xs text-slate-500">
+            <span>Mega Scout v1.0.0 | Smart. Reliable. Fast.</span>
+            <span className="inline-flex items-center gap-1.5 font-medium text-slate-700">
+              <span className="size-2 rounded-full bg-emerald-500" /> System Online
+            </span>
+          </div>
+        </div>
+      </div>
+
+      {composeOpen ? (
+        <div className="fixed inset-0 z-50 grid place-items-center bg-black/40 p-4" onClick={() => setComposeOpen(false)}>
+          <div
+            className="w-full max-w-lg rounded-2xl bg-white p-5 text-slate-900 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h2 className="text-lg font-bold">Activate Mega Scout</h2>
+            <p className="mt-1 text-xs text-slate-500">
+              {recipients.length} recipients · {connectedCount} connected Gmail slots · {speed} email/sec per slot
+            </p>
+            <label className="mt-4 block text-xs font-bold text-slate-700">Subject</label>
+            <input
+              value={subject}
+              onChange={(e) => setSubject(e.target.value)}
+              placeholder="Hello from our team"
+              className="mt-1 h-11 w-full rounded-xl border border-slate-300 px-3 text-sm outline-none focus:border-[#2563eb]"
+            />
+            <label className="mt-3 block text-xs font-bold text-slate-700">Message</label>
+            <textarea
+              value={body}
+              onChange={(e) => setBody(e.target.value)}
+              rows={6}
+              placeholder="Hello,\n\nI found your paper and would like to share something useful.\n\nBest regards"
+              className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm outline-none focus:border-[#2563eb]"
+            />
+            <p className="mt-1 text-[11px] text-slate-500">
+              Use <code className="rounded bg-slate-100 px-1">{"{{email}}"}</code> to insert the recipient address.
+            </p>
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setComposeOpen(false)}
+                className="h-11 rounded-xl border border-slate-300 px-4 text-sm font-semibold"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void startSending()}
+                className="inline-flex h-11 items-center gap-2 rounded-xl bg-[#1d63f2] px-5 text-sm font-bold text-white hover:bg-[#1552d4]"
+              >
+                <Play className="size-4 fill-white" /> Start sending
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
 }
 
 function JournalExtractPage({

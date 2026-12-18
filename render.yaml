@@ -34,3 +34,6 @@ services:
       #   sync: false
       - key: GROK_PROJECT_ID
         value: genspark-render
+      # Composio key — Mega Scout Gmail connectors (multi-account slots)
+      - key: COMPOSIO_API_KEY
+        sync: false

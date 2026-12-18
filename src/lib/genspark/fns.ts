@@ -23,6 +23,7 @@ import {
   setGeminiKeyEnabled,
 } from "./gemini-keys.server";
 import { fetchGeminiModels, generateGeminiReply } from "./gemini-api.server";
+import { scoutConnectGmail, scoutSendEmail, scoutStatus } from "./scout.server";
 
 export const getWorkspace = createServerFn({ method: "GET" })
   .validator((input: unknown) => {
@@ -221,6 +222,34 @@ export const startControlledProcessors = createServerFn({ method: "POST" })
 export const listLiveGeminiModels = createServerFn({ method: "GET" }).handler(async () => {
   return fetchGeminiModels();
 });
+
+export const getScoutStatus = createServerFn({ method: "POST" })
+  .validator((input: unknown) =>
+    z.object({ ownerId: z.string().max(64).optional() }).parse(input ?? {}),
+  )
+  .handler(async ({ data }) => scoutStatus(data.ownerId || "public"));
+
+export const connectScoutGmail = createServerFn({ method: "POST" })
+  .validator((input: unknown) =>
+    z
+      .object({ ownerId: z.string().max(64).optional(), slot: z.number().int().min(1).max(15) })
+      .parse(input),
+  )
+  .handler(async ({ data }) => scoutConnectGmail(data.ownerId || "public", data.slot));
+
+export const sendScoutEmail = createServerFn({ method: "POST" })
+  .validator((input: unknown) =>
+    z
+      .object({
+        ownerId: z.string().max(64).optional(),
+        slot: z.number().int().min(1).max(15),
+        to: z.string().email().max(200),
+        subject: z.string().max(300),
+        body: z.string().max(20_000),
+      })
+      .parse(input),
+  )
+  .handler(async ({ data }) => scoutSendEmail({ ...data, ownerId: data.ownerId || "public" }));
 
 export const chatWithGemini = createServerFn({ method: "POST" })
   .validator((input: unknown) =>

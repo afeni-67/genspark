@@ -11,12 +11,13 @@
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as AistudioRouteImport } from './routes/aistudio'
-import { Route as ExtractRouteImport } from './routes/extract'
-import { Route as ExtractJobIdRouteImport } from './routes/extract.$jobId'
-import { Route as ShopifyRouteImport } from './routes/shopify'
-import { Route as LibraryRouteImport } from './routes/library'
-import { Route as SettingsRouteImport } from './routes/settings'
 import { Route as ChatRouteImport } from './routes/chat'
+import { Route as ExtractRouteImport } from './routes/extract'
+import { Route as LibraryRouteImport } from './routes/library'
+import { Route as ScoutRouteImport } from './routes/scout'
+import { Route as SettingsRouteImport } from './routes/settings'
+import { Route as ShopifyRouteImport } from './routes/shopify'
+import { Route as ExtractJobIdRouteImport } from './routes/extract.$jobId'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
@@ -28,19 +29,14 @@ const AistudioRoute = AistudioRouteImport.update({
   path: '/aistudio',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ChatRoute = ChatRouteImport.update({
+  id: '/chat',
+  path: '/chat',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ExtractRoute = ExtractRouteImport.update({
   id: '/extract',
   path: '/extract',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const ExtractJobIdRoute = ExtractJobIdRouteImport.update({
-  id: '/extract/$jobId',
-  path: '/extract/$jobId',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const ShopifyRoute = ShopifyRouteImport.update({
-  id: '/shopify',
-  path: '/shopify',
   getParentRoute: () => rootRouteImport,
 } as any)
 const LibraryRoute = LibraryRouteImport.update({
@@ -48,65 +44,106 @@ const LibraryRoute = LibraryRouteImport.update({
   path: '/library',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ScoutRoute = ScoutRouteImport.update({
+  id: '/scout',
+  path: '/scout',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const SettingsRoute = SettingsRouteImport.update({
   id: '/settings',
   path: '/settings',
   getParentRoute: () => rootRouteImport,
 } as any)
-const ChatRoute = ChatRouteImport.update({
-  id: '/chat',
-  path: '/chat',
+const ShopifyRoute = ShopifyRouteImport.update({
+  id: '/shopify',
+  path: '/shopify',
   getParentRoute: () => rootRouteImport,
+} as any)
+const ExtractJobIdRoute = ExtractJobIdRouteImport.update({
+  id: '/$jobId',
+  path: '/$jobId',
+  getParentRoute: () => ExtractRoute,
 } as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/aistudio': typeof AistudioRoute
-  '/extract': typeof ExtractRoute
-  '/extract/$jobId': typeof ExtractJobIdRoute
-  '/extract/$jobId': typeof ExtractJobIdRoute
-  '/extract/$jobId': typeof ExtractJobIdRoute
-  '/shopify': typeof ShopifyRoute
-  '/library': typeof LibraryRoute
-  '/settings': typeof SettingsRoute
   '/chat': typeof ChatRoute
+  '/extract': typeof ExtractRouteWithChildren
+  '/library': typeof LibraryRoute
+  '/scout': typeof ScoutRoute
+  '/settings': typeof SettingsRoute
+  '/shopify': typeof ShopifyRoute
+  '/extract/$jobId': typeof ExtractJobIdRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/aistudio': typeof AistudioRoute
-  '/extract': typeof ExtractRoute
-  '/shopify': typeof ShopifyRoute
-  '/library': typeof LibraryRoute
-  '/settings': typeof SettingsRoute
   '/chat': typeof ChatRoute
+  '/extract': typeof ExtractRouteWithChildren
+  '/library': typeof LibraryRoute
+  '/scout': typeof ScoutRoute
+  '/settings': typeof SettingsRoute
+  '/shopify': typeof ShopifyRoute
+  '/extract/$jobId': typeof ExtractJobIdRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
   '/aistudio': typeof AistudioRoute
-  '/extract': typeof ExtractRoute
-  '/shopify': typeof ShopifyRoute
-  '/library': typeof LibraryRoute
-  '/settings': typeof SettingsRoute
   '/chat': typeof ChatRoute
+  '/extract': typeof ExtractRouteWithChildren
+  '/library': typeof LibraryRoute
+  '/scout': typeof ScoutRoute
+  '/settings': typeof SettingsRoute
+  '/shopify': typeof ShopifyRoute
+  '/extract/$jobId': typeof ExtractJobIdRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
-  fullPaths: '/' | '/aistudio' | '/extract' | '/extract/$jobId' | '/shopify' | '/library' | '/settings' | '/chat'
+  fullPaths:
+    | '/'
+    | '/aistudio'
+    | '/chat'
+    | '/extract'
+    | '/library'
+    | '/scout'
+    | '/settings'
+    | '/shopify'
+    | '/extract/$jobId'
   fileRoutesByTo: FileRoutesByTo
-  to: '/' | '/aistudio' | '/extract' | '/extract/$jobId' | '/shopify' | '/library' | '/settings' | '/chat'
-  id: '__root__' | '/' | '/aistudio' | '/extract' | '/extract/$jobId' | '/shopify' | '/library' | '/settings' | '/chat'
+  to:
+    | '/'
+    | '/aistudio'
+    | '/chat'
+    | '/extract'
+    | '/library'
+    | '/scout'
+    | '/settings'
+    | '/shopify'
+    | '/extract/$jobId'
+  id:
+    | '__root__'
+    | '/'
+    | '/aistudio'
+    | '/chat'
+    | '/extract'
+    | '/library'
+    | '/scout'
+    | '/settings'
+    | '/shopify'
+    | '/extract/$jobId'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
   AistudioRoute: typeof AistudioRoute
-  ExtractRoute: typeof ExtractRoute
-  ExtractJobIdRoute: typeof ExtractJobIdRoute
-  ShopifyRoute: typeof ShopifyRoute
-  LibraryRoute: typeof LibraryRoute
-  SettingsRoute: typeof SettingsRoute
   ChatRoute: typeof ChatRoute
+  ExtractRoute: typeof ExtractRouteWithChildren
+  LibraryRoute: typeof LibraryRoute
+  ScoutRoute: typeof ScoutRoute
+  SettingsRoute: typeof SettingsRoute
+  ShopifyRoute: typeof ShopifyRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -125,25 +162,18 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AistudioRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/chat': {
+      id: '/chat'
+      path: '/chat'
+      fullPath: '/chat'
+      preLoaderRoute: typeof ChatRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/extract': {
       id: '/extract'
       path: '/extract'
       fullPath: '/extract'
       preLoaderRoute: typeof ExtractRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/extract/$jobId': {
-      id: '/extract/$jobId'
-      path: '/extract/$jobId'
-      fullPath: '/extract/$jobId'
-      preLoaderRoute: typeof ExtractJobIdRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/shopify': {
-      id: '/shopify'
-      path: '/shopify'
-      fullPath: '/shopify'
-      preLoaderRoute: typeof ShopifyRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/library': {
@@ -153,6 +183,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof LibraryRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/scout': {
+      id: '/scout'
+      path: '/scout'
+      fullPath: '/scout'
+      preLoaderRoute: typeof ScoutRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/settings': {
       id: '/settings'
       path: '/settings'
@@ -160,25 +197,43 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof SettingsRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/chat': {
-      id: '/chat'
-      path: '/chat'
-      fullPath: '/chat'
-      preLoaderRoute: typeof ChatRouteImport
+    '/shopify': {
+      id: '/shopify'
+      path: '/shopify'
+      fullPath: '/shopify'
+      preLoaderRoute: typeof ShopifyRouteImport
       parentRoute: typeof rootRouteImport
+    }
+    '/extract/$jobId': {
+      id: '/extract/$jobId'
+      path: '/$jobId'
+      fullPath: '/extract/$jobId'
+      preLoaderRoute: typeof ExtractJobIdRouteImport
+      parentRoute: typeof ExtractRoute
     }
   }
 }
 
+interface ExtractRouteChildren {
+  ExtractJobIdRoute: typeof ExtractJobIdRoute
+}
+
+const ExtractRouteChildren: ExtractRouteChildren = {
+  ExtractJobIdRoute: ExtractJobIdRoute,
+}
+
+const ExtractRouteWithChildren =
+  ExtractRoute._addFileChildren(ExtractRouteChildren)
+
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   AistudioRoute: AistudioRoute,
-  ExtractRoute: ExtractRoute,
-  ExtractJobIdRoute: ExtractJobIdRoute,
-  ShopifyRoute: ShopifyRoute,
-  LibraryRoute: LibraryRoute,
-  SettingsRoute: SettingsRoute,
   ChatRoute: ChatRoute,
+  ExtractRoute: ExtractRouteWithChildren,
+  LibraryRoute: LibraryRoute,
+  ScoutRoute: ScoutRoute,
+  SettingsRoute: SettingsRoute,
+  ShopifyRoute: ShopifyRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)
