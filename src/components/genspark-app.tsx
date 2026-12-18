@@ -1748,7 +1748,6 @@ function AppsPanel({
           <AppTile label="AI MEDIA STUDIO" onClick={() => onPick("__OPEN_AI_STUDIO__")} />
           <AppTile label="EXTRACT EMAIL" onClick={() => onPick("__OPEN_JOURNAL_EXTRACT__")} />
           <AppTile label="SHOPIFY EXTRACT" onClick={() => onPick("__OPEN_SHOPIFY_EXTRACT__")} />
-          <AppTile label="MEGA SCOUT" onClick={() => onPick("__OPEN_MEGA_SCOUT__")} />
         </Section>
         <Section label="GENERAL">
           <AppTile label="Super Agent" onClick={() => onPick("Super agent: what should we extract next?")} />
@@ -1777,6 +1776,17 @@ function AppsPanel({
           </button>
           <button type="button" onClick={onUpload} className="h-11 px-3 text-sm text-muted">
             Upload file
+          </button>
+        </div>
+        <div className="mt-1 flex justify-end border-t border-line pt-1">
+          <button
+            type="button"
+            onClick={() => onPick("__OPEN_MEGA_SCOUT__")}
+            className="inline-flex h-9 items-center gap-2 rounded-xl px-2 text-[11px] text-muted hover:bg-surface-2 hover:text-fg"
+            title="Mega Scout"
+          >
+            <Mini symbol="spark" />
+            MEGA SCOUT
           </button>
         </div>
       </div>
