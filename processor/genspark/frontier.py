@@ -199,14 +199,96 @@ def url_in_scope(url: str, seed: str) -> bool:
         return False
     host = (u.hostname or "").lower()
     seed_host = (s.hostname or "").lower()
+    base_path = (urlparse(_journal_base(seed)).path or "").rstrip("/")
     if host != seed_host:
         # External PDF repositories are allowed only for real bitstreams.
-        return host in ("rua.ua.es",) and "bitstream" in (u.path or "").lower()
-    base_path = (urlparse(_journal_base(seed)).path or "").rstrip("/")
+        if host == "rua.ua.es" and "bitstream" in (u.path or "").lower():
+            return True
+        # A site-root seed covers every journal on the install, including
+        # journals served from sibling subdomains (caos.library.* etc.).
+        if not base_path and seed_host:
+            parent = ".".join(seed_host.split(".")[-2:])
+            return host == parent or host.endswith("." + parent)
+        return False
     if not base_path:
         return True
     path = (u.path or "").rstrip("/")
     return path == base_path or path.startswith(base_path + "/")
+
+
+def _install_root(url: str) -> str:
+    """Return the site root when the URL points at an install, not a journal."""
+    try:
+        p = urlparse((url or "").strip())
+    except Exception:
+        return ""
+    path = (p.path or "").rstrip("/")
+    if path in ("", "/index.php"):
+        return f"{p.scheme}://{p.netloc}".lower()
+    return ""
+
+
+def _job_journal_seeds(job: dict[str, Any]) -> list[str]:
+    """Journal base URLs for a job (all journals when the seed is a site root)."""
+    raw: list[str] = []
+    source_url = str(job.get("sourceUrl") or "").strip()
+    if source_url.startswith("http"):
+        raw.append(source_url)
+    for line in str(job.get("sourceText") or "").splitlines():
+        line = line.strip()
+        if line.startswith("http"):
+            raw.append(line)
+    out: list[str] = []
+    seen: set[str] = set()
+    for u in raw:
+        root = _install_root(u)
+        base = _journal_base(u).rstrip("/")
+        if not base.startswith("http"):
+            continue
+        if root and base.lower() == root:
+            continue  # install root itself is not a journal
+        key = base.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(base)
+    return out[:30]
+
+
+def discover_job_seed_urls(
+    job: dict[str, Any], *, deadline_seconds: float = 90.0
+) -> tuple[list[str], list[str]]:
+    """Discover issue URLs and OAI article URLs for every journal of a job."""
+    seeds = _job_journal_seeds(job)
+    if not seeds:
+        seed = str(job.get("sourceUrl") or "").strip()
+        if not seed.startswith("http"):
+            for line in str(job.get("sourceText") or "").splitlines():
+                line = line.strip()
+                if line.startswith("http"):
+                    seed = line
+                    break
+        if seed.startswith("http"):
+            seeds = [seed]
+    end = time.monotonic() + deadline_seconds
+    issues: list[str] = []
+    articles: list[str] = []
+    for js in seeds:
+        if time.monotonic() > end:
+            break
+        try:
+            issues += discover_issues_from_seed(js)
+        except Exception:
+            pass
+        if time.monotonic() > end:
+            break
+        try:
+            from genspark.journal_nav import discover_oai_articles
+
+            articles += discover_oai_articles(js, limit=400)
+        except Exception:
+            pass
+    return list(dict.fromkeys(issues)), list(dict.fromkeys(articles))
 
 
 def enqueue_urls(
@@ -879,31 +961,24 @@ def seed_job_frontier(job: dict[str, Any]) -> int:
     seed = (job.get("sourceUrl") or "").strip()
     if seed.startswith("http") and seed not in urls:
         urls.insert(0, seed)
-    # expand archive enumeration from seed
-    lookup = seed or (urls[0] if urls else "")
-    extra = discover_issues_from_seed(lookup)
-    for u in extra:
-        if u not in urls:
-            urls.append(u)
-    # Always seed the OJS archive page itself. If discovery timed out on a slow
-    # runner, workers can still open the archive through the frontier.
-    if lookup.startswith("http"):
-        archive_url = f"{_journal_base(lookup).rstrip('/')}/issue/archive"
+    # Expand archive + OAI discovery for every journal of the job. When the
+    # seed is a site root, sourceText lists the individual journals.
+    jseeds = _job_journal_seeds(job)
+    if not jseeds and seed.startswith("http"):
+        jseeds = [seed]
+    for js in jseeds:
+        archive_url = f"{js.rstrip('/')}/issue/archive"
         if archive_url not in urls:
             urls.append(archive_url)
+    issue_extra, oai_articles = discover_job_seed_urls(job)
+    for u in issue_extra:
+        if u not in urls:
+            urls.append(u)
     added = enqueue_urls(job_id, urls, kind="issue", rank_base=0)
     # OAI-PMH is the standard OJS article index. It gives every article URL
     # even when the theme has no archive page or custom pagination.
-    oai_articles: list[str] = []
-    if lookup.startswith("http"):
-        try:
-            from genspark.journal_nav import discover_oai_articles
-
-            oai_articles = discover_oai_articles(lookup, limit=400)
-        except Exception:
-            oai_articles = []
-        if oai_articles:
-            added += enqueue_urls(job_id, oai_articles, kind="article", rank_base=5000)
+    if oai_articles:
+        added += enqueue_urls(job_id, oai_articles, kind="article", rank_base=5000)
     return added
 
 
@@ -969,11 +1044,12 @@ def run_frontier_bulk(job: dict[str, Any], worker_id: str, deadline: float) -> d
         # nothing to claim
         pending = pending_or_leased(job_id)
         if pending == 0:
-            # try one more discovery expansion from sourceUrl
+            # try one more discovery expansion from every journal of the job
             seed = (job.get("sourceUrl") or "").strip()
-            more = discover_issues_from_seed(seed, max_pages=40) if seed else []
+            more_issues, more_articles = discover_job_seed_urls(job, deadline_seconds=45.0)
             # only enqueue truly new
-            added = enqueue_urls(job_id, more, kind="issue", rank_base=10_000)
+            added = enqueue_urls(job_id, more_issues, kind="issue", rank_base=10_000)
+            added += enqueue_urls(job_id, more_articles, kind="article", rank_base=15_000)
             if added:
                 queue.patch(job_id, stage=f"Re-enumerated +{added} issue URLs", progress=15)
                 idle_rounds = 0
@@ -1099,20 +1175,12 @@ def _try_finish_bulk(job_id: str, worker_id: str, target: int) -> None:
         job = db.jobs.find_one({"id": job_id}, {"sourceUrl": 1, "sourceText": 1}) or {}
         seed = (job.get("sourceUrl") or "").strip()
         added = 0
-        if seed:
-            try:
-                more = discover_issues_from_seed(seed, max_pages=40)
-                added = enqueue_urls(job_id, more, kind="issue", rank_base=30_000)
-            except Exception as exc:  # noqa: BLE001
-                print(f"[{worker_id}] re-enumerate failed: {exc}", flush=True)
-        if seed and added == 0:
-            try:
-                from genspark.journal_nav import discover_oai_articles
-
-                oai = discover_oai_articles(seed, limit=400)
-                added = enqueue_urls(job_id, oai, kind="article", rank_base=35_000)
-            except Exception as exc:  # noqa: BLE001
-                print(f"[{worker_id}] OAI enumerate failed: {exc}", flush=True)
+        try:
+            more_issues, more_articles = discover_job_seed_urls(job, deadline_seconds=45.0)
+            added = enqueue_urls(job_id, more_issues, kind="issue", rank_base=30_000)
+            added += enqueue_urls(job_id, more_articles, kind="article", rank_base=35_000)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[{worker_id}] re-enumerate failed: {exc}", flush=True)
         if added:
             db.jobs.update_one({"id": job_id}, {"$set": {"finisher": "", "finisherAt": "", "updatedAt": _iso()}})
             queue.patch(job_id, stage=f"Re-enumerated +{added} issue URLs", progress=15)
