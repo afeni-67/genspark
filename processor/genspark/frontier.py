@@ -168,6 +168,47 @@ def fetch_pdf(url: str, *, slow: bool = False) -> tuple[bytes, str]:
     return data, url
 
 
+def _job_scope_seed(job_id: str) -> str:
+    """Journal seed URL for a job, used to reject other journals on the host."""
+    try:
+        job = queue.db().jobs.find_one(
+            {"id": job_id}, {"sourceUrl": 1, "sourceText": 1}
+        ) or {}
+    except Exception:
+        return ""
+    seed = str(job.get("sourceUrl") or "").strip()
+    if not seed.startswith("http"):
+        for line in str(job.get("sourceText") or "").splitlines():
+            line = line.strip()
+            if line.startswith("http"):
+                seed = line
+                break
+    return seed if seed.startswith("http") else ""
+
+
+def url_in_scope(url: str, seed: str) -> bool:
+    """True when a URL belongs to the same journal install as the seed."""
+    if not seed:
+        return True
+    try:
+        u = urlparse(url)
+        s = urlparse(seed)
+    except Exception:
+        return True
+    if u.scheme not in ("http", "https"):
+        return False
+    host = (u.hostname or "").lower()
+    seed_host = (s.hostname or "").lower()
+    if host != seed_host:
+        # External PDF repositories are allowed only for real bitstreams.
+        return host in ("rua.ua.es",) and "bitstream" in (u.path or "").lower()
+    base_path = (urlparse(_journal_base(seed)).path or "").rstrip("/")
+    if not base_path:
+        return True
+    path = (u.path or "").rstrip("/")
+    return path == base_path or path.startswith(base_path + "/")
+
+
 def enqueue_urls(
     job_id: str,
     urls: list[str],
@@ -175,13 +216,18 @@ def enqueue_urls(
     kind: str = "issue",
     rank_base: int = 0,
     recovered: bool = False,
+    scope_seed: str | None = None,
 ) -> int:
     ensure_indexes()
     db = queue.db()
+    if scope_seed is None:
+        scope_seed = _job_scope_seed(job_id)
     n = 0
     for i, raw in enumerate(urls):
         u = (raw or "").strip()
         if not u.startswith("http"):
+            continue
+        if scope_seed and not url_in_scope(u, scope_seed):
             continue
         doc = {
             "job": job_id,
@@ -246,15 +292,16 @@ def mark_done(job_id: str, key: str) -> None:
 
 
 def mark_retry(job_id: str, key: str, attempts: int, *, slow: bool = True) -> None:
-    # backoff 2 / 10 / 30 minutes
-    mins = 2 if attempts <= 1 else (10 if attempts == 2 else 30)
+    # Short backoff (10s / 30s / 90s). Long delays used to freeze a bulk job
+    # at its current email count while every worker waited for one retry.
     if attempts >= 4:
         queue.db().frontier.update_one(
             {"job": job_id, "key": key},
             {"$set": {"state": "failed", "updatedAt": _iso(), "owner": "", "lease": "", "slow": True}},
         )
         return
-    nb = _iso(_now() + timedelta(minutes=mins))
+    secs = 10 if attempts <= 1 else (30 if attempts == 2 else 90)
+    nb = _iso(_now() + timedelta(seconds=secs))
     queue.db().frontier.update_one(
         {"job": job_id, "key": key},
         {
