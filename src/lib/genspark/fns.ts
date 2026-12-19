@@ -25,6 +25,7 @@ import {
 import { fetchGeminiModels, generateGeminiReply } from "./gemini-api.server";
 import {
   scoutConnectGmail,
+  scoutDisconnectGmail,
   scoutMarkRepliesSeen,
   scoutSendEmail,
   scoutStatus,
@@ -242,6 +243,14 @@ export const connectScoutGmail = createServerFn({ method: "POST" })
       .parse(input),
   )
   .handler(async ({ data }) => scoutConnectGmail(data.ownerId || "public", data.slot));
+
+export const disconnectScoutGmail = createServerFn({ method: "POST" })
+  .validator((input: unknown) =>
+    z
+      .object({ ownerId: z.string().max(64).optional(), slot: z.number().int().min(1).max(15) })
+      .parse(input),
+  )
+  .handler(async ({ data }) => scoutDisconnectGmail(data.ownerId || "public", data.slot));
 
 export const sendScoutEmail = createServerFn({ method: "POST" })
   .validator((input: unknown) =>

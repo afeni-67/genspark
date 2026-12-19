@@ -58,6 +58,7 @@ import {
   removeWorkspaceGeminiKey,
   toggleWorkspaceGeminiKey,
   connectScoutGmail,
+  disconnectScoutGmail,
   getScoutStatus,
   markScoutRepliesSeen,
   sendScoutEmail,
@@ -3108,6 +3109,29 @@ function MegaScoutPage({ onBack, ownerId }: { onBack: () => void; ownerId?: stri
     }
   }
 
+  async function disconnectSlot(slot: number) {
+    setError("");
+    setNote("");
+    setSlotState((p) => ({ ...p, [slot]: "Disconnecting…" }));
+    try {
+      const res = await disconnectScoutGmail({ data: { ownerId, slot } });
+      if (res.disconnected) {
+        setNote(`Slot ${slot} disconnected.`);
+        await refreshStatus();
+      } else {
+        setError(res.error || "Could not disconnect that Gmail account.");
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not disconnect that Gmail account.");
+    } finally {
+      setSlotState((p) => {
+        const next = { ...p };
+        delete next[slot];
+        return next;
+      });
+    }
+  }
+
   async function onUploadFile(file: File) {
     try {
       const text = await file.text();
@@ -3515,10 +3539,19 @@ function MegaScoutPage({ onBack, ownerId }: { onBack: () => void; ownerId?: stri
                   </div>
                   <div className="mt-3 flex justify-center">
                     {connected ? (
-                      <span className="inline-flex h-11 max-w-full items-center gap-2 rounded-xl border border-green-200 bg-green-50 px-4 text-xs font-bold text-green-800">
-                        <span className="grid size-5 shrink-0 place-items-center rounded-full bg-white text-sm font-black text-[#4285F4] shadow-sm">G</span>
-                        <span className="truncate">{slot?.email || `Gmail · ${slot?.alias}`}</span>
-                      </span>
+                      <div className="flex items-center gap-2">
+                        <span className="inline-flex h-11 max-w-full items-center gap-2 rounded-xl border border-green-200 bg-green-50 px-4 text-xs font-bold text-green-800">
+                          <span className="grid size-5 shrink-0 place-items-center rounded-full bg-white text-sm font-black text-[#4285F4] shadow-sm">G</span>
+                          <span className="truncate">{slot?.email || `Gmail · ${slot?.alias}`}</span>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void disconnectSlot(n)}
+                          className="inline-flex h-11 items-center rounded-xl border border-red-200 bg-red-50 px-3 text-xs font-bold text-red-700 hover:bg-red-100"
+                        >
+                          Disconnect
+                        </button>
+                      </div>
                     ) : (
                       <button
                         type="button"

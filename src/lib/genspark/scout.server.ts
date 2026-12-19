@@ -1067,6 +1067,34 @@ function publicReply(r: ReplyDoc): ScoutReply {
   };
 }
 
+export async function scoutDisconnectGmail(
+  ownerId: string,
+  slot: number,
+): Promise<{ configured: boolean; disconnected?: boolean; error?: string }> {
+  if (!composioConfigured()) {
+    return {
+      configured: false,
+      error: "Composio is not configured. Add COMPOSIO_API_KEY (Render → Environment) first.",
+    };
+  }
+  const alias = `slot-${slot}`;
+  const listed = await listAccounts(ownerId, "gmail");
+  if (!listed.ok) {
+    return { configured: true, error: listed.error || "Could not list Gmail accounts." };
+  }
+  const acc = listed.accounts.find((a) => a.alias === alias);
+  if (!acc?.id) {
+    return { configured: true, disconnected: true };
+  }
+  const res = await composio(`/connected_accounts/${encodeURIComponent(acc.id)}?revoke_on_delete=true`, {
+    method: "DELETE",
+  });
+  if (!res.ok) {
+    return { configured: true, error: res.error || "Could not disconnect that Gmail account." };
+  }
+  return { configured: true, disconnected: true };
+}
+
 export async function scoutConnectGmail(
   ownerId: string,
   slot: number,
