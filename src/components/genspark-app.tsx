@@ -3205,10 +3205,19 @@ function MegaScoutPage({ onBack, ownerId }: { onBack: () => void; ownerId?: stri
       }
     };
 
+    const waitUntil = async (target: number) => {
+      while (sendingRef.current && Date.now() < target) {
+        await new Promise((r) =>
+          window.setTimeout(r, Math.min(5000, Math.max(0, target - Date.now()))),
+        );
+      }
+    };
+
     const worker = async (slot: number) => {
-      const queue = queues.get(slot) || [];
-      for (const to of queue) {
-        if (!sendingRef.current) break;
+      const queue = [...(queues.get(slot) || [])];
+      let idx = 0;
+      while (sendingRef.current && idx < queue.length) {
+        const to = queue[idx]!;
         setSlotState((p) => ({ ...p, [slot]: `Sending to ${to}` }));
         try {
           const res = await sendScoutEmail({
@@ -3220,6 +3229,13 @@ function MegaScoutPage({ onBack, ownerId }: { onBack: () => void; ownerId?: stri
               body: (body.trim() || "Hello,").replaceAll("{{email}}", to),
             },
           });
+          if (res.limitReached) {
+            const target = res.resetsAt ? new Date(res.resetsAt).getTime() : Date.now() + 24 * 60 * 60 * 1000;
+            setSlotState((p) => ({ ...p, [slot]: "Daily limit reached; waiting to resume" }));
+            await waitUntil(target);
+            void refreshStatus();
+            continue;
+          }
           if (res.ok) sent += 1;
           else failed += 1;
         } catch {
@@ -3228,6 +3244,7 @@ function MegaScoutPage({ onBack, ownerId }: { onBack: () => void; ownerId?: stri
         void refreshStatus();
         // Slower, human-like pace per slot: one email every 5–30 seconds.
         await wait(Math.max(1, speedRef.current) * 1000);
+        idx += 1;
       }
       setSlotState((p) => ({ ...p, [slot]: "Idle" }));
     };
@@ -3567,7 +3584,7 @@ function MegaScoutPage({ onBack, ownerId }: { onBack: () => void; ownerId?: stri
                   <div className="mt-3 flex items-center justify-center gap-3 text-xs text-slate-600">
                     <span className="inline-flex items-center gap-1">
                       <Mail className="size-3.5 text-[#2563eb]" /> Today:{" "}
-                      <strong className="text-slate-900">{status?.todayBySlot?.[String(n)] ?? 0}</strong>
+                      <strong className="text-slate-900">{status?.todayBySlot?.[String(n)] ?? 0}/250</strong>
                     </span>
                     <span className="h-3 w-px bg-slate-200" />
                     <span className="inline-flex items-center gap-1">

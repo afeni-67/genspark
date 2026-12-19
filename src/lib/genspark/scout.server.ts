@@ -19,6 +19,7 @@ import { createHash } from "node:crypto";
 import { MongoClient } from "mongodb";
 
 const COMPOSIO_BASE = "https://backend.composio.dev/api/v3.1";
+const DAILY_SLOT_LIMIT = 250;
 const AUTO_SYNC_MS = 60_000;
 const REPLY_SYNC_DAYS = 60;
 const DEFAULT_ALERT_EMAIL = "abiodunafeni149@gmail.com";
@@ -1174,9 +1175,24 @@ export async function scoutSendEmail(input: {
   to: string;
   subject: string;
   body: string;
-}): Promise<{ ok: boolean; error?: string; accountId?: string }> {
+}): Promise<{ ok: boolean; error?: string; accountId?: string; limitReached?: boolean; resetsAt?: string }> {
   if (!composioConfigured()) {
     return { ok: false, error: "Composio is not configured. Add COMPOSIO_API_KEY first." };
+  }
+  const startOfToday = new Date();
+  startOfToday.setHours(0, 0, 0, 0);
+  const sends = await readSends(input.ownerId);
+  const sentToday = sends.filter(
+    (s) => s.status === "sent" && s.slot === input.slot && s.at.getTime() >= startOfToday.getTime(),
+  ).length;
+  if (sentToday >= DAILY_SLOT_LIMIT) {
+    const resetsAt = new Date(startOfToday.getTime() + 24 * 60 * 60 * 1000);
+    return {
+      ok: false,
+      limitReached: true,
+      resetsAt: resetsAt.toISOString(),
+      error: `Slot ${input.slot} reached its daily limit of ${DAILY_SLOT_LIMIT} emails. It resumes after ${resetsAt.toISOString()}.`,
+    };
   }
   const to = input.to.trim().toLowerCase();
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)) {
