@@ -358,7 +358,7 @@ async function writeSettings(ownerId: string, patch: Partial<SettingsDoc>): Prom
 }
 
 function composioKey(): string {
-  return (process.env.COMPOSIO_API_KEY || "").trim();
+  return (process.env.COMPOSIO_API_KEY || process.env.COMPOSIO_KEY || "").trim();
 }
 
 export function composioConfigured(): boolean {
@@ -428,6 +428,41 @@ async function composio(
       error: err instanceof Error ? err.message : "Composio request failed",
     };
   }
+}
+
+async function ensureAuthConfig(
+  toolkitSlug: string,
+  label: string,
+): Promise<{ ok: boolean; id?: string; error?: string }> {
+  const configs = await composio(`/auth_configs?toolkit_slug=${encodeURIComponent(toolkitSlug)}&limit=5`);
+  if (!configs.ok) return { ok: false, error: configs.error || "Could not reach Composio." };
+  const items = Array.isArray(configs.json.items)
+    ? (configs.json.items as Record<string, unknown>[])
+    : Array.isArray(configs.json.data)
+      ? (configs.json.data as Record<string, unknown>[])
+      : [];
+  const found = items.find((c) => c && typeof c.id === "string" && c.id) as Record<string, unknown> | undefined;
+  if (found && typeof found.id === "string") return { ok: true, id: found.id };
+
+  // No auth config yet: create one with Composio managed auth.
+  const created = await composio(`/auth_configs`, {
+    method: "POST",
+    body: {
+      toolkit: { slug: toolkitSlug },
+      auth_config: { type: "use_composio_managed_auth", name: label },
+    },
+  });
+  if (created.ok) {
+    const ac = created.json.auth_config as Record<string, unknown> | undefined;
+    const id = (ac && typeof ac.id === "string" && ac.id) || (typeof created.json.id === "string" && created.json.id) || "";
+    if (id) return { ok: true, id };
+  }
+  return {
+    ok: false,
+    error:
+      created.error ||
+      `No ${label} auth config in Composio and Composio managed auth is not available for this toolkit.`,
+  };
 }
 
 type ConnectedAccount = {
@@ -777,24 +812,16 @@ export async function scoutConnectWhatsapp(
     if (isActive(existing)) return { configured: true, connected: true };
   }
 
-  const configs = await composio(`/auth_configs?toolkit_slug=whatsapp&limit=5`);
-  if (!configs.ok) {
-    return { configured: true, error: configs.error || "Could not reach Composio." };
-  }
-  const cfgItems = Array.isArray(configs.json.items)
-    ? (configs.json.items as Record<string, unknown>[])
-    : Array.isArray(configs.json.data)
-      ? (configs.json.data as Record<string, unknown>[])
-      : [];
-  const authConfigId =
-    (cfgItems[0] && typeof cfgItems[0].id === "string" && (cfgItems[0].id as string)) || "";
-  if (!authConfigId) {
+  const cfg = await ensureAuthConfig("whatsapp", "WhatsApp");
+  if (!cfg.ok || !cfg.id) {
     return {
       configured: true,
       error:
+        cfg.error ||
         "No WhatsApp auth config in Composio. Enable the WhatsApp toolkit in your Composio project, then try again.",
     };
   }
+  const authConfigId = cfg.id;
   const link = await composio(`/connected_accounts/link`, {
     method: "POST",
     body: { auth_config_id: authConfigId, user_id: userFor(ownerId), alias: "alerts" },
@@ -1235,23 +1262,14 @@ export async function scoutConnectGmail(
   }
 
   // Fallback: auth config + connected account link.
-  const configs = await composio(`/auth_configs?toolkit_slug=gmail&limit=5`);
-  if (!configs.ok) {
-    return { configured: true, error: session.error || configs.error || "Could not reach Composio." };
-  }
-  const cfgItems = Array.isArray(configs.json.items)
-    ? (configs.json.items as Record<string, unknown>[])
-    : Array.isArray(configs.json.data)
-      ? (configs.json.data as Record<string, unknown>[])
-      : [];
-  const authConfigId =
-    (cfgItems[0] && typeof cfgItems[0].id === "string" && (cfgItems[0].id as string)) || "";
-  if (!authConfigId) {
+  const cfg = await ensureAuthConfig("gmail", "Gmail");
+  if (!cfg.ok || !cfg.id) {
     return {
       configured: true,
-      error: "No Gmail auth config in Composio. Enable the Gmail toolkit in your Composio project.",
+      error: session.error || cfg.error || "No Gmail auth config in Composio. Enable the Gmail toolkit in your Composio project.",
     };
   }
+  const authConfigId = cfg.id;
   const link = await composio("/connected_accounts/link", {
     method: "POST",
     body: { auth_config_id: authConfigId, user_id: userId, alias },
