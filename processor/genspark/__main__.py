@@ -270,6 +270,7 @@ def handle(job: dict, wid: str) -> None:
                     break
 
             # Process next batch
+            queue.beat(wid, "busy", 0, job_id)
             batch = remaining[:batch_size]
             with ThreadPoolExecutor(max_workers=min(batch_size, len(batch))) as pool:
                 futs = {pool.submit(extract_source, "", u, mode): u for u in batch}
@@ -439,18 +440,31 @@ def run_loop(max_runtime_seconds: int = 5 * 3600 + 45 * 60, idle_sleep: float | 
                 queue.reclaim_stale()
             job = queue.claim_next(wid, job_types=job_types)
             if not job:
-                # All matrix workers help drain a running bulk job's frontier.
+                # Idle matrix workers may help a running bulk job briefly, but
+                # leave slots for other jobs. Each job keeps its own claimer.
                 if is_matrix and (not job_types or "email-extraction" in job_types):
                     helper = queue.find_helpable_bulk()
                     if helper:
-                        from genspark.frontier import run_frontier_help
+                        try:
+                            max_helpers = max(0, int(os.environ.get("FRONTIER_MAX_HELPERS") or 4))
+                        except Exception:
+                            max_helpers = 4
+                        busy_here = 0
+                        try:
+                            busy_here = queue.live_workers_on_job(helper.get("id") or "")
+                        except Exception:
+                            busy_here = 0
+                        if max_helpers > 0 and busy_here < 1 + max_helpers:
+                            from genspark.frontier import run_frontier_help
 
-                        print(
-                            f"[{wid}] joining bulk job {helper.get('id')} as helper",
-                            flush=True,
-                        )
-                        queue.beat(wid, "busy", claimed, helper.get("id") or "")
-                        run_frontier_help(helper, wid, time.time() + 5 * 3600 + 30 * 60)
+                            print(
+                                f"[{wid}] joining bulk job {helper.get('id')} as helper ({busy_here}/{1 + max_helpers})",
+                                flush=True,
+                            )
+                            queue.beat(wid, "busy", claimed, helper.get("id") or "")
+                            # Short help window: return to the queue quickly so a
+                            # new job never waits behind a long bulk crawl.
+                            run_frontier_help(helper, wid, time.time() + 120)
                 queue.beat(wid, "idle", claimed)
                 time.sleep(poll_sleep)
                 continue

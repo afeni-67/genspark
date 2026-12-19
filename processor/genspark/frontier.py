@@ -145,14 +145,19 @@ def fetch_pdf(url: str, *, slow: bool = False) -> tuple[bytes, str]:
             r'citation_pdf_url"\s+content="([^"]+)"',
             r'href=["\'](https?://[^"\']*bitstream[^"\']+)["\']',
             r'href=["\']([^"\']*article/download/[^"\']+)["\']',
-            r'href=["\']([^"\']*/article/view/(\d+)/(\d+)[^"\']*)["\']',
+            r'href=["\']([^"\']*/article/view/([^/"\']+)/([^/"\']+)[^"\']*)["\']',
             r'(https?://rua\.ua\.es/bitstreams/[^\s"\']+/download)',
         ):
             m = re.search(pat, wrap, re.I)
             if m:
-                target = urljoin(url, m.group(1))
+                target = urljoin(url, m.group(1).replace("&amp;", "&"))
                 if '/article/view/' in target:
-                    target = re.sub(r'/article/view/(\d+)/(\d+)', r'/article/download/\1/\2', target, count=1)
+                    target = re.sub(
+                        r'/article/view/([^/?#]+)/([^/?#]+)',
+                        r'/article/download/\1/\2',
+                        target,
+                        count=1,
+                    )
                 data, ctype = tough_get(target, timeout=35.0, retries=3)
                 if data[:4] == b"%PDF":
                     break
@@ -544,23 +549,36 @@ def _extract_issue_links(base_url: str, html: str) -> list[str]:
 
 
 def _extract_pdf_links(base_url: str, html: str) -> list[str]:
-    """Article/PDF links from an issue page. One URL per article."""
+    """Article/PDF links from an issue or article page. One URL per article.
+
+    Handles all common OJS URL shapes: numeric IDs, custom slugs
+    (/article/view/v068i02/3168), download routes, citation_pdf_url meta tags,
+    and direct .pdf / bitstream links.
+    """
     pdfs: list[str] = []
+    # citation_pdf_url is the official OJS article-PDF pointer.
+    for pat in (
+        r'citation_pdf_url"\s+content="([^"]+)"',
+        r'content="([^"]+)"[^>]*name="citation_pdf_url"',
+        r"citation_pdf_url'\s+content='([^']+)'",
+    ):
+        for m in re.finditer(pat, html, re.I):
+            pdfs.append(urljoin(base_url, m.group(1).replace("&amp;", "&")))
     try:
         from genspark.extractor import _issue_pdf_urls
 
-        pdfs = list(_issue_pdf_urls(base_url, html) or [])
+        pdfs.extend(list(_issue_pdf_urls(base_url, html) or []))
     except Exception:
-        pdfs = []
+        pass
     for href in re.findall(r'href=["\']([^"\']+)["\']', html, re.I):
-        abs_u = urljoin(base_url, href).split("#")[0]
+        abs_u = urljoin(base_url, href.replace("&amp;", "&")).split("#")[0]
         low = abs_u.lower()
         if (
-            re.search(r"/article/view/\d+/\d+", low)
+            re.search(r"/article/view/[^/]+/[^/?#]+", low)
             or "/article/download/" in low
-            or low.endswith(".pdf")
+            or ".pdf" in low.split("?")[0]
             or "bitstream" in low
-            or re.search(r"/article/view/\d+$", low)
+            or re.search(r"/article/view/[^/?#]+$", low)
         ):
             pdfs.append(abs_u)
     # Prefer a galley/download URL for each article; skip the bare article page
@@ -568,16 +586,19 @@ def _extract_pdf_links(base_url: str, html: str) -> list[str]:
     by_article: dict[str, str] = {}
     extras: list[str] = []
     for u in pdfs:
-        m = re.search(r"(https?://[^/]+(?:/index\.php/[^/]+)?)/article/view/(\d+)/(\d+)", u)
+        m = re.search(
+            r"(https?://[^/]+(?:/index\.php/[^/]+)?)/article/view/([^/?#]+)/([^/?#]+)",
+            u,
+        )
         if m:
             c = f"{m.group(1)}/article/download/{m.group(2)}/{m.group(3)}"
             by_article.setdefault(m.group(2), c)
             continue
-        md = re.search(r"/article/download/(\d+)(?:/(\d+))?", u)
+        md = re.search(r"/article/download/([^/?#]+)(?:/([^/?#]+))?", u)
         if md:
             by_article.setdefault(md.group(1), u)
             continue
-        mv = re.search(r"/article/view/(\d+)$", u)
+        mv = re.search(r"/article/view/([^/?#]+)$", u)
         if mv:
             by_article.setdefault(mv.group(1), u)
             continue
@@ -588,7 +609,7 @@ def _extract_pdf_links(base_url: str, html: str) -> list[str]:
         if u not in seen:
             seen.add(u)
             out.append(u)
-    return out[:120]
+    return out[:150]
 
 
 def expand_issue_page(page_url: str) -> tuple[str, list[str]]:
@@ -605,9 +626,13 @@ def expand_issue_page(page_url: str) -> tuple[str, list[str]]:
     low_url = page_url.lower()
     issue_links = _extract_issue_links(page_url, html)
     pdf_links = _extract_pdf_links(page_url, html)
+    # Article pages can show issue links in the sidebar. Always read them as
+    # article → PDF pages, never as issue archives.
+    if "/article/view/" in low_url or "/article/download/" in low_url:
+        return "pdf", pdf_links
     # An issue/view page lists papers, not child issues. Sidebars on article
     # pages also show issue links, so only treat archive-like pages as listings.
-    is_issue_page = "/issue/view/" in low_url
+    is_issue_page = re.search(r"/issue/(view|download)/", low_url) is not None
     is_archive = (
         "/issue/archive" in low_url
         or re.search(r"/issues?/?$", low_url) is not None
@@ -819,7 +844,20 @@ def seed_job_frontier(job: dict[str, Any]) -> int:
         archive_url = f"{_journal_base(lookup).rstrip('/')}/issue/archive"
         if archive_url not in urls:
             urls.append(archive_url)
-    return enqueue_urls(job_id, urls, kind="issue", rank_base=0)
+    added = enqueue_urls(job_id, urls, kind="issue", rank_base=0)
+    # OAI-PMH is the standard OJS article index. It gives every article URL
+    # even when the theme has no archive page or custom pagination.
+    oai_articles: list[str] = []
+    if lookup.startswith("http"):
+        try:
+            from genspark.journal_nav import discover_oai_articles
+
+            oai_articles = discover_oai_articles(lookup, limit=400)
+        except Exception:
+            oai_articles = []
+        if oai_articles:
+            added += enqueue_urls(job_id, oai_articles, kind="article", rank_base=5000)
+    return added
 
 
 def run_frontier_bulk(job: dict[str, Any], worker_id: str, deadline: float) -> dict[str, Any]:
@@ -841,8 +879,16 @@ def run_frontier_bulk(job: dict[str, Any], worker_id: str, deadline: float) -> d
 
     last_emails_n = -1
     last_emails_at = 0.0
+    last_beat = 0.0
     idle_rounds = 0
     while time.time() < deadline:
+        now_b = time.time()
+        if now_b - last_beat >= 15:
+            last_beat = now_b
+            try:
+                queue.beat(worker_id, "busy", 0, job_id)
+            except Exception:
+                pass
         cur = queue.db().jobs.find_one({"id": job_id}, {"status": 1}) or {}
         if cur.get("status") not in ("running", "queued"):
             return {"summary": "stopped", "count": unique_count(job_id)}
@@ -1012,6 +1058,14 @@ def _try_finish_bulk(job_id: str, worker_id: str, target: int) -> None:
                 added = enqueue_urls(job_id, more, kind="issue", rank_base=30_000)
             except Exception as exc:  # noqa: BLE001
                 print(f"[{worker_id}] re-enumerate failed: {exc}", flush=True)
+        if seed and added == 0:
+            try:
+                from genspark.journal_nav import discover_oai_articles
+
+                oai = discover_oai_articles(seed, limit=400)
+                added = enqueue_urls(job_id, oai, kind="article", rank_base=35_000)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[{worker_id}] OAI enumerate failed: {exc}", flush=True)
         if added:
             db.jobs.update_one({"id": job_id}, {"$set": {"finisher": "", "finisherAt": "", "updatedAt": _iso()}})
             queue.patch(job_id, stage=f"Re-enumerated +{added} issue URLs", progress=15)
@@ -1083,7 +1137,15 @@ def run_frontier_help(job: dict[str, Any], worker_id: str, deadline: float) -> d
         processed = 0
         last_emails_n = -1
         last_emails_at = 0.0
+        last_beat = 0.0
         while time.time() < deadline:
+            now_b = time.time()
+            if now_b - last_beat >= 15:
+                last_beat = now_b
+                try:
+                    queue.beat(worker_id, "busy", 0, job_id)
+                except Exception:
+                    pass
             cur = db.jobs.find_one({"id": job_id}, {"status": 1}) or {}
             if cur.get("status") != "running":
                 break

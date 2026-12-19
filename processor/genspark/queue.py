@@ -286,6 +286,17 @@ def maybe_fire_scheduled() -> None:
     print(f"dispatched overlap processor {slot}; next window {iso(following)}", flush=True)
 
 
+def live_workers_on_job(job_id: str, max_age_seconds: int = 40) -> int:
+    cutoff = iso(now() - timedelta(seconds=max_age_seconds))
+    return db().workers.count_documents(
+        {
+            "kind": "github",
+            "lastSeen": {"$gt": cutoff},
+            "currentJobId": job_id,
+        }
+    )
+
+
 def find_helpable_bulk(max_age_minutes: int = 20) -> dict[str, Any] | None:
     """Return a running bulk job whose frontier still has pending items.
 

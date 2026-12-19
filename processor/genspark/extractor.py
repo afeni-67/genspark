@@ -452,7 +452,7 @@ def _issue_pdf_urls(start_url: str, html: str) -> list[str]:
                 continue
             path = href.lower().split("?")[0]
             text = (anchor.get_text(" ", strip=True) or "").lower()
-            if re.search(r"/article/view/\d+/\d+/?$", path) or re.search(r"/article/download/\d+", path):
+            if re.search(r"/article/view/[^/]+/[^/]+/?$", path) or re.search(r"/article/download/[^/]+(?:/[^/]+)?", path):
                 out.append(href)
                 continue
             if path.endswith(".pdf") or "/issues/files/" in path or "citation_pdf_url" in href:
@@ -651,22 +651,22 @@ def extract_source(text: str = "", url: str = "", mode: str = "emails-only") -> 
                     if not href.lower().endswith(".pdf"):
                         continue
 
-                # Direct galley: /article/view/123/456  (RAEI style PDF button)
-                gm = re.search(r"/article/view/(\d+)/(\d+)/?$", href)
+                # Direct galley: /article/view/123/456 or /article/view/v068i02/3168
+                gm = re.search(r"/article/view/([^/?#]+)/([^/?#]+)/?$", href)
                 if gm:
                     galley_pdfs.append(href)
                     article_ids.append(gm.group(1))
                     continue
 
-                # Article landing: /article/view/123
-                m = re.search(r"/article/view/(\d+)/?$", href)
+                # Article landing: /article/view/123 or /article/view/v068i02
+                m = re.search(r"/article/view/([^/?#]+)/?$", href)
                 if m:
                     article_ids.append(m.group(1))
                     article_urls.append(href)
                     continue
 
                 # Classic download path
-                if re.search(r"/article/download/\d+", href, re.I):
+                if re.search(r"/article/download/[^/?#]+", href, re.I):
                     galley_pdfs.append(href)
                     continue
 
@@ -741,9 +741,9 @@ def extract_source(text: str = "", url: str = "", mode: str = "emails-only") -> 
                 meta = re.search(r'citation_pdf_url"\s+content="([^"]+)"', ahtml, re.I)
                 if meta:
                     found_pdfs.append(urljoin(art_url, meta.group(1)))
-                for gm in re.finditer(r'href=["\']([^"\']*article/view/\d+/\d+[^"\']*)["\']', ahtml, re.I):
+                for gm in re.finditer(r'href=["\']([^"\']*article/view/[^/"\']+/[^/"\']+[^"\']*)["\']', ahtml, re.I):
                     found_pdfs.append(urljoin(art_url, gm.group(1).replace("&amp;", "&")))
-                for dm in re.finditer(r'href=["\']([^"\']*article/download/\d+[^"\']*)["\']', ahtml, re.I):
+                for dm in re.finditer(r'href=["\']([^"\']*article/download/[^"\']*)["\']', ahtml, re.I):
                     found_pdfs.append(urljoin(art_url, dm.group(1).replace("&amp;", "&")))
                 for pm in re.finditer(r'href=["\']([^"\']+\.pdf[^"\']*)["\']', ahtml, re.I):
                     href = urljoin(art_url, pm.group(1))
@@ -777,7 +777,7 @@ def extract_source(text: str = "", url: str = "", mode: str = "emails-only") -> 
                 found_blobs.append((art_url, _html_text_with_authors(ahtml, 20000)))
                 return found_pdfs, found_pages, found_blobs
 
-            generic_urls = [u for u in article_urls[:80] if not re.search(r"/article/view/\d+", u)]
+            generic_urls = [u for u in article_urls[:80] if not re.search(r"/article/view/[^/?#]+", u)]
             with ThreadPoolExecutor(max_workers=8) as pool:
                 futs = [pool.submit(_resolve_article, aid) for aid in article_ids[:100]]
                 futs += [pool.submit(_resolve_generic, u) for u in generic_urls]
@@ -812,7 +812,7 @@ def extract_source(text: str = "", url: str = "", mode: str = "emails-only") -> 
                     # Keep the OJS install prefix (e.g. /index.php/IJLLIS) so
                     # sites with a journal path also rewrite view -> download.
                     mview = re.search(
-                        r"(https?://[^/]+(?:/index\.php/[^/]+)?)/article/view/(\d+)/(\d+)", pdf
+                        r"(https?://[^/]+(?:/index\.php/[^/]+)?)/article/view/([^/?#]+)/([^/?#]+)", pdf
                     )
                     if mview:
                         base, aid, gid = mview.group(1), mview.group(2), mview.group(3)

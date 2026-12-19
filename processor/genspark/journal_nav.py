@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 import urllib.error
 import urllib.request
 from typing import Any
@@ -381,6 +382,81 @@ def groq_recover_links(url: str, error: str = "", kind: str = "pdf", limit: int 
         except Exception:
             pass
     return out[:limit]
+
+
+def _oai_endpoints(seed: str) -> list[str]:
+    """Candidate OAI-PMH endpoints for an OJS journal."""
+    try:
+        from genspark.frontier import _journal_base
+
+        jbase = _journal_base(seed).rstrip("/")
+    except Exception:
+        return []
+    p = urlparse(seed)
+    root = f"{p.scheme}://{p.netloc}"
+    out = [
+        f"{jbase}/oai",
+        f"{root}/oai",
+        f"{jbase}/index.php/oai",
+    ]
+    seen: set[str] = set()
+    return [u for u in out if u.startswith("http") and not (u in seen or seen.add(u))]
+
+
+def discover_oai_articles(seed: str, limit: int = 400, max_pages: int = 6) -> list[str]:
+    """Enumerate OJS articles through OAI-PMH.
+
+    OJS ships a standard OAI endpoint at /oai (or /index.php/<journal>/oai).
+    This works on every OJS theme/version, even when archive pagination is
+    custom, JavaScript driven, or behind clean URLs. Returns article view URLs.
+    """
+    seed = (seed or "").strip()
+    if not seed.startswith("http"):
+        return []
+    deadline = time.monotonic() + 35.0
+    found: list[str] = []
+    seen: set[str] = set()
+    for endpoint in _oai_endpoints(seed):
+        if time.monotonic() > deadline or len(found) >= limit:
+            break
+        url = f"{endpoint}?verb=ListRecords&metadataPrefix=oai_dc"
+        token = ""
+        page = 0
+        got_any = False
+        while page < max_pages and time.monotonic() < deadline and len(found) < limit:
+            page += 1
+            fetch_url = (
+                f"{endpoint}?verb=ListRecords&resumptionToken={token}"
+                if token
+                else url
+            )
+            try:
+                data, _ = tough_get(fetch_url, timeout=15, retries=2)
+                text = data.decode("utf-8", "ignore")
+            except Exception:
+                break
+            if "<OAI-PMH" not in text and "oai_dc" not in text:
+                break
+            got_any = True
+            for m in re.finditer(r"<dc:identifier>([^<]+)</dc:identifier>", text, re.I):
+                raw = m.group(1).strip()
+                if not raw.startswith("http"):
+                    continue
+                href = raw.replace("&amp;", "&").split("#")[0]
+                if not re.search(r"/article/view/[^/]+(/[^/?#]+)?", href, re.I):
+                    continue
+                if href not in seen:
+                    seen.add(href)
+                    found.append(href)
+                if len(found) >= limit:
+                    break
+            tm = re.search(r"<resumptionToken[^>]*>([^<]+)</resumptionToken>", text, re.I)
+            token = tm.group(1).strip() if tm else ""
+            if not token:
+                break
+        if got_any:
+            break
+    return found[:limit]
 
 
 def enrich_issue_pdfs(issue_url: str) -> list[str]:

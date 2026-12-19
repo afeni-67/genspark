@@ -1,4 +1,5 @@
 name: Genspark Processor
+run-name: Genspark ${{ inputs.mode || 'harness' }} · ${{ inputs.slot || 'run' }}
 
 # The website controller dispatches this workflow only when a processor is
 # missing. There is no schedule and no repository_dispatch: queued jobs never
@@ -24,9 +25,10 @@ on:
           - email-matrix
 
 concurrency:
-  # One harness and one email-matrix may run together. A second dispatch of the
-  # same mode joins the existing group instead of stacking runs.
-  group: genspark-processor-${{ github.event.inputs.mode || 'harness' }}
+  # Each slot is its own run window. The controller dispatches the next matrix
+  # 3 hours into the current one, so the two windows overlap for zero downtime.
+  # Duplicate dispatches of the same slot still join instead of stacking.
+  group: genspark-processor-${{ github.event.inputs.mode || 'harness' }}-${{ github.event.inputs.slot || 'default' }}
   cancel-in-progress: false
 
 permissions:
