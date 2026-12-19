@@ -164,6 +164,7 @@ function slimJob(job: Job, hotCap = 120): Job {
   return {
     ...job,
     emails: emails.slice(0, cap),
+    emailsTotal: typeof job.emailsTotal === "number" ? job.emailsTotal : emails.length,
     resultText: (job.resultText || "").slice(0, isHot ? 4000 : 500),
     pdfs: Array.isArray(job.pdfs) ? job.pdfs.slice(0, 30) : [],
   };
@@ -216,6 +217,21 @@ export async function progressSnapshot(input: {
       hotCap: 200,
       limit: 60,
     });
+  } catch {
+    return [];
+  }
+}
+
+export async function getJobEmails(id: string): Promise<EmailHit[]> {
+  const database = await db();
+  if (!database) {
+    const job = mem().jobs.find((j) => j.id === id);
+    return Array.isArray(job?.emails) ? (job!.emails as EmailHit[]) : [];
+  }
+  try {
+    const row = await database.collection("jobs").findOne({ id }, { projection: { emails: 1 } });
+    const emails = (row as unknown as { emails?: unknown } | null)?.emails;
+    return Array.isArray(emails) ? (emails as EmailHit[]) : [];
   } catch {
     return [];
   }

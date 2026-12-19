@@ -3,6 +3,7 @@ import { z } from "zod";
 import {
   armRelay,
   cancelJob,
+  getJobEmails as getJobEmailsStore,
   enqueue,
   enqueueJournalIssues,
   enqueueShopifyStores,
@@ -83,6 +84,10 @@ export const getWorkspaceProgress = createServerFn({ method: "GET" })
       .parse(input);
   })
   .handler(async ({ data }) => progressSnapshot(data));
+
+export const getJobEmails = createServerFn({ method: "GET" })
+  .validator((input: unknown) => z.object({ id: z.string().min(4).max(80) }).parse(input))
+  .handler(async ({ data }) => getJobEmailsStore(data.id));
 
 const enqueueSchema = z.object({
   type: z.enum(["email-extraction", "ai-agent", "shopify-extraction"]),

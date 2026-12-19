@@ -1039,6 +1039,7 @@ def run_frontier_bulk(job: dict[str, Any], worker_id: str, deadline: float) -> d
             patch: dict[str, Any] = {
                 "stage": f"Frontier… {uniq}" + (f"/{target}" if target else "") + " unique emails",
                 "progress": pct,
+                "emailsTotal": uniq,
             }
             now_t = time.time()
             if uniq != last_emails_n and (now_t - last_emails_at >= 0.8 or uniq - last_emails_n >= 5):

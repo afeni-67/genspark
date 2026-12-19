@@ -35,6 +35,7 @@ export type Job = {
   createdAt: string;
   updatedAt: string;
   emails: EmailHit[];
+  emailsTotal?: number;
   pdfs: string[];
   resultText: string;
   error: string;

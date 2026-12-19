@@ -298,7 +298,7 @@ def handle(job: dict, wid: str) -> None:
                     else:
                         pct = min(95, 10 + issues_done * 5)
                         stage = f"Extracting… {hits_now} emails · {issues_done} issues · {len(pdfs_all)} PDFs"
-                    patch_fields = {"stage": stage[:240], "progress": pct}
+                    patch_fields = {"stage": stage[:240], "progress": pct, "emailsTotal": hits_now}
                     # Full email array only every 3 issues — avoids multi-MB Mongo + Render polls
                     if issues_done % 3 == 0 or (target > 0 and hits_now >= target):
                         patch_fields["emails"] = list(merged.values())[:250]

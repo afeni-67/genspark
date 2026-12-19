@@ -40,6 +40,7 @@ import {
   armProcessorRelay,
   cancelWorkspaceJob,
   enqueueWorkspaceJob,
+  getJobEmails,
   getWorkspace,
   getWorkspaceProgress,
   probeJournal,
@@ -136,10 +137,17 @@ function useCountdown(end: number) {
   };
 }
 
-function downloadCsv(job: Job) {
+async function downloadCsv(job: Job) {
   const full = job.extractMode === "full-details";
   const header = full ? "author_name,email" : "email";
-  const lines = job.emails.map((hit: EmailHit) =>
+  let emails = job.emails || [];
+  try {
+    const fetched = await getJobEmails({ data: { id: job.id } });
+    if (Array.isArray(fetched) && fetched.length > emails.length) emails = fetched;
+  } catch {
+    /* fall back to slimmed emails */
+  }
+  const lines = emails.map((hit: EmailHit) =>
     (full ? [hit.name, hit.email] : [hit.email])
       .map((cell) => `"${String(cell).replaceAll('"', '""')}"`)
       .join(","),
@@ -1390,7 +1398,7 @@ function Library({
                 {job.status} · {job.stage}
               </p>
               <p className="mt-1 text-sm font-medium">
-                {(job.emails || []).length} email{(job.emails || []).length === 1 ? "" : "s"}
+                {(job.emailsTotal ?? (job.emails || []).length)} email{(job.emailsTotal ?? (job.emails || []).length) === 1 ? "" : "s"}
                 {job.targetEmails ? ` · target ${job.targetEmails}` : ""}
               </p>
               <div className="mt-3 flex gap-2">
@@ -2655,7 +2663,7 @@ function groupExtractionJobs(jobs: Job[]): (Job & { memberCount?: number })[] {
     if (j.bulkId) {
       const prev = bulkMap.get(j.bulkId);
       if (!prev) {
-        bulkMap.set(j.bulkId, { ...j, memberCount: 1, emails: [...(j.emails || [])] });
+        bulkMap.set(j.bulkId, { ...j, memberCount: 1, emails: [...(j.emails || [])], emailsTotal: j.emailsTotal ?? (j.emails || []).length });
       } else {
         prev.memberCount += 1;
         // Prefer bulk parent title (targetEmails / Bulk …)
@@ -2682,6 +2690,7 @@ function groupExtractionJobs(jobs: Job[]): (Job & { memberCount?: number })[] {
           if (!p || p.confidence < h.confidence) merged.set(h.email, h);
         }
         prev.emails = [...merged.values()];
+        prev.emailsTotal = prev.emails.length;
         if ((j.createdAt || "") > (prev.createdAt || "")) prev.createdAt = j.createdAt;
       }
     } else {
@@ -2816,7 +2825,7 @@ function EmailHistoryPanel({
             <p className="py-12 text-center text-sm text-muted">No extraction jobs in this filter.</p>
           ) : null}
           {filtered.map((job) => {
-            const n = (job.emails || []).length;
+            const n = job.emailsTotal ?? (job.emails || []).length;
             const key = job.bulkId || job.id;
             const open = openId === key;
             const live = job.status === "running" || job.status === "queued";
@@ -2896,10 +2905,17 @@ function EmailHistoryPanel({
                       <button
                         type="button"
                         className="mt-2 text-xs font-medium text-indigo"
-                        onClick={() => {
+                        onClick={async () => {
+                          let emails = job.emails || [];
+                          try {
+                            const fetched = await getJobEmails({ data: { id: job.id } });
+                            if (Array.isArray(fetched) && fetched.length > emails.length) emails = fetched;
+                          } catch {
+                            /* fall back */
+                          }
                           const csv = ["email,role,confidence,source"]
                             .concat(
-                              (job.emails || []).map(
+                              emails.map(
                                 (h) =>
                                   `"${h.email}","${h.role || ""}","${h.confidence}","${(h.source || "").replace(/"/g, "")}"`,
                               ),
@@ -3718,7 +3734,14 @@ function JournalExtractPage({
         if (cancelled) return;
         const job = jobs[0];
         if (!job) return;
-        const emails = (job.emails || []).filter((h) => isRealEmail(h.email));
+        let jobEmails = job.emails || [];
+        try {
+          const fetched = await getJobEmails({ data: { id: job.id } });
+          if (Array.isArray(fetched) && fetched.length > jobEmails.length) jobEmails = fetched;
+        } catch {
+          /* fall back */
+        }
+        const emails = jobEmails.filter((h) => isRealEmail(h.email));
         if (emails.length) {
           knownEmailsRef.current = emails;
           setLiveEmails((prev) => {
