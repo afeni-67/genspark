@@ -56,12 +56,15 @@ def reclaim_stale() -> int:
     No attempts cap: an old job that was requeued many times before must not
     stay stuck as "running" forever when its worker dies.
     """
-    cutoff = iso(now() - timedelta(minutes=12))
+    # Lease is refreshed on every patch (+4 min), so a lease that expired
+    # more than 60s ago means the worker is gone. Recover in ~5 minutes.
+    cutoff = iso(now() - timedelta(seconds=60))
     result = db().jobs.update_many(
         {
             "status": "running",
             "$or": [
                 {"leaseUntil": {"$lt": cutoff}},
+                {"leaseUntil": "", "updatedAt": {"$lt": cutoff}},
                 {"leaseUntil": {"$exists": False}, "updatedAt": {"$lt": cutoff}},
             ],
         },
@@ -103,7 +106,7 @@ def claim_next(worker_id: str, job_types: list[str] | None = None) -> dict[str, 
       - ["email-extraction"] → only email jobs (matrix workers)
       - ["ai-agent"] → only agent jobs
     """
-    lease = iso(now() + timedelta(minutes=10))
+    lease = iso(now() + timedelta(minutes=4))
     query: dict[str, Any] = {"status": "queued"}
     if job_types:
         if len(job_types) == 1:
@@ -134,7 +137,7 @@ def claim_next(worker_id: str, job_types: list[str] | None = None) -> dict[str, 
 
 def patch(job_id: str, **fields: Any) -> None:
     fields["updatedAt"] = iso()
-    fields["leaseUntil"] = iso(now() + timedelta(minutes=10))
+    fields["leaseUntil"] = iso(now() + timedelta(minutes=4))
     # Never let a late worker patch overwrite a finished job's status/stage.
     db().jobs.update_one(
         {"id": job_id, "status": {"$nin": ["completed", "failed", "cancelled"]}},
@@ -297,40 +300,49 @@ def live_workers_on_job(job_id: str, max_age_seconds: int = 40) -> int:
     )
 
 
-def find_helpable_bulk(max_age_minutes: int = 20) -> dict[str, Any] | None:
-    """Return a running bulk job whose frontier still has pending items.
+def find_helpable_bulk(max_age_minutes: int = 720) -> dict[str, Any] | None:
+    """Return a running bulk job an idle matrix worker can help or finish.
 
     Matrix workers call this when they have no queued job to claim, so all 15
     workers drain the same bulk frontier instead of only the worker that
-    claimed the job.
+    claimed the job. Also returns orphaned running jobs (no live worker on the
+    job) even when every remaining item is leased or the job only needs its
+    finisher, so a dead run never leaves a job stuck as "running".
     """
     database = db()
-    cutoff = iso(now() - timedelta(minutes=max_age_minutes))
     try:
         candidates = database.jobs.find(
             {
                 "type": "email-extraction",
                 "status": "running",
                 "targetEmails": {"$gt": 0},
-                "updatedAt": {"$gte": cutoff},
             },
             {"emails": 0, "pdfs": 0, "resultText": 0},
         ).sort("updatedAt", -1).limit(4)
+        now_s = iso()
+        live_cutoff = iso(now() - timedelta(seconds=45))
         for job in candidates:
             jid = job.get("id") or ""
             if not jid:
                 continue
-            now_s = iso()
             if database.frontier.count_documents(
-                {
-                    "job": jid,
-                    "$or": [
-                        {"state": "pending"},
-                        {"state": "leased", "lease": {"$lt": now_s}},
-                    ],
-                },
+                {"job": jid, "state": "pending"}, limit=1
+            ):
+                return job
+            if database.frontier.count_documents(
+                {"job": jid, "state": "leased", "lease": {"$lt": now_s}},
                 limit=1,
             ):
+                return job
+            live_on_job = database.workers.count_documents(
+                {
+                    "kind": "github",
+                    "lastSeen": {"$gt": live_cutoff},
+                    "currentJobId": jid,
+                }
+            )
+            if live_on_job == 0:
+                # Orphaned: take it over, release dead leases and finish it.
                 return job
     except Exception:
         return None

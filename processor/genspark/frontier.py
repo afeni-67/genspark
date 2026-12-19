@@ -1002,6 +1002,7 @@ def run_frontier_bulk(job: dict[str, Any], worker_id: str, deadline: float) -> d
     last_emails_n = -1
     last_emails_at = 0.0
     last_beat = 0.0
+    last_release = 0.0
     idle_rounds = 0
     while time.time() < deadline:
         now_b = time.time()
@@ -1009,6 +1010,12 @@ def run_frontier_bulk(job: dict[str, Any], worker_id: str, deadline: float) -> d
             last_beat = now_b
             try:
                 queue.beat(worker_id, "busy", 0, job_id)
+            except Exception:
+                pass
+        if now_b - last_release >= 20:
+            last_release = now_b
+            try:
+                release_dead_leases(job_id)
             except Exception:
                 pass
         cur = queue.db().jobs.find_one({"id": job_id}, {"status": 1}) or {}
@@ -1163,6 +1170,8 @@ def _try_finish_bulk(job_id: str, worker_id: str, target: int) -> None:
         if cur_job.get("status") != "running":
             db.jobs.update_one({"id": job_id}, {"$set": {"finisher": "", "finisherAt": ""}})
             return
+        # Dead workers must not block completion with a leased item.
+        release_dead_leases(job_id)
         uniq = unique_count(job_id)
         if target > 0 and uniq >= target:
             hits = list_emails(job_id, limit=target)
@@ -1253,12 +1262,19 @@ def run_frontier_help(job: dict[str, Any], worker_id: str, deadline: float) -> d
         last_emails_n = -1
         last_emails_at = 0.0
         last_beat = 0.0
+        last_release = 0.0
         while time.time() < deadline:
             now_b = time.time()
             if now_b - last_beat >= 15:
                 last_beat = now_b
                 try:
                     queue.beat(worker_id, "busy", 0, job_id)
+                except Exception:
+                    pass
+            if now_b - last_release >= 20:
+                last_release = now_b
+                try:
+                    release_dead_leases(job_id)
                 except Exception:
                     pass
             cur = db.jobs.find_one({"id": job_id}, {"status": 1}) or {}
@@ -1309,11 +1325,11 @@ def run_frontier_help(job: dict[str, Any], worker_id: str, deadline: float) -> d
                 print(f"[{worker_id}] helper lane failed: {exc}", flush=True)
 
     try:
+        release_dead_leases(job_id)
         cur = db.jobs.find_one({"id": job_id}, {"status": 1, "claimedBy": 1}) or {}
         if cur.get("status") == "running" and pending_or_leased(job_id) == 0:
-            uniq = unique_count(job_id)
-            if (target > 0 and uniq >= target) or not _owner_alive(cur):
-                _try_finish_bulk(job_id, worker_id, target)
+            # Shared finisher lock makes this safe even if the owner is alive.
+            _try_finish_bulk(job_id, worker_id, target)
     except Exception:
         pass
     return {"summary": f"helper processed {total} items", "count": unique_count(job_id)}

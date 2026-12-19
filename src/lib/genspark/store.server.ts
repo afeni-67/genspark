@@ -450,6 +450,152 @@ async function processJob(job: Job) {
 
 let pumping = false;
 let lastEnsureAt = 0;
+let lastRotateAt = 0;
+const WAKE_AFTER_HOURS = 3;
+const ACTIVE_RUN = /^(in_progress|queued|waiting|pending|requested)$/;
+
+type GhRun = {
+  id: number;
+  status?: string;
+  created_at?: string;
+  run_started_at?: string;
+  display_title?: string;
+  name?: string;
+};
+
+/** Requeue jobs whose worker stopped refreshing the lease. Runs on Render. */
+async function reclaimStaleJobs(): Promise<number> {
+  const database = await db();
+  if (!database) return 0;
+  const leaseCutoff = new Date(Date.now() - 60_000).toISOString();
+  const updatedCutoff = new Date(Date.now() - 10 * 60_000).toISOString();
+  const result = await database.collection("jobs").updateMany(
+    {
+      status: "running",
+      $or: [
+        { leaseUntil: { $gt: "", $lt: leaseCutoff } },
+        { leaseUntil: "", updatedAt: { $lt: updatedCutoff } },
+        { leaseUntil: { $exists: false }, updatedAt: { $lt: updatedCutoff } },
+      ],
+    },
+    {
+      $set: {
+        status: "queued",
+        stage: "Requeued after a stale claim — continuing",
+        claimedBy: "",
+        finisher: "",
+        finisherAt: "",
+        updatedAt: nowIso(),
+      },
+    },
+  );
+  if (result.modifiedCount) pushLog(`Requeued ${result.modifiedCount} stalled job(s).`);
+  return result.modifiedCount;
+}
+
+/**
+ * Render monitor: when the newest live 15-worker email-matrix run is at least
+ * 3 hours old, dispatch the next one. Runs inside the server loop every
+ * ~20-30s, so no external cron or GitHub schedule is needed.
+ */
+async function matrixRotationCheck(): Promise<void> {
+  const box = relayBox();
+  const token = (process.env.GITHUB_TOKEN || box.token || "").trim();
+  const repo = (process.env.GITHUB_REPO || box.repo || "").trim();
+  const branch = (process.env.GITHUB_BRANCH || box.branch || "main").trim() || "main";
+  if (!token || !repo.includes("/")) return;
+  const [owner, name] = repo.split("/");
+  const api = (path: string, init?: RequestInit) =>
+    fetch(`https://api.github.com${path}`, {
+      ...init,
+      headers: {
+        authorization: `Bearer ${token}`,
+        accept: "application/vnd.github+json",
+        "x-github-api-version": "2022-11-28",
+        "user-agent": "genspark-render-monitor",
+        ...(init?.body ? { "content-type": "application/json" } : {}),
+      },
+      signal: AbortSignal.timeout(15_000),
+    });
+  const runsRes = await api(
+    `/repos/${owner}/${name}/actions/workflows/genspark-processor.yml/runs?event=workflow_dispatch&per_page=20`,
+  );
+  if (!runsRes.ok) {
+    pushLog(`Render monitor: GitHub runs lookup failed (${runsRes.status}).`);
+    return;
+  }
+  const data = (await runsRes.json()) as { workflow_runs?: GhRun[] };
+  const active = (data.workflow_runs || []).filter((r) => ACTIVE_RUN.test(String(r.status || "")));
+  const matrix: GhRun[] = [];
+  for (const r of active) {
+    const label = `${r.display_title || ""} ${r.name || ""}`.toLowerCase();
+    if (/email[-\s]?matrix/.test(label)) {
+      matrix.push(r);
+      continue;
+    }
+    // Older runs have no descriptive title. Inspect their jobs.
+    try {
+      const jr = await api(`/repos/${owner}/${name}/actions/runs/${r.id}/jobs?per_page=30`);
+      if (!jr.ok) continue;
+      const jd = (await jr.json()) as { jobs?: { name?: string }[] };
+      if ((jd.jobs || []).some((j) => /email[-\s]?matrix/i.test(String(j.name || "")))) {
+        matrix.push(r);
+      }
+    } catch {
+      /* ignore this run */
+    }
+  }
+  if (matrix.length === 0) {
+    // Nothing live at all: keep the matrix up if there is queued work.
+    return;
+  }
+  if (matrix.some((r) => r.status !== "in_progress")) return; // next run already queued
+  const newest = [...matrix].sort(
+    (a, b) =>
+      new Date(b.run_started_at || b.created_at || 0).getTime() -
+      new Date(a.run_started_at || a.created_at || 0).getTime(),
+  )[0];
+  if (!newest) return;
+  const started = new Date(newest.run_started_at || newest.created_at || "").getTime();
+  const ageHours = (Date.now() - started) / 3_600_000;
+  if (Number.isNaN(ageHours) || ageHours < WAKE_AFTER_HOURS) return;
+
+  // One dispatch per 2 minutes across all server instances.
+  const database = await db();
+  if (database) {
+    const col = database.collection("processor_locks");
+    const key = "email-matrix-rotate";
+    const now = Date.now();
+    const cur = await col.findOne({ key });
+    if (cur && new Date(String(cur.expiresAt)).getTime() > now) return;
+    await col.updateOne(
+      { key },
+      { $set: { key, expiresAt: new Date(now + 120_000).toISOString(), at: nowIso() } },
+      { upsert: true },
+    );
+  }
+
+  const slot = `render-rotate-${Date.now().toString(36)}`;
+  try {
+    await dispatchWorkflow(token, repo, branch, slot, "email-matrix");
+    box.launches = [
+      {
+        at: nowIso(),
+        ok: true,
+        detail: `Render monitor started the next 15-worker matrix (current run is ${ageHours.toFixed(2)}h old).`,
+        slot,
+      },
+      ...box.launches,
+    ].slice(0, 12);
+    pushLog(
+      `Render monitor: current matrix is ${ageHours.toFixed(2)}h old — started the next one.`,
+    );
+    await persistRelay();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "dispatch failed";
+    pushLog(`Render monitor dispatch failed: ${msg}`);
+  }
+}
 
 async function tick() {
   if (pumping) return;
@@ -457,7 +603,21 @@ async function tick() {
   try {
     if (Date.now() - lastEnsureAt > 20_000) {
       lastEnsureAt = Date.now();
-      void ensureProcessors().catch(() => {});
+      void (async () => {
+        try {
+          await reclaimStaleJobs();
+          await ensureProcessors();
+          if (Date.now() - lastRotateAt > 20_000) {
+            lastRotateAt = Date.now();
+            await matrixRotationCheck();
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (!/aborted|ECONNRESET|AbortError/i.test(msg)) {
+            console.warn("[genspark-monitor]", msg.slice(0, 180));
+          }
+        }
+      })();
     }
     const remote = await remoteAlive();
     const worker = previewWorker();

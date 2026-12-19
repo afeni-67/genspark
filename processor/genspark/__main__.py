@@ -446,7 +446,9 @@ def run_loop(max_runtime_seconds: int = 5 * 3600 + 45 * 60, idle_sleep: float | 
                     helper = queue.find_helpable_bulk()
                     if helper:
                         try:
-                            max_helpers = max(0, int(os.environ.get("FRONTIER_MAX_HELPERS") or 4))
+                            # 15 matrix workers should all be able to help
+                            # the same bulk job (1 owner + 14 helpers).
+                            max_helpers = max(0, int(os.environ.get("FRONTIER_MAX_HELPERS") or 14))
                         except Exception:
                             max_helpers = 4
                         busy_here = 0

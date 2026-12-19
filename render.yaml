@@ -37,3 +37,19 @@ services:
       # Composio key — Mega Scout Gmail connectors (multi-account slots)
       - key: COMPOSIO_API_KEY
         sync: false
+
+  # Render-native scheduler: checks the live matrix every 15 minutes.
+  # /api/processor-wake starts the next 15-worker run when the current one is
+  # 3 hours old. This runs on Render, not on GitHub schedules.
+  - type: cron
+    name: genspark-processor-monitor
+    runtime: node
+    plan: starter
+    region: oregon
+    schedule: "*/15 * * * *"
+    buildCommand: "true"
+    startCommand: >-
+      node -e "fetch(process.env.WAKE_URL || 'https://genspark-web.onrender.com/api/processor-wake').then(r=>r.text()).then(t=>console.log(t)).catch(e=>{console.error(e);process.exit(1)})"
+    envVars:
+      - key: WAKE_URL
+        value: https://genspark-web.onrender.com/api/processor-wake
