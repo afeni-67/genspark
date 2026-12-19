@@ -3001,6 +3001,40 @@ function parseScoutEmails(raw: string): string[] {
   return out;
 }
 
+function scoutNamesFromRaw(raw: string): Map<string, string> {
+  const map = new Map<string, string>();
+  const re = /([^\n<>]+?)\s*<([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})>/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(raw)) !== null) {
+    const name = m[1].trim().replace(/^['"]|['"]$/g, "").trim();
+    if (name) map.set(m[2].toLowerCase(), name);
+  }
+  return map;
+}
+
+const GENERIC_EMAIL_LOCALS = new Set([
+  "info", "contact", "support", "admin", "administrator", "sales", "hello",
+  "team", "office", "mail", "webmaster", "postmaster", "noreply", "no-reply",
+  "notifications", "notification", "marketing", "billing", "accounts", "account",
+  "help", "enquiries", "enquiry", "inquiry", "inquiries",
+]);
+
+function nameForScoutEmail(email: string, names: Map<string, string>): string {
+  const explicit = names.get(email.toLowerCase());
+  if (explicit) return explicit;
+  const local = (email.split("@")[0] || "").trim();
+  const lower = local.toLowerCase();
+  if (!local || GENERIC_EMAIL_LOCALS.has(lower)) return "there";
+  const parts = local.split(/[._-]/).map((p) => p.replace(/\d+$/g, "").trim()).filter(Boolean);
+  if (parts.length === 0) return "there";
+  const cleaned = parts.map((p) => p.toLowerCase());
+  if (cleaned.some((p) => !/^[a-z]{2,}$/i.test(p))) return "there";
+  if (cleaned.length === 1) {
+    return cleaned[0].charAt(0).toUpperCase() + cleaned[0].slice(1);
+  }
+  return cleaned.map((p) => p.charAt(0).toUpperCase() + p.slice(1)).join(" ");
+}
+
 function MegaScoutPage({ onBack, ownerId }: { onBack: () => void; ownerId?: string }) {
   const [status, setStatus] = useState<ScoutData | null>(null);
   const [rawText, setRawText] = useState("");
@@ -3077,6 +3111,7 @@ function MegaScoutPage({ onBack, ownerId }: { onBack: () => void; ownerId?: stri
   }, [ownerId]);
 
   const recipients = useMemo(() => parseScoutEmails(rawText), [rawText]);
+  const recipientNames = useMemo(() => scoutNamesFromRaw(rawText), [rawText]);
   const slots = status?.slots ?? [];
   const connectedCount = slots.filter((s) => s.connected).length;
   const replyGroups = useMemo(() => {
@@ -3201,7 +3236,6 @@ function MegaScoutPage({ onBack, ownerId }: { onBack: () => void; ownerId?: stri
     let sent = 0;
     let failed = 0;
     const total = list.length;
-    const finalSubject = subject.trim() || "Hello";
 
     // Split recipients equally across the connected Gmail slots.
     const queues = new Map<number, string[]>();
@@ -3234,6 +3268,15 @@ function MegaScoutPage({ onBack, ownerId }: { onBack: () => void; ownerId?: stri
       let idx = 0;
       while (sendingRef.current && idx < queue.length) {
         const to = queue[idx]!;
+        const toName = nameForScoutEmail(to, recipientNames);
+        const finalSubject = (subject.trim() || "Hello")
+          .replaceAll("{{email}}", to)
+          .replace(/\{\{\s*name\s*\}\}/gi, toName)
+          .replace(/\{\s*name\s*\}/gi, toName);
+        const finalBody = (body.trim() || "Hello,")
+          .replaceAll("{{email}}", to)
+          .replace(/\{\{\s*name\s*\}\}/gi, toName)
+          .replace(/\{\s*name\s*\}/gi, toName);
         setSlotState((p) => ({ ...p, [slot]: `Sending to ${to}` }));
         try {
           const res = await sendScoutEmail({
@@ -3242,7 +3285,8 @@ function MegaScoutPage({ onBack, ownerId }: { onBack: () => void; ownerId?: stri
               slot,
               to,
               subject: finalSubject,
-              body: (body.trim() || "Hello,").replaceAll("{{email}}", to),
+              body: finalBody,
+              toName,
             },
           });
           if (res.limitReached) {
@@ -3657,7 +3701,7 @@ function MegaScoutPage({ onBack, ownerId }: { onBack: () => void; ownerId?: stri
               className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm outline-none focus:border-[#2563eb]"
             />
             <p className="mt-1 text-[11px] text-slate-500">
-              Use <code className="rounded bg-slate-100 px-1">{"{{email}}"}</code> to insert the recipient address.
+              Use <code className="rounded bg-slate-100 px-1">{"{{email}}"}</code> to insert the recipient address and <code className="rounded bg-slate-100 px-1">{"{name}"}</code> to insert the recipient name.
             </p>
             <div className="mt-4 flex justify-end gap-2">
               <button

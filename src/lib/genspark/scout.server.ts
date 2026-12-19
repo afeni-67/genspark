@@ -1169,12 +1169,43 @@ export async function scoutConnectGmail(
   return url ? { configured: true, url } : { configured: true, error: "Composio returned no Gmail sign-in link." };
 }
 
+const SCOUT_GENERIC_EMAIL_LOCALS = new Set([
+  "info", "contact", "support", "admin", "administrator", "sales", "hello",
+  "team", "office", "mail", "webmaster", "postmaster", "noreply", "no-reply",
+  "notifications", "notification", "marketing", "billing", "accounts", "account",
+  "help", "enquiries", "enquiry", "inquiry", "inquiries",
+]);
+
+function scoutNameForEmail(email: string, explicit?: string): string {
+  if (explicit && explicit.trim()) return explicit.trim();
+  const local = (email.split("@")[0] || "").trim();
+  const lower = local.toLowerCase();
+  if (!local || SCOUT_GENERIC_EMAIL_LOCALS.has(lower)) return "there";
+  const parts = local.split(/[._-]/).map((p) => p.replace(/\d+$/g, "").trim()).filter(Boolean);
+  if (parts.length === 0) return "there";
+  const cleaned = parts.map((p) => p.toLowerCase());
+  if (cleaned.some((p) => !/^[a-z]{2,}$/i.test(p))) return "there";
+  if (cleaned.length === 1) {
+    return cleaned[0].charAt(0).toUpperCase() + cleaned[0].slice(1);
+  }
+  return cleaned.map((p) => p.charAt(0).toUpperCase() + p.slice(1)).join(" ");
+}
+
+function applyScoutPlaceholders(text: string, to: string, toName?: string): string {
+  const name = scoutNameForEmail(to, toName);
+  return text
+    .replaceAll("{{email}}", to)
+    .replace(/\{\{\s*name\s*\}\}/gi, name)
+    .replace(/\{\s*name\s*\}/gi, name);
+}
+
 export async function scoutSendEmail(input: {
   ownerId: string;
   slot: number;
   to: string;
   subject: string;
   body: string;
+  toName?: string;
 }): Promise<{ ok: boolean; error?: string; accountId?: string; limitReached?: boolean; resetsAt?: string }> {
   if (!composioConfigured()) {
     return { ok: false, error: "Composio is not configured. Add COMPOSIO_API_KEY first." };
@@ -1198,6 +1229,8 @@ export async function scoutSendEmail(input: {
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)) {
     return { ok: false, error: "Invalid recipient email address." };
   }
+  const finalSubject = applyScoutPlaceholders(input.subject, to, input.toName);
+  const finalBody = applyScoutPlaceholders(input.body, to, input.toName);
   const listed = await listAccounts(input.ownerId, "gmail");
   if (!listed.ok) return { ok: false, error: listed.error || "Could not list Gmail accounts." };
   const acc = listed.accounts.find(
@@ -1208,8 +1241,8 @@ export async function scoutSendEmail(input: {
   }
   const res = await executeTool(input.ownerId, acc.id, "GMAIL_SEND_EMAIL", {
     recipient_email: to,
-    subject: input.subject,
-    body: input.body,
+    subject: finalSubject,
+    body: finalBody,
   });
   const failed = !res.ok;
   const errText = failed ? res.error || "Gmail send failed" : undefined;
@@ -1220,7 +1253,7 @@ export async function scoutSendEmail(input: {
     ownerId: input.ownerId,
     slot: input.slot,
     to,
-    subject: input.subject,
+    subject: finalSubject,
     status: failed ? "failed" : "sent",
     error: errText ? String(errText).slice(0, 300) : undefined,
     threadId: threadId || undefined,

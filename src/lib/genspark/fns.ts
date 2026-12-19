@@ -266,6 +266,7 @@ export const sendScoutEmail = createServerFn({ method: "POST" })
         to: z.string().email().max(200),
         subject: z.string().max(300),
         body: z.string().max(20_000),
+        toName: z.string().max(200).optional(),
       })
       .parse(input),
   )
