@@ -23,7 +23,16 @@ import {
   setGeminiKeyEnabled,
 } from "./gemini-keys.server";
 import { fetchGeminiModels, generateGeminiReply } from "./gemini-api.server";
-import { scoutConnectGmail, scoutSendEmail, scoutStatus } from "./scout.server";
+import {
+  scoutConnectGmail,
+  scoutConnectWhatsapp,
+  scoutMarkRepliesSeen,
+  scoutSaveWhatsapp,
+  scoutSendEmail,
+  scoutStatus,
+  scoutSyncReplies,
+  scoutTestWhatsapp,
+} from "./scout.server";
 
 export const getWorkspace = createServerFn({ method: "GET" })
   .validator((input: unknown) => {
@@ -250,6 +259,47 @@ export const sendScoutEmail = createServerFn({ method: "POST" })
       .parse(input),
   )
   .handler(async ({ data }) => scoutSendEmail({ ...data, ownerId: data.ownerId || "public" }));
+
+export const syncScoutReplies = createServerFn({ method: "POST" })
+  .validator((input: unknown) =>
+    z.object({ ownerId: z.string().max(64).optional() }).parse(input ?? {}),
+  )
+  .handler(async ({ data }) => scoutSyncReplies(data.ownerId || "public", true));
+
+export const markScoutRepliesSeen = createServerFn({ method: "POST" })
+  .validator((input: unknown) =>
+    z.object({ ownerId: z.string().max(64).optional() }).parse(input ?? {}),
+  )
+  .handler(async ({ data }) => scoutMarkRepliesSeen(data.ownerId || "public"));
+
+export const connectScoutWhatsapp = createServerFn({ method: "POST" })
+  .validator((input: unknown) =>
+    z.object({ ownerId: z.string().max(64).optional() }).parse(input ?? {}),
+  )
+  .handler(async ({ data }) => scoutConnectWhatsapp(data.ownerId || "public"));
+
+export const saveScoutWhatsapp = createServerFn({ method: "POST" })
+  .validator((input: unknown) =>
+    z
+      .object({
+        ownerId: z.string().max(64).optional(),
+        toNumber: z.string().max(40),
+        phoneNumberId: z.string().max(80).optional(),
+      })
+      .parse(input),
+  )
+  .handler(async ({ data }) =>
+    scoutSaveWhatsapp(data.ownerId || "public", {
+      toNumber: data.toNumber,
+      phoneNumberId: data.phoneNumberId,
+    }),
+  );
+
+export const testScoutWhatsapp = createServerFn({ method: "POST" })
+  .validator((input: unknown) =>
+    z.object({ ownerId: z.string().max(64).optional() }).parse(input ?? {}),
+  )
+  .handler(async ({ data }) => scoutTestWhatsapp(data.ownerId || "public"));
 
 export const chatWithGemini = createServerFn({ method: "POST" })
   .validator((input: unknown) =>

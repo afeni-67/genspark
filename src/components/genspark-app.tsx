@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   ArrowUp,
+  BadgeCheck,
   BookOpen,
+  Check,
   CloudUpload,
   List,
   Play,
@@ -22,11 +24,13 @@ import {
   LogOut,
   Mail,
   Menu,
+  MessageCircle,
   Mic,
   Moon,
   MoreHorizontal,
   Pencil,
   Plus,
+  RefreshCw,
   Settings,
   Share2,
   Sun,
@@ -55,8 +59,13 @@ import {
   removeWorkspaceGeminiKey,
   toggleWorkspaceGeminiKey,
   connectScoutGmail,
+  connectScoutWhatsapp,
   getScoutStatus,
+  markScoutRepliesSeen,
+  saveScoutWhatsapp,
   sendScoutEmail,
+  syncScoutReplies,
+  testScoutWhatsapp,
 } from "@/lib/genspark/fns";
 import {
   SAMPLE_SOURCE,
@@ -2982,18 +2991,25 @@ function parseScoutEmails(raw: string): string[] {
 function MegaScoutPage({ onBack, ownerId }: { onBack: () => void; ownerId?: string }) {
   const [status, setStatus] = useState<ScoutData | null>(null);
   const [rawText, setRawText] = useState("");
-  const [speed, setSpeed] = useState(1);
+  const [speed, setSpeed] = useState(30);
   const [active, setActive] = useState(false);
   const [slotState, setSlotState] = useState<Record<number, string>>({});
   const [note, setNote] = useState("");
   const [error, setError] = useState("");
   const [logOpen, setLogOpen] = useState(false);
   const [composeOpen, setComposeOpen] = useState(false);
+  const [responsesOpen, setResponsesOpen] = useState(false);
+  const [syncingReplies, setSyncingReplies] = useState(false);
+  const [whatsappOpen, setWhatsappOpen] = useState(false);
+  const [waNumber, setWaNumber] = useState("");
+  const [waPhoneId, setWaPhoneId] = useState("");
+  const [waNote, setWaNote] = useState("");
+  const [waError, setWaError] = useState("");
   const [subject, setSubject] = useState("");
   const [body, setBody] = useState("");
   const fileRef = useRef<HTMLInputElement>(null);
   const sendingRef = useRef(false);
-  const speedRef = useRef(1);
+  const speedRef = useRef(30);
 
   useEffect(() => {
     try {
@@ -3008,12 +3024,100 @@ function MegaScoutPage({ onBack, ownerId }: { onBack: () => void; ownerId?: stri
     speedRef.current = speed;
   }, [speed]);
 
+  useEffect(() => {
+    if (status?.whatsapp && !waNumber && status.whatsapp.toNumber) {
+      setWaNumber(status.whatsapp.toNumber);
+      if (status.whatsapp.phoneNumberId) setWaPhoneId(status.whatsapp.phoneNumberId);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [status?.whatsapp?.toNumber]);
+
   async function refreshStatus() {
     try {
       const next = await getScoutStatus({ data: { ownerId } });
       setStatus(next);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not read Mega Scout status.");
+    }
+  }
+
+  async function toggleResponses() {
+    const opening = !responsesOpen;
+    setResponsesOpen(opening);
+    if (opening) {
+      try {
+        await markScoutRepliesSeen({ data: { ownerId } });
+      } catch {
+        /* ignore */
+      }
+      await refreshStatus();
+    }
+  }
+
+  async function syncRepliesNow() {
+    setSyncingReplies(true);
+    setError("");
+    try {
+      const res = await syncScoutReplies({ data: { ownerId } });
+      if (!res.ok && res.error) setError(res.error);
+      else setNote(res.added ? `${res.added} new replies found.` : "No new replies yet.");
+      await refreshStatus();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not sync replies.");
+    } finally {
+      setSyncingReplies(false);
+    }
+  }
+
+  async function connectWhatsapp() {
+    setWaError("");
+    setWaNote("Opening WhatsApp Business…");
+    try {
+      const res = await connectScoutWhatsapp({ data: { ownerId } });
+      if (res.connected) {
+        setWaNote("WhatsApp Business is already connected.");
+        await refreshStatus();
+      } else if (res.url) {
+        window.open(res.url, "_blank", "noopener,noreferrer");
+        setWaNote("Approve WhatsApp Business access in the new tab, then come back.");
+      } else {
+        setWaError(res.error || "Could not start the WhatsApp connection.");
+        setWaNote("");
+      }
+    } catch (err) {
+      setWaError(err instanceof Error ? err.message : "Could not start the WhatsApp connection.");
+    }
+  }
+
+  async function saveWhatsapp() {
+    setWaError("");
+    setWaNote("");
+    try {
+      const res = await saveScoutWhatsapp({
+        data: { ownerId, toNumber: waNumber, phoneNumberId: waPhoneId || undefined },
+      });
+      if (!res.ok) {
+        setWaError(res.error || "Could not save the WhatsApp number.");
+        return;
+      }
+      if (res.warning) setWaNote(res.warning);
+      else setWaNote("WhatsApp alert number saved.");
+      await refreshStatus();
+    } catch (err) {
+      setWaError(err instanceof Error ? err.message : "Could not save the WhatsApp number.");
+    }
+  }
+
+  async function testWhatsapp() {
+    setWaError("");
+    setWaNote("Sending test message…");
+    try {
+      const res = await testScoutWhatsapp({ data: { ownerId } });
+      if (res.ok) setWaNote("Test message sent on WhatsApp.");
+      else setWaError(res.error || "Test WhatsApp message failed.");
+      await refreshStatus();
+    } catch (err) {
+      setWaError(err instanceof Error ? err.message : "Test WhatsApp message failed.");
     }
   }
 
@@ -3027,6 +3131,25 @@ function MegaScoutPage({ onBack, ownerId }: { onBack: () => void; ownerId?: stri
   const recipients = useMemo(() => parseScoutEmails(rawText), [rawText]);
   const slots = status?.slots ?? [];
   const connectedCount = slots.filter((s) => s.connected).length;
+  const replyGroups = useMemo(() => {
+    const map = new Map<string, { key: string; label: string; slot: number; items: ScoutData["replies"] }>();
+    for (const r of status?.replies ?? []) {
+      const key = r.accountEmail || `slot-${r.slot}`;
+      let group = map.get(key);
+      if (!group) {
+        const slotEmail = slots.find((s) => s.slot === r.slot)?.email || "";
+        group = {
+          key,
+          label: r.accountEmail || slotEmail || `Gmail slot ${r.slot}`,
+          slot: r.slot,
+          items: [],
+        };
+        map.set(key, group);
+      }
+      group.items.push(r);
+    }
+    return [...map.values()].sort((a, b) => a.slot - b.slot);
+  }, [status?.replies, slots]);
 
   async function connectSlot(slot: number) {
     setError("");
@@ -3104,18 +3227,33 @@ function MegaScoutPage({ onBack, ownerId }: { onBack: () => void; ownerId?: stri
     setNote("");
     sendingRef.current = true;
     setActive(true);
-    let nextIdx = 0;
     let sent = 0;
     let failed = 0;
     const total = list.length;
     const finalSubject = subject.trim() || "Hello";
 
+    // Split recipients equally across the connected Gmail slots.
+    const queues = new Map<number, string[]>();
+    const base = Math.floor(total / connected.length);
+    const extra = total % connected.length;
+    let cursor = 0;
+    connected.forEach((slot, i) => {
+      const size = base + (i < extra ? 1 : 0);
+      queues.set(slot, list.slice(cursor, cursor + size));
+      cursor += size;
+    });
+
+    const wait = async (ms: number) => {
+      const end = Date.now() + ms;
+      while (sendingRef.current && Date.now() < end) {
+        await new Promise((r) => window.setTimeout(r, Math.min(500, Math.max(0, end - Date.now()))));
+      }
+    };
+
     const worker = async (slot: number) => {
-      while (sendingRef.current) {
-        const idx = nextIdx;
-        nextIdx += 1;
-        if (idx >= total) break;
-        const to = list[idx]!;
+      const queue = queues.get(slot) || [];
+      for (const to of queue) {
+        if (!sendingRef.current) break;
         setSlotState((p) => ({ ...p, [slot]: `Sending to ${to}` }));
         try {
           const res = await sendScoutEmail({
@@ -3133,9 +3271,8 @@ function MegaScoutPage({ onBack, ownerId }: { onBack: () => void; ownerId?: stri
           failed += 1;
         }
         void refreshStatus();
-        await new Promise((r) =>
-          window.setTimeout(r, Math.max(120, Math.round(1000 / Math.max(0.2, speedRef.current)))),
-        );
+        // Slower, human-like pace per slot: one email every 5–30 seconds.
+        await wait(Math.max(1, speedRef.current) * 1000);
       }
       setSlotState((p) => ({ ...p, [slot]: "Idle" }));
     };
@@ -3224,10 +3361,39 @@ function MegaScoutPage({ onBack, ownerId }: { onBack: () => void; ownerId?: stri
               </button>
               <button
                 type="button"
+                onClick={() => void toggleResponses()}
+                className={`relative inline-flex h-14 items-center gap-2 rounded-xl border px-5 text-sm font-semibold shadow-sm ${
+                  responsesOpen
+                    ? "border-amber-400 bg-amber-50 text-amber-900"
+                    : "border-slate-200 bg-white hover:bg-slate-50"
+                }`}
+              >
+                <BadgeCheck className={`size-5 ${(status?.newReplies ?? 0) > 0 ? "text-amber-500" : "text-[#2563eb]"}`} />
+                Responses
+                {(status?.newReplies ?? 0) > 0 ? (
+                  <span className="absolute -right-2 -top-2 grid h-6 min-w-6 place-items-center rounded-full bg-gradient-to-br from-amber-300 to-amber-500 px-1.5 text-[11px] font-black text-amber-950 shadow ring-2 ring-white">
+                    {status?.newReplies}
+                  </span>
+                ) : null}
+              </button>
+              <button
+                type="button"
                 onClick={() => fileRef.current?.click()}
                 className="inline-flex h-14 items-center gap-2 rounded-xl bg-[#1d63f2] px-6 text-sm font-bold text-white shadow-md hover:bg-[#1552d4]"
               >
                 <Upload className="size-5" /> Upload
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setWhatsappOpen((v) => !v);
+                  setWaError("");
+                  setWaNote("");
+                }}
+                className="inline-flex h-14 items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 text-sm font-semibold shadow-sm hover:bg-slate-50"
+                title="WhatsApp reply alerts"
+              >
+                <MessageCircle className={`size-5 ${status?.whatsapp?.connected ? "text-green-600" : "text-[#2563eb]"}`} />
               </button>
             </div>
             <div />
@@ -3264,10 +3430,12 @@ function MegaScoutPage({ onBack, ownerId }: { onBack: () => void; ownerId?: stri
                   onChange={(e) => setSpeed(Number(e.target.value))}
                   className="h-full w-full bg-transparent text-sm font-medium outline-none"
                 >
-                  <option value={1}>1 email / sec</option>
-                  <option value={2}>2 emails / sec</option>
-                  <option value={3}>3 emails / sec</option>
-                  <option value={5}>5 emails / sec</option>
+                  <option value={30}>1 email / 30 sec</option>
+                  <option value={25}>1 email / 25 sec</option>
+                  <option value={20}>1 email / 20 sec</option>
+                  <option value={15}>1 email / 15 sec</option>
+                  <option value={10}>1 email / 10 sec</option>
+                  <option value={5}>1 email / 5 sec</option>
                 </select>
               </div>
             </div>
@@ -3309,6 +3477,168 @@ function MegaScoutPage({ onBack, ownerId }: { onBack: () => void; ownerId?: stri
               ) : (
                 <p className="mt-2 text-xs text-slate-500">No emails sent yet.</p>
               )}
+            </div>
+          ) : null}
+
+          {responsesOpen ? (
+            <div className="mt-4 rounded-2xl border border-amber-200 bg-white p-4 shadow-sm">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <BadgeCheck className="size-5 text-amber-500" />
+                  <h2 className="text-sm font-bold">Responses</h2>
+                  <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-600">
+                    {status?.replies?.length ?? 0} total · grouped by Gmail account
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={syncingReplies}
+                    onClick={() => void syncRepliesNow()}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-200 px-3 text-xs font-semibold hover:bg-slate-50 disabled:opacity-60"
+                  >
+                    <RefreshCw className={`size-3.5 ${syncingReplies ? "animate-spin" : ""}`} /> Sync now
+                  </button>
+                  <button type="button" onClick={() => setResponsesOpen(false)} className="text-xs text-slate-500">
+                    Close
+                  </button>
+                </div>
+              </div>
+              {status?.replyError ? (
+                <p className="mt-2 rounded-lg bg-red-50 px-3 py-2 text-xs text-red-700">{status.replyError}</p>
+              ) : null}
+              {replyGroups.length ? (
+                <div className="mt-3 space-y-4">
+                  {replyGroups.map((group) => (
+                    <div key={group.key} className="rounded-xl border border-slate-200">
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-t-xl bg-amber-50/70 px-3 py-2">
+                        <div className="flex items-center gap-2">
+                          <span className="grid size-6 place-items-center rounded-full bg-white text-xs font-black text-[#4285F4] shadow-sm ring-1 ring-slate-200">G</span>
+                          <span className="text-sm font-bold text-slate-800">{group.label}</span>
+                          <span className="rounded-full bg-white px-2 py-0.5 text-[11px] font-semibold text-slate-500 ring-1 ring-slate-200">
+                            Slot {group.slot}
+                          </span>
+                        </div>
+                        <span className="text-[11px] font-semibold text-amber-700">
+                          {group.items.length} {group.items.length === 1 ? "reply" : "replies"}
+                        </span>
+                      </div>
+                      <ul className="divide-y divide-slate-100">
+                        {group.items.map((reply) => (
+                          <li key={reply.id} className="px-3 py-2.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <p className="text-sm font-semibold text-slate-800">
+                                {reply.fromName || reply.fromEmail}{" "}
+                                {reply.fromName ? (
+                                  <span className="font-normal text-slate-500">&lt;{reply.fromEmail}&gt;</span>
+                                ) : null}
+                              </p>
+                              <time className="text-[11px] text-slate-500">
+                                {new Date(reply.receivedAt).toLocaleString()}
+                              </time>
+                            </div>
+                            <p className="mt-0.5 text-xs font-medium text-slate-700">{reply.subject || "(no subject)"}</p>
+                            {reply.snippet ? (
+                              <p className="mt-1 text-xs leading-relaxed text-slate-500">{reply.snippet}</p>
+                            ) : null}
+                            <p className="mt-1 text-[11px] text-slate-400">
+                              Reply to {reply.recipient} · sent from {group.label}
+                            </p>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="mt-3 text-xs text-slate-500">
+                  No replies yet. Mega Scout checks each connected Gmail inbox every minute and shows replies here, grouped by the Gmail account that sent the email.
+                </p>
+              )}
+            </div>
+          ) : null}
+
+          {whatsappOpen ? (
+            <div className="mt-4 rounded-2xl border border-green-200 bg-white p-4 shadow-sm">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <MessageCircle className="size-5 text-green-600" />
+                  <h2 className="text-sm font-bold">WhatsApp reply alerts</h2>
+                  <span
+                    className={`rounded-full px-2.5 py-0.5 text-[11px] font-bold ${
+                      status?.whatsapp?.connected ? "bg-green-100 text-green-700" : "bg-slate-100 text-slate-600"
+                    }`}
+                  >
+                    {status?.whatsapp?.connected ? "Connected" : "Not connected"}
+                  </span>
+                </div>
+                <button type="button" onClick={() => setWhatsappOpen(false)} className="text-xs text-slate-500">
+                  Close
+                </button>
+              </div>
+              <p className="mt-2 text-xs text-slate-500">
+                Connect WhatsApp Business with Composio. When a new reply arrives, Mega Scout sends one WhatsApp message to your number.
+              </p>
+              {waError ? (
+                <p className="mt-2 rounded-lg bg-red-50 px-3 py-2 text-xs text-red-700">{waError}</p>
+              ) : null}
+              {waNote ? (
+                <p className="mt-2 rounded-lg bg-blue-50 px-3 py-2 text-xs text-blue-800">{waNote}</p>
+              ) : null}
+              {status?.whatsapp?.lastAlertError ? (
+                <p className="mt-2 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800">
+                  Last alert error: {status.whatsapp.lastAlertError}
+                </p>
+              ) : null}
+              {status?.whatsapp?.lastAlertAt ? (
+                <p className="mt-2 text-[11px] text-slate-500">
+                  Last alert sent: {new Date(status.whatsapp.lastAlertAt).toLocaleString()}
+                </p>
+              ) : null}
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void connectWhatsapp()}
+                  className="inline-flex h-10 items-center gap-2 rounded-xl bg-[#1d63f2] px-4 text-sm font-bold text-white hover:bg-[#1552d4]"
+                >
+                  <MessageCircle className="size-4" />
+                  {status?.whatsapp?.connected ? "Reconnect WhatsApp" : "Connect WhatsApp Business"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void testWhatsapp()}
+                  className="inline-flex h-10 items-center gap-2 rounded-xl border border-slate-200 px-4 text-sm font-semibold hover:bg-slate-50"
+                >
+                  Send test alert
+                </button>
+              </div>
+              <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="block text-xs font-bold text-slate-700">Your WhatsApp number (with country code)</label>
+                  <input
+                    value={waNumber}
+                    onChange={(e) => setWaNumber(e.target.value)}
+                    placeholder="14155551234"
+                    className="mt-1 h-10 w-full rounded-xl border border-slate-300 px-3 text-sm outline-none focus:border-[#2563eb]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-700">Business phone number ID (optional)</label>
+                  <input
+                    value={waPhoneId}
+                    onChange={(e) => setWaPhoneId(e.target.value)}
+                    placeholder="Auto-detected after connect"
+                    className="mt-1 h-10 w-full rounded-xl border border-slate-300 px-3 text-sm outline-none focus:border-[#2563eb]"
+                  />
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => void saveWhatsapp()}
+                className="mt-3 inline-flex h-10 items-center gap-2 rounded-xl bg-green-600 px-4 text-sm font-bold text-white hover:bg-green-700"
+              >
+                <Check className="size-4" /> Save alert number
+              </button>
             </div>
           ) : null}
 
@@ -3395,7 +3725,7 @@ function MegaScoutPage({ onBack, ownerId }: { onBack: () => void; ownerId?: stri
           >
             <h2 className="text-lg font-bold">Activate Mega Scout</h2>
             <p className="mt-1 text-xs text-slate-500">
-              {recipients.length} recipients · {connectedCount} connected Gmail slots · {speed} email/sec per slot
+              {recipients.length} recipients · {connectedCount} connected Gmail slots · 1 email every {speed}s per slot · equal split across slots
             </p>
             <label className="mt-4 block text-xs font-bold text-slate-700">Subject</label>
             <input
