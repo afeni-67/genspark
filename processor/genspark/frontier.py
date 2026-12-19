@@ -454,13 +454,20 @@ def discover_issues_from_seed(seed: str, max_pages: int = 40) -> list[str]:
 
     found: list[str] = []
     seen: set[str] = set()
+    # Archive discovery must never stall the worker. On slow or blocked
+    # networks a bad fallback URL used to burn several minutes per page.
+    deadline = time.monotonic() + 35.0
 
     for base in candidates:
+        if time.monotonic() > deadline:
+            break
         empty_streak = 0
         for page in range(1, max_pages + 1):
+            if time.monotonic() > deadline:
+                break
             url = base if page == 1 else f"{base.rstrip('/')}/{page}"
             try:
-                data, _ = tough_get(url, timeout=28, retries=3)
+                data, _ = tough_get(url, timeout=10, retries=2)
                 html = data.decode("utf-8", "ignore")
             except Exception:
                 empty_streak += 1
@@ -485,21 +492,24 @@ def discover_issues_from_seed(seed: str, max_pages: int = 40) -> list[str]:
                     break
             else:
                 empty_streak = 0
-        if len(found) >= 20:
+        # One working archive base already enumerated the journal. Probing
+        # more fallback bases only adds delay and duplicate URLs.
+        if found:
             break
 
     # Also accept volume URLs already on seed page
-    try:
-        data, _ = tough_get(seed, timeout=25, retries=3)
-        html = data.decode("utf-8", "ignore")
-        for href in re.findall(r'href=["\']([^"\']+)["\']', html, re.I):
-            abs_u = urljoin(seed, href).split("#")[0]
-            if re.search(r"issue/view|/v\d+|volume", abs_u, re.I) and abs_u not in seen:
-                if urlparse(abs_u).netloc == urlparse(seed).netloc:
-                    seen.add(abs_u)
-                    found.append(abs_u)
-    except Exception:
-        pass
+    if time.monotonic() < deadline:
+        try:
+            data, _ = tough_get(seed, timeout=8, retries=1)
+            html = data.decode("utf-8", "ignore")
+            for href in re.findall(r'href=["\']([^"\']+)["\']', html, re.I):
+                abs_u = urljoin(seed, href).split("#")[0]
+                if re.search(r"issue/view|/v\d+|volume", abs_u, re.I) and abs_u not in seen:
+                    if urlparse(abs_u).netloc == urlparse(seed).netloc:
+                        seen.add(abs_u)
+                        found.append(abs_u)
+        except Exception:
+            pass
 
     return found[:400]
 
@@ -798,10 +808,17 @@ def seed_job_frontier(job: dict[str, Any]) -> int:
     if seed.startswith("http") and seed not in urls:
         urls.insert(0, seed)
     # expand archive enumeration from seed
-    extra = discover_issues_from_seed(seed or (urls[0] if urls else ""))
+    lookup = seed or (urls[0] if urls else "")
+    extra = discover_issues_from_seed(lookup)
     for u in extra:
         if u not in urls:
             urls.append(u)
+    # Always seed the OJS archive page itself. If discovery timed out on a slow
+    # runner, workers can still open the archive through the frontier.
+    if lookup.startswith("http"):
+        archive_url = f"{_journal_base(lookup).rstrip('/')}/issue/archive"
+        if archive_url not in urls:
+            urls.append(archive_url)
     return enqueue_urls(job_id, urls, kind="issue", rank_base=0)
 
 

@@ -206,7 +206,7 @@ def tough_get(
 
     saw_challenge = False
     identity_only = False
-    for attempt in range(max(retries, 4)):
+    for attempt in range(max(retries, 1)):
         ua = CHROME_UAS[attempt % len(CHROME_UAS)]
         if session is not None:
             sess = session
