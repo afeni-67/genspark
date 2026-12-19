@@ -12,9 +12,8 @@
  * the same subject (ignoring Re:/Fwd: prefixes). Auto-replies and system mail
  * are ignored. Replies are stored in MongoDB and grouped by recipient email.
  *
- * WhatsApp alerts use Composio's WhatsApp toolkit (WhatsApp Business API).
- * They are optional: when a destination number is saved, new replies trigger
- * one WhatsApp text message from the connected business number.
+ * Alerts: when new replies arrive, Mega Scout emails one summary to the alert
+ * address (default abiodunafeni149@gmail.com) from a connected Gmail slot.
  */
 import { createHash } from "node:crypto";
 import { MongoClient } from "mongodb";
@@ -22,6 +21,11 @@ import { MongoClient } from "mongodb";
 const COMPOSIO_BASE = "https://backend.composio.dev/api/v3.1";
 const AUTO_SYNC_MS = 60_000;
 const REPLY_SYNC_DAYS = 60;
+const DEFAULT_ALERT_EMAIL = "abiodunafeni149@gmail.com";
+
+function alertEmail(): string {
+  return (process.env.SCOUT_ALERT_EMAIL || DEFAULT_ALERT_EMAIL).trim();
+}
 
 export type ScoutSlot = {
   slot: number;
@@ -54,13 +58,8 @@ export type ScoutReply = {
   threadId: string;
 };
 
-export type ScoutWhatsappStatus = {
-  configured: boolean;
-  connected: boolean;
-  accountId: string;
-  status: string;
-  toNumber: string;
-  phoneNumberId: string;
+export type ScoutAlertStatus = {
+  toEmail: string;
   lastAlertAt: string;
   lastAlertError: string;
 };
@@ -76,7 +75,7 @@ export type ScoutStatus = {
   newReplies: number;
   replies: ScoutReply[];
   replyError?: string;
-  whatsapp: ScoutWhatsappStatus;
+  alerts: ScoutAlertStatus;
   error?: string;
 };
 
@@ -110,8 +109,6 @@ type ReplyDoc = {
 
 type SettingsDoc = {
   ownerId: string;
-  toNumber?: string;
-  phoneNumberId?: string;
   lastAlertAt?: Date;
   lastAlertError?: string;
   updatedAt?: Date;
@@ -327,8 +324,6 @@ async function readSettings(ownerId: string): Promise<SettingsDoc | null> {
       if (doc) {
         return {
           ownerId,
-          toNumber: typeof doc.toNumber === "string" ? doc.toNumber : undefined,
-          phoneNumberId: typeof doc.phoneNumberId === "string" ? doc.phoneNumberId : undefined,
           lastAlertAt: doc.lastAlertAt ? asDate(doc.lastAlertAt) : undefined,
           lastAlertError: typeof doc.lastAlertError === "string" ? doc.lastAlertError : undefined,
           updatedAt: doc.updatedAt ? asDate(doc.updatedAt) : undefined,
@@ -570,39 +565,6 @@ function deepString(value: unknown, keys: string[], depth = 0): string {
   return "";
 }
 
-function findPhoneNumberId(value: unknown, inPhoneList = false, depth = 0): string {
-  if (depth > 6 || value == null) return "";
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      const found = findPhoneNumberId(item, inPhoneList, depth + 1);
-      if (found) return found;
-    }
-    return "";
-  }
-  if (typeof value !== "object") return "";
-  const obj = value as Record<string, unknown>;
-  for (const key of ["phone_numbers", "phoneNumbers", "phone_number_list"]) {
-    if (key in obj) {
-      const found = findPhoneNumberId(obj[key], true, depth + 1);
-      if (found) return found;
-    }
-  }
-  if (inPhoneList) {
-    for (const key of ["id", "phone_number_id", "phoneNumberId"]) {
-      const v = obj[key];
-      if (typeof v === "string" && v.trim()) return v.trim();
-      if (typeof v === "number" && Number.isFinite(v)) return String(v);
-    }
-  }
-  for (const key of ["data", "response", "items", "result", "response_data"]) {
-    if (key in obj) {
-      const found = findPhoneNumberId(obj[key], inPhoneList, depth + 1);
-      if (found) return found;
-    }
-  }
-  return "";
-}
-
 function normalizeSubject(raw: string): string {
   let s = String(raw || "").replace(/\s+/g, " ").trim().toLowerCase();
   const prefix = /^(re|fw|fwd|aw|sv|vs|antw|tr)\s*:\s*/i;
@@ -731,148 +693,66 @@ function isAutomatedReply(fromEmail: string, subject: string): boolean {
   );
 }
 
-async function detectPhoneNumberId(ownerId: string, accountId: string): Promise<string> {
-  const res = await executeTool(ownerId, accountId, "WHATSAPP_GET_PHONE_NUMBERS", {});
-  if (!res.ok) return "";
-  return findPhoneNumberId(res.data) || deepString(res.data, ["phone_number_id", "phoneNumberId"]);
-}
-
-function pickWhatsappAccount(accounts: ConnectedAccount[]): ConnectedAccount | null {
-  const aliased = accounts.find((a) => a.alias === "alerts");
-  if (aliased) return aliased;
-  return accounts.find((a) => isActive(a)) || accounts[0] || null;
-}
-
-async function whatsappStatusFrom(
-  ownerId: string,
-  listed: { ok: boolean; accounts: ConnectedAccount[]; error?: string },
-): Promise<ScoutWhatsappStatus> {
+async function alertsStatusFrom(ownerId: string): Promise<ScoutAlertStatus> {
   const settings = await readSettings(ownerId);
-  const acc = pickWhatsappAccount(listed.accounts);
   return {
-    configured: composioConfigured(),
-    connected: isActive(acc),
-    accountId: acc?.id || "",
-    status: String(acc?.status || "idle"),
-    toNumber: settings?.toNumber || "",
-    phoneNumberId: settings?.phoneNumberId || "",
+    toEmail: alertEmail(),
     lastAlertAt: settings?.lastAlertAt ? settings.lastAlertAt.toISOString() : "",
     lastAlertError: settings?.lastAlertError || "",
   };
 }
 
-async function sendWhatsappAlert(
-  ownerId: string,
-  text: string,
-): Promise<{ ok: boolean; error?: string; skipped?: boolean }> {
-  const settings = await readSettings(ownerId);
-  if (!settings?.toNumber) {
-    return { ok: false, skipped: true, error: "Add your WhatsApp number first." };
+async function sendReplyAlertEmail(ownerId: string, docs: ReplyDoc[]): Promise<{ ok: boolean; error?: string }> {
+  if (!docs.length) return { ok: true };
+  const to = alertEmail();
+  if (!composioConfigured()) return { ok: false, error: "Composio is not configured." };
+
+  const listed = await listAccounts(ownerId, "gmail");
+  if (!listed.ok) {
+    const error = String(listed.error || "Could not list Gmail accounts.").slice(0, 300);
+    await writeSettings(ownerId, { lastAlertError: error });
+    return { ok: false, error };
   }
-  const listed = await listAccounts(ownerId, "whatsapp");
-  if (!listed.ok) return { ok: false, skipped: true, error: listed.error || "Could not list WhatsApp accounts." };
-  const acc = pickWhatsappAccount(listed.accounts);
-  if (!acc?.id || !isActive(acc)) {
-    return { ok: false, skipped: true, error: "Connect WhatsApp Business first." };
+  const active = listed.accounts.filter((a): a is ConnectedAccount & { id: string } => Boolean(a.id) && isActive(a));
+  const wanted = new Set(docs.map((d) => `slot-${d.slot}`));
+  const acc = active.find((a) => wanted.has(a.alias || "")) || active[0];
+  if (!acc) {
+    const error = "No connected Gmail account can send the alert email.";
+    await writeSettings(ownerId, { lastAlertError: error });
+    return { ok: false, error };
   }
-  let phoneNumberId = settings.phoneNumberId || "";
-  if (!phoneNumberId) {
-    phoneNumberId = await detectPhoneNumberId(ownerId, acc.id);
-    if (phoneNumberId) await writeSettings(ownerId, { phoneNumberId });
+
+  const count = docs.length;
+  const lines: string[] = [
+    `Mega Scout found ${count} new email ${count === 1 ? "reply" : "replies"}.`,
+    "",
+  ];
+  for (const d of docs) {
+    lines.push(`From: ${d.fromName ? `${d.fromName} <${d.fromEmail}>` : d.fromEmail}`);
+    lines.push(`Subject: ${d.subject || "(no subject)"}`);
+    lines.push(`Received: ${d.receivedAt.toISOString()}`);
+    lines.push(`Sent to: ${d.recipient}`);
+    lines.push(`Inbox: ${d.accountEmail || `Slot ${d.slot}`}`);
+    if (d.snippet) lines.push(`Message: ${d.snippet}`);
+    lines.push("", "---", "");
   }
-  if (!phoneNumberId) {
-    return { ok: false, skipped: true, error: "Add the WhatsApp phone number ID first." };
-  }
-  const res = await executeTool(ownerId, acc.id, "WHATSAPP_SEND_MESSAGE", {
-    to_number: settings.toNumber,
-    phone_number_id: phoneNumberId,
-    text: text.slice(0, 4000),
+  lines.push("Open Mega Scout -> Responses to read and reply.");
+
+  const subject = `Mega Scout: ${count} new ${count === 1 ? "reply" : "replies"}${
+    count === 1 ? ` from ${docs[0]!.fromEmail}` : ""
+  }`;
+  const res = await executeTool(ownerId, acc.id, "GMAIL_SEND_EMAIL", {
+    recipient_email: to,
+    subject,
+    body: lines.join("\n").slice(0, 20_000),
   });
   if (!res.ok) {
-    const error = String(res.error || "WhatsApp message failed").slice(0, 300);
+    const error = String(res.error || "Alert email failed").slice(0, 300);
     await writeSettings(ownerId, { lastAlertError: error });
     return { ok: false, error };
   }
   await writeSettings(ownerId, { lastAlertAt: new Date(), lastAlertError: "" });
   return { ok: true };
-}
-
-export async function scoutConnectWhatsapp(
-  ownerId: string,
-): Promise<{ configured: boolean; connected?: boolean; url?: string; error?: string }> {
-  if (!composioConfigured()) {
-    return {
-      configured: false,
-      error: "Composio is not configured. Add COMPOSIO_API_KEY (Render → Environment) first.",
-    };
-  }
-  const listed = await listAccounts(ownerId, "whatsapp");
-  if (listed.ok) {
-    const existing = pickWhatsappAccount(listed.accounts);
-    if (isActive(existing)) return { configured: true, connected: true };
-  }
-
-  const cfg = await ensureAuthConfig("whatsapp", "WhatsApp");
-  if (!cfg.ok || !cfg.id) {
-    return {
-      configured: true,
-      error:
-        cfg.error ||
-        "No WhatsApp auth config in Composio. Enable the WhatsApp toolkit in your Composio project, then try again.",
-    };
-  }
-  const authConfigId = cfg.id;
-  const link = await composio(`/connected_accounts/link`, {
-    method: "POST",
-    body: { auth_config_id: authConfigId, user_id: userFor(ownerId), alias: "alerts" },
-  });
-  if (!link.ok) return { configured: true, error: link.error || "Could not create the WhatsApp link." };
-  const url =
-    (typeof link.json.redirect_url === "string" && link.json.redirect_url) ||
-    (typeof link.json.url === "string" && link.json.url) ||
-    "";
-  return url
-    ? { configured: true, url }
-    : { configured: true, error: "Composio returned no WhatsApp sign-in link." };
-}
-
-export async function scoutSaveWhatsapp(
-  ownerId: string,
-  input: { toNumber: string; phoneNumberId?: string },
-): Promise<{ ok: boolean; phoneNumberId: string; warning?: string; error?: string }> {
-  const digits = String(input.toNumber || "").replace(/\D/g, "");
-  if (digits.length < 8 || digits.length > 15) {
-    return {
-      ok: false,
-      phoneNumberId: input.phoneNumberId || "",
-      error: "Enter your WhatsApp number with country code, for example 14155551234.",
-    };
-  }
-  let phoneNumberId = String(input.phoneNumberId || "").replace(/[^\w-]/g, "");
-  let warning = "";
-  if (!phoneNumberId && composioConfigured()) {
-    const listed = await listAccounts(ownerId, "whatsapp");
-    const acc = pickWhatsappAccount(listed.accounts);
-    if (listed.ok && acc?.id && isActive(acc)) {
-      phoneNumberId = await detectPhoneNumberId(ownerId, acc.id);
-      if (!phoneNumberId) {
-        warning =
-          "Could not find the WhatsApp business phone number ID automatically. Add it manually and save again.";
-      }
-    }
-  }
-  await writeSettings(ownerId, { toNumber: digits, ...(phoneNumberId ? { phoneNumberId } : {}) });
-  return { ok: true, phoneNumberId, warning: warning || undefined };
-}
-
-export async function scoutTestWhatsapp(ownerId: string): Promise<{ ok: boolean; error?: string }> {
-  if (!composioConfigured()) {
-    return { ok: false, error: "Composio is not configured. Add COMPOSIO_API_KEY first." };
-  }
-  return sendWhatsappAlert(
-    ownerId,
-    "Mega Scout test: WhatsApp alerts are ready. I will message you here when new email replies arrive.",
-  );
 }
 
 type SlotTarget = {
@@ -1053,14 +933,7 @@ async function doSyncReplies(
   else syncErrors.delete(ownerId);
 
   if (newDocs.length) {
-    const addresses = [...new Set(newDocs.map((d) => d.recipient))];
-    const shown = addresses.slice(0, 4).join(", ");
-    const more = addresses.length > 4 ? ` and ${addresses.length - 4} more` : "";
-    const count = newDocs.length;
-    await sendWhatsappAlert(
-      ownerId,
-      `Mega Scout: ${count} new email ${count === 1 ? "reply" : "replies"} from ${shown}${more}. Open Mega Scout → Responses to read ${count === 1 ? "it" : "them"}.`,
-    );
+    await sendReplyAlertEmail(ownerId, newDocs);
   }
 
   return { ok: errors.length === 0, added: newDocs.length, error: errors.length ? errors[0] : undefined };
@@ -1114,16 +987,7 @@ export async function scoutStatus(ownerId: string, slotCount = 15): Promise<Scou
   }));
 
   const configured = composioConfigured();
-  const emptyWhatsapp: ScoutWhatsappStatus = {
-    configured: false,
-    connected: false,
-    accountId: "",
-    status: "idle",
-    toNumber: "",
-    phoneNumberId: "",
-    lastAlertAt: "",
-    lastAlertError: "",
-  };
+  const alerts = await alertsStatusFrom(ownerId);
   const slots: ScoutSlot[] = [];
   if (!configured) {
     for (let i = 1; i <= slotCount; i++) {
@@ -1140,7 +1004,7 @@ export async function scoutStatus(ownerId: string, slotCount = 15): Promise<Scou
       newReplies: await countNewReplies(ownerId),
       replies: (await readReplies(ownerId)).map(publicReply),
       replyError: syncErrors.get(ownerId),
-      whatsapp: emptyWhatsapp,
+      alerts,
       error: "Composio is not configured. Add COMPOSIO_API_KEY to connect Gmail accounts.",
     };
   }
@@ -1151,10 +1015,7 @@ export async function scoutStatus(ownerId: string, slotCount = 15): Promise<Scou
     if (Date.now() - last >= AUTO_SYNC_MS) void scoutSyncReplies(ownerId, false);
   }
 
-  const [listed, waListed] = await Promise.all([
-    listAccounts(ownerId, "gmail"),
-    listAccounts(ownerId, "whatsapp"),
-  ]);
+  const listed = await listAccounts(ownerId, "gmail");
   const byAlias = new Map<string, ConnectedAccount>();
   for (const acc of listed.accounts) {
     if (acc.alias) byAlias.set(acc.alias, acc);
@@ -1174,9 +1035,6 @@ export async function scoutStatus(ownerId: string, slotCount = 15): Promise<Scou
 
   const replies = (await readReplies(ownerId)).map(publicReply);
   const newReplies = await countNewReplies(ownerId);
-  const whatsapp = waListed.ok
-    ? await whatsappStatusFrom(ownerId, waListed)
-    : await whatsappStatusFrom(ownerId, { ok: false, accounts: [], error: waListed.error });
 
   return {
     configured: true,
@@ -1189,7 +1047,7 @@ export async function scoutStatus(ownerId: string, slotCount = 15): Promise<Scou
     newReplies,
     replies,
     replyError: syncErrors.get(ownerId),
-    whatsapp,
+    alerts,
     error: listed.ok ? undefined : listed.error,
   };
 }

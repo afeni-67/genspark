@@ -24,7 +24,6 @@ import {
   LogOut,
   Mail,
   Menu,
-  MessageCircle,
   Mic,
   Moon,
   MoreHorizontal,
@@ -59,13 +58,10 @@ import {
   removeWorkspaceGeminiKey,
   toggleWorkspaceGeminiKey,
   connectScoutGmail,
-  connectScoutWhatsapp,
   getScoutStatus,
   markScoutRepliesSeen,
-  saveScoutWhatsapp,
   sendScoutEmail,
   syncScoutReplies,
-  testScoutWhatsapp,
 } from "@/lib/genspark/fns";
 import {
   SAMPLE_SOURCE,
@@ -3000,11 +2996,6 @@ function MegaScoutPage({ onBack, ownerId }: { onBack: () => void; ownerId?: stri
   const [composeOpen, setComposeOpen] = useState(false);
   const [responsesOpen, setResponsesOpen] = useState(false);
   const [syncingReplies, setSyncingReplies] = useState(false);
-  const [whatsappOpen, setWhatsappOpen] = useState(false);
-  const [waNumber, setWaNumber] = useState("");
-  const [waPhoneId, setWaPhoneId] = useState("");
-  const [waNote, setWaNote] = useState("");
-  const [waError, setWaError] = useState("");
   const [subject, setSubject] = useState("");
   const [body, setBody] = useState("");
   const fileRef = useRef<HTMLInputElement>(null);
@@ -3023,14 +3014,6 @@ function MegaScoutPage({ onBack, ownerId }: { onBack: () => void; ownerId?: stri
   useEffect(() => {
     speedRef.current = speed;
   }, [speed]);
-
-  useEffect(() => {
-    if (status?.whatsapp && !waNumber && status.whatsapp.toNumber) {
-      setWaNumber(status.whatsapp.toNumber);
-      if (status.whatsapp.phoneNumberId) setWaPhoneId(status.whatsapp.phoneNumberId);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [status?.whatsapp?.toNumber]);
 
   async function refreshStatus() {
     try {
@@ -3066,58 +3049,6 @@ function MegaScoutPage({ onBack, ownerId }: { onBack: () => void; ownerId?: stri
       setError(err instanceof Error ? err.message : "Could not sync replies.");
     } finally {
       setSyncingReplies(false);
-    }
-  }
-
-  async function connectWhatsapp() {
-    setWaError("");
-    setWaNote("Opening WhatsApp Business…");
-    try {
-      const res = await connectScoutWhatsapp({ data: { ownerId } });
-      if (res.connected) {
-        setWaNote("WhatsApp Business is already connected.");
-        await refreshStatus();
-      } else if (res.url) {
-        window.open(res.url, "_blank", "noopener,noreferrer");
-        setWaNote("Approve WhatsApp Business access in the new tab, then come back.");
-      } else {
-        setWaError(res.error || "Could not start the WhatsApp connection.");
-        setWaNote("");
-      }
-    } catch (err) {
-      setWaError(err instanceof Error ? err.message : "Could not start the WhatsApp connection.");
-    }
-  }
-
-  async function saveWhatsapp() {
-    setWaError("");
-    setWaNote("");
-    try {
-      const res = await saveScoutWhatsapp({
-        data: { ownerId, toNumber: waNumber, phoneNumberId: waPhoneId || undefined },
-      });
-      if (!res.ok) {
-        setWaError(res.error || "Could not save the WhatsApp number.");
-        return;
-      }
-      if (res.warning) setWaNote(res.warning);
-      else setWaNote("WhatsApp alert number saved.");
-      await refreshStatus();
-    } catch (err) {
-      setWaError(err instanceof Error ? err.message : "Could not save the WhatsApp number.");
-    }
-  }
-
-  async function testWhatsapp() {
-    setWaError("");
-    setWaNote("Sending test message…");
-    try {
-      const res = await testScoutWhatsapp({ data: { ownerId } });
-      if (res.ok) setWaNote("Test message sent on WhatsApp.");
-      else setWaError(res.error || "Test WhatsApp message failed.");
-      await refreshStatus();
-    } catch (err) {
-      setWaError(err instanceof Error ? err.message : "Test WhatsApp message failed.");
     }
   }
 
@@ -3383,18 +3314,6 @@ function MegaScoutPage({ onBack, ownerId }: { onBack: () => void; ownerId?: stri
               >
                 <Upload className="size-5" /> Upload
               </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setWhatsappOpen((v) => !v);
-                  setWaError("");
-                  setWaNote("");
-                }}
-                className="inline-flex h-14 items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 text-sm font-semibold shadow-sm hover:bg-slate-50"
-                title="WhatsApp reply alerts"
-              >
-                <MessageCircle className={`size-5 ${status?.whatsapp?.connected ? "text-green-600" : "text-[#2563eb]"}`} />
-              </button>
             </div>
             <div />
             <div
@@ -3504,6 +3423,19 @@ function MegaScoutPage({ onBack, ownerId }: { onBack: () => void; ownerId?: stri
                   </button>
                 </div>
               </div>
+              {status?.alerts?.toEmail ? (
+                <p className="mt-2 text-[11px] text-slate-500">
+                  New replies are also emailed to {status.alerts.toEmail}.
+                  {status.alerts.lastAlertAt
+                    ? ` Last alert: ${new Date(status.alerts.lastAlertAt).toLocaleString()}.`
+                    : ""}
+                </p>
+              ) : null}
+              {status?.alerts?.lastAlertError ? (
+                <p className="mt-2 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800">
+                  Last alert error: {status.alerts.lastAlertError}
+                </p>
+              ) : null}
               {status?.replyError ? (
                 <p className="mt-2 rounded-lg bg-red-50 px-3 py-2 text-xs text-red-700">{status.replyError}</p>
               ) : null}
@@ -3555,90 +3487,6 @@ function MegaScoutPage({ onBack, ownerId }: { onBack: () => void; ownerId?: stri
                   No replies yet. Mega Scout checks each connected Gmail inbox every minute and shows replies here, grouped by the Gmail account that sent the email.
                 </p>
               )}
-            </div>
-          ) : null}
-
-          {whatsappOpen ? (
-            <div className="mt-4 rounded-2xl border border-green-200 bg-white p-4 shadow-sm">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <MessageCircle className="size-5 text-green-600" />
-                  <h2 className="text-sm font-bold">WhatsApp reply alerts</h2>
-                  <span
-                    className={`rounded-full px-2.5 py-0.5 text-[11px] font-bold ${
-                      status?.whatsapp?.connected ? "bg-green-100 text-green-700" : "bg-slate-100 text-slate-600"
-                    }`}
-                  >
-                    {status?.whatsapp?.connected ? "Connected" : "Not connected"}
-                  </span>
-                </div>
-                <button type="button" onClick={() => setWhatsappOpen(false)} className="text-xs text-slate-500">
-                  Close
-                </button>
-              </div>
-              <p className="mt-2 text-xs text-slate-500">
-                Connect WhatsApp Business with Composio. When a new reply arrives, Mega Scout sends one WhatsApp message to your number.
-              </p>
-              {waError ? (
-                <p className="mt-2 rounded-lg bg-red-50 px-3 py-2 text-xs text-red-700">{waError}</p>
-              ) : null}
-              {waNote ? (
-                <p className="mt-2 rounded-lg bg-blue-50 px-3 py-2 text-xs text-blue-800">{waNote}</p>
-              ) : null}
-              {status?.whatsapp?.lastAlertError ? (
-                <p className="mt-2 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800">
-                  Last alert error: {status.whatsapp.lastAlertError}
-                </p>
-              ) : null}
-              {status?.whatsapp?.lastAlertAt ? (
-                <p className="mt-2 text-[11px] text-slate-500">
-                  Last alert sent: {new Date(status.whatsapp.lastAlertAt).toLocaleString()}
-                </p>
-              ) : null}
-              <div className="mt-3 flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => void connectWhatsapp()}
-                  className="inline-flex h-10 items-center gap-2 rounded-xl bg-[#1d63f2] px-4 text-sm font-bold text-white hover:bg-[#1552d4]"
-                >
-                  <MessageCircle className="size-4" />
-                  {status?.whatsapp?.connected ? "Reconnect WhatsApp" : "Connect WhatsApp Business"}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void testWhatsapp()}
-                  className="inline-flex h-10 items-center gap-2 rounded-xl border border-slate-200 px-4 text-sm font-semibold hover:bg-slate-50"
-                >
-                  Send test alert
-                </button>
-              </div>
-              <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div>
-                  <label className="block text-xs font-bold text-slate-700">Your WhatsApp number (with country code)</label>
-                  <input
-                    value={waNumber}
-                    onChange={(e) => setWaNumber(e.target.value)}
-                    placeholder="14155551234"
-                    className="mt-1 h-10 w-full rounded-xl border border-slate-300 px-3 text-sm outline-none focus:border-[#2563eb]"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-bold text-slate-700">Business phone number ID (optional)</label>
-                  <input
-                    value={waPhoneId}
-                    onChange={(e) => setWaPhoneId(e.target.value)}
-                    placeholder="Auto-detected after connect"
-                    className="mt-1 h-10 w-full rounded-xl border border-slate-300 px-3 text-sm outline-none focus:border-[#2563eb]"
-                  />
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => void saveWhatsapp()}
-                className="mt-3 inline-flex h-10 items-center gap-2 rounded-xl bg-green-600 px-4 text-sm font-bold text-white hover:bg-green-700"
-              >
-                <Check className="size-4" /> Save alert number
-              </button>
             </div>
           ) : null}
 
