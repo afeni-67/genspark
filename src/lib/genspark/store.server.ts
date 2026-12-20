@@ -134,7 +134,13 @@ function fresh(worker: WorkerBeat | null | undefined): boolean {
 async function listWorkers(): Promise<WorkerBeat[]> {
   const database = await db();
   if (!database) return mem().workers;
-  const rows = await database.collection<WorkerBeat>("workers").find({}).limit(20).toArray();
+  // Newest heartbeats first so active workers are never hidden behind old rows.
+  const rows = await database
+    .collection<WorkerBeat>("workers")
+    .find({})
+    .sort({ lastSeen: -1 })
+    .limit(20)
+    .toArray();
   return rows.map((r) => ({
     id: r.id,
     kind: r.kind,

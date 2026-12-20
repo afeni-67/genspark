@@ -3716,6 +3716,8 @@ function JournalExtractPage({
   // Full set known from the queue (may jump); we reveal one-by-one on the right.
   const knownEmailsRef = useRef<EmailHit[]>([]);
   const revealTimerRef = useRef<number | null>(null);
+  // Throttle full-email fetches used when a job has more rows than the poll cap.
+  const fullFetchAtRef = useRef<Record<string, number>>({});
 
   // Restore session from URL job id (refresh-safe, also shows live emails after refresh)
   useEffect(() => {
@@ -3794,8 +3796,23 @@ function JournalExtractPage({
         const jobs = await getWorkspaceProgress({ data: { ownerId, jobIds: activeJobIds } });
         if (cancelled) return;
         const merged = new Map<string, EmailHit>();
+        for (const hit of knownEmailsRef.current) merged.set(hit.email, hit);
         for (const job of jobs) {
-          for (const hit of job.emails || []) {
+          let jobEmails = job.emails || [];
+          const total = job.emailsTotal ?? jobEmails.length;
+          const lastFetch = fullFetchAtRef.current[job.id] || 0;
+          // Polling caps each job at 200 emails. Fetch the full list until the
+          // live panel has every address the job has stored.
+          if (total > jobEmails.length && Date.now() - lastFetch > 4000) {
+            fullFetchAtRef.current[job.id] = Date.now();
+            try {
+              const fetched = await getJobEmails({ data: { id: job.id } });
+              if (Array.isArray(fetched) && fetched.length > jobEmails.length) jobEmails = fetched;
+            } catch {
+              /* keep the polled page */
+            }
+          }
+          for (const hit of jobEmails) {
             const prev = merged.get(hit.email);
             if (!prev || prev.confidence < hit.confidence) merged.set(hit.email, hit);
           }
@@ -3968,7 +3985,10 @@ function JournalExtractPage({
   function downloadLiveCsv() {
     const full = mode === "full-details";
     const header = full ? "author_name,email" : "email";
-    const lines = liveEmails.map((hit) =>
+    const all = (knownEmailsRef.current.length ? knownEmailsRef.current : liveEmails).filter((hit) =>
+      isRealEmail(hit.email),
+    );
+    const lines = all.map((hit) =>
       (full ? [hit.name, hit.email] : [hit.email])
         .map((cell) => `"${String(cell).replaceAll('"', '""')}"`)
         .join(","),
