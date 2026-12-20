@@ -4,6 +4,7 @@ import {
   armRelay,
   cancelJob,
   getJobEmails as getJobEmailsStore,
+  ensureGensparkLoop,
   enqueue,
   enqueueJournalIssues,
   enqueueShopifyStores,
@@ -25,11 +26,15 @@ import {
 } from "./gemini-keys.server";
 import { fetchGeminiModels, generateGeminiReply } from "./gemini-api.server";
 import {
+  runScoutCampaigns,
   scoutConnectGmail,
   scoutDisconnectGmail,
   scoutMarkRepliesSeen,
+  scoutSaveCampaign,
   scoutSendEmail,
+  scoutStartCampaign,
   scoutStatus,
+  scoutStopCampaign,
   scoutSyncReplies,
 } from "./scout.server";
 
@@ -271,6 +276,51 @@ export const sendScoutEmail = createServerFn({ method: "POST" })
       .parse(input),
   )
   .handler(async ({ data }) => scoutSendEmail({ ...data, ownerId: data.ownerId || "public" }));
+
+export const saveScoutCampaign = createServerFn({ method: "POST" })
+  .validator((input: unknown) =>
+    z
+      .object({
+        ownerId: z.string().max(64).optional(),
+        rawText: z.string().max(500_000).optional(),
+        subject: z.string().max(300).optional(),
+        body: z.string().max(20_000).optional(),
+        speedSeconds: z.number().int().min(1).max(3600).optional(),
+      })
+      .parse(input ?? {}),
+  )
+  .handler(async ({ data }) => {
+    const { ownerId, ...rest } = data;
+    return scoutSaveCampaign(ownerId || "public", rest);
+  });
+
+export const startScoutCampaign = createServerFn({ method: "POST" })
+  .validator((input: unknown) =>
+    z
+      .object({
+        ownerId: z.string().max(64).optional(),
+        rawText: z.string().max(500_000),
+        subject: z.string().max(300),
+        body: z.string().max(20_000),
+        speedSeconds: z.number().int().min(1).max(3600),
+      })
+      .parse(input),
+  )
+  .handler(async ({ data }) => {
+    const { ownerId, ...rest } = data;
+    const res = await scoutStartCampaign(ownerId || "public", rest);
+    if (res.ok) {
+      ensureGensparkLoop();
+      void runScoutCampaigns().catch(() => {});
+    }
+    return res;
+  });
+
+export const stopScoutCampaign = createServerFn({ method: "POST" })
+  .validator((input: unknown) =>
+    z.object({ ownerId: z.string().max(64).optional() }).parse(input ?? {}),
+  )
+  .handler(async ({ data }) => scoutStopCampaign(data.ownerId || "public"));
 
 export const syncScoutReplies = createServerFn({ method: "POST" })
   .validator((input: unknown) =>

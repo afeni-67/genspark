@@ -3,6 +3,7 @@ import type { EmailHit, ExtractMode, Job, JobType, RelayLaunch, RelayPublic, Wor
 import { extractSource } from "./extractor";
 import { extractShopifyBatch, parseWebsiteList } from "./shopify.server";
 import { generateGeminiReply } from "./gemini-api.server";
+import { runScoutCampaigns } from "./scout.server";
 
 type Memory = {
   credits: number;
@@ -670,6 +671,10 @@ async function tick() {
   }
 }
 
+export function ensureGensparkLoop(): void {
+  ensureLoop();
+}
+
 function ensureLoop() {
   const g = globalThis as typeof globalThis & { __gensparkLoop?: boolean; __gensparkAbortGuard?: boolean };
   if (!g.__gensparkAbortGuard) {
@@ -685,6 +690,9 @@ function ensureLoop() {
   const beat = previewWorker();
   pushLog(`${beat.id} is up and listening. New jobs will queue, then be claimed.`);
   void loadRelay();
+  setInterval(() => {
+    void runScoutCampaigns().catch(() => {});
+  }, 3000);
   const loop = () => {
     void tick().catch((err) => {
       const msg = err instanceof Error ? err.message : String(err);

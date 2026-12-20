@@ -65,6 +65,24 @@ export type ScoutAlertStatus = {
   lastAlertError: string;
 };
 
+export type ScoutCampaign = {
+  campaignId: string;
+  rawText: string;
+  subject: string;
+  body: string;
+  speedSeconds: number;
+  status: "idle" | "running" | "stopped" | "done";
+  total: number;
+  sent: number;
+  failed: number;
+  pending: number;
+  startedAt?: string;
+  updatedAt?: string;
+  completedAt?: string;
+  waitingUntil?: string;
+  lastError?: string;
+};
+
 export type ScoutStatus = {
   configured: boolean;
   slots: ScoutSlot[];
@@ -77,6 +95,7 @@ export type ScoutStatus = {
   replies: ScoutReply[];
   replyError?: string;
   alerts: ScoutAlertStatus;
+  campaign?: ScoutCampaign;
   error?: string;
 };
 
@@ -89,7 +108,33 @@ type SendDoc = {
   error?: string;
   threadId?: string;
   fromEmail?: string;
+  campaignId?: string;
   at: Date;
+};
+
+type CampaignSlotState = {
+  nextAt?: number;
+  waitingUntil?: number;
+  lastTo?: string;
+};
+
+type CampaignDoc = {
+  ownerId: string;
+  campaignId: string;
+  rawText: string;
+  recipients: string[];
+  alreadySent?: string[];
+  names: Record<string, string>;
+  subject: string;
+  body: string;
+  speedSeconds: number;
+  status: "idle" | "running" | "stopped" | "done";
+  startedAt?: Date;
+  updatedAt: Date;
+  completedAt?: Date;
+  waitingUntil?: Date;
+  lastError?: string;
+  slotState: Record<string, CampaignSlotState>;
 };
 
 type ReplyDoc = {
@@ -118,6 +163,7 @@ type SettingsDoc = {
 const memorySends: SendDoc[] = [];
 const memoryReplies: ReplyDoc[] = [];
 const memorySettings = new Map<string, SettingsDoc>();
+const memoryCampaigns = new Map<string, CampaignDoc>();
 
 let clientPromise: Promise<MongoClient | null> | null = null;
 let clientUri = "";
@@ -173,6 +219,10 @@ async function settingsColl() {
   return collection<SettingsDoc>("scout_settings");
 }
 
+async function campaignsColl() {
+  return collection<CampaignDoc>("scout_campaigns");
+}
+
 function asDate(value: unknown, fallback = new Date()): Date {
   if (value instanceof Date && !Number.isNaN(value.getTime())) return value;
   if (typeof value === "number" && Number.isFinite(value)) {
@@ -218,6 +268,7 @@ async function readSends(ownerId: string): Promise<SendDoc[]> {
         error: r.error,
         threadId: typeof r.threadId === "string" ? r.threadId : undefined,
         fromEmail: typeof r.fromEmail === "string" ? r.fromEmail : undefined,
+        campaignId: typeof r.campaignId === "string" ? r.campaignId : undefined,
         at: asDate(r.at),
       }));
     } catch {
@@ -963,6 +1014,7 @@ export async function scoutSyncReplies(
 
 export async function scoutStatus(ownerId: string, slotCount = 15): Promise<ScoutStatus> {
   const sends = await readSends(ownerId);
+  const campaignDoc = await readCampaign(ownerId);
   const startOfToday = new Date();
   startOfToday.setHours(0, 0, 0, 0);
   const todayBySlot: Record<string, number> = {};
@@ -1006,6 +1058,7 @@ export async function scoutStatus(ownerId: string, slotCount = 15): Promise<Scou
       replies: (await readReplies(ownerId)).map(publicReply),
       replyError: syncErrors.get(ownerId),
       alerts,
+      campaign: publicCampaign(campaignDoc, sends),
       error: "Composio is not configured. Add COMPOSIO_API_KEY to connect Gmail accounts.",
     };
   }
@@ -1049,6 +1102,7 @@ export async function scoutStatus(ownerId: string, slotCount = 15): Promise<Scou
     replies,
     replyError: syncErrors.get(ownerId),
     alerts,
+    campaign: publicCampaign(campaignDoc, sends),
     error: listed.ok ? undefined : listed.error,
   };
 }
@@ -1206,6 +1260,7 @@ export async function scoutSendEmail(input: {
   subject: string;
   body: string;
   toName?: string;
+  campaignId?: string;
 }): Promise<{ ok: boolean; error?: string; accountId?: string; limitReached?: boolean; resetsAt?: string }> {
   if (!composioConfigured()) {
     return { ok: false, error: "Composio is not configured. Add COMPOSIO_API_KEY first." };
@@ -1258,8 +1313,412 @@ export async function scoutSendEmail(input: {
     error: errText ? String(errText).slice(0, 300) : undefined,
     threadId: threadId || undefined,
     fromEmail: accountEmail(acc) || undefined,
+    campaignId: input.campaignId,
     at: new Date(),
   });
   if (failed) return { ok: false, error: errText, accountId: acc.id };
   return { ok: true, accountId: acc.id };
+}
+
+function parseScoutEmails(raw: string): string[] {
+  const found = raw.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g) || [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const e of found) {
+    const k = e.toLowerCase();
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(k);
+  }
+  return out;
+}
+
+function scoutNamesFromRaw(raw: string): Record<string, string> {
+  const map: Record<string, string> = {};
+  const re = /([^\n<>]+?)\s*<([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})>/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(raw)) !== null) {
+    const name = m[1].trim().replace(/^['"]|['"]$/g, "").trim();
+    if (name) map[m[2].toLowerCase()] = name;
+  }
+  return map;
+}
+
+function normalizeCampaign(row: CampaignDoc): CampaignDoc {
+  return {
+    ownerId: String(row.ownerId || ""),
+    campaignId: String(row.campaignId || ""),
+    rawText: String(row.rawText || ""),
+    recipients: Array.isArray(row.recipients) ? row.recipients.map((r) => String(r)) : [],
+    alreadySent: Array.isArray(row.alreadySent) ? row.alreadySent.map((r) => String(r)) : [],
+    names: row.names && typeof row.names === "object" ? row.names : {},
+    subject: String(row.subject || ""),
+    body: String(row.body || ""),
+    speedSeconds: Math.max(1, Number(row.speedSeconds) || 30),
+    status: row.status === "running" || row.status === "stopped" || row.status === "done" ? row.status : "idle",
+    startedAt: row.startedAt ? asDate(row.startedAt) : undefined,
+    updatedAt: row.updatedAt ? asDate(row.updatedAt) : new Date(),
+    completedAt: row.completedAt ? asDate(row.completedAt) : undefined,
+    waitingUntil: row.waitingUntil ? asDate(row.waitingUntil) : undefined,
+    lastError: typeof row.lastError === "string" ? row.lastError : undefined,
+    slotState: row.slotState && typeof row.slotState === "object" ? row.slotState : {},
+  };
+}
+
+async function readCampaign(ownerId: string): Promise<CampaignDoc | null> {
+  const coll = await campaignsColl();
+  if (coll) {
+    try {
+      const row = await coll.findOne({ ownerId });
+      if (row) return normalizeCampaign(row);
+    } catch {
+      /* fall through to memory */
+    }
+  }
+  return memoryCampaigns.get(ownerId) || null;
+}
+
+async function saveCampaign(doc: CampaignDoc): Promise<void> {
+  memoryCampaigns.set(doc.ownerId, doc);
+  const coll = await campaignsColl();
+  if (coll) {
+    try {
+      await coll.updateOne({ ownerId: doc.ownerId }, { $set: doc }, { upsert: true });
+    } catch {
+      /* memory copy still holds it */
+    }
+  }
+}
+
+async function listRunningCampaigns(): Promise<CampaignDoc[]> {
+  const coll = await campaignsColl();
+  if (coll) {
+    try {
+      const rows = await coll.find({ status: "running" }).limit(50).toArray();
+      return rows.map(normalizeCampaign);
+    } catch {
+      /* fall through to memory */
+    }
+  }
+  return [...memoryCampaigns.values()].filter((c) => c.status === "running");
+}
+
+function publicCampaign(doc: CampaignDoc | null, sends: SendDoc[]): ScoutCampaign | undefined {
+  if (!doc) return undefined;
+  const cs = sends.filter((s) => s.campaignId === doc.campaignId);
+  const attempted = new Set([...(doc.alreadySent || []), ...cs.map((s) => s.to)]);
+  const recipientSet = new Set(doc.recipients);
+  const baseline = (doc.alreadySent || []).filter((r) => recipientSet.has(r)).length;
+  const sent = cs.filter((s) => s.status === "sent").length + baseline;
+  const failed = cs.filter((s) => s.status === "failed").length;
+  return {
+    campaignId: doc.campaignId,
+    rawText: doc.rawText,
+    subject: doc.subject,
+    body: doc.body,
+    speedSeconds: doc.speedSeconds,
+    status: doc.status,
+    total: doc.recipients.length,
+    sent,
+    failed,
+    pending: Math.max(0, doc.recipients.length - attempted.size),
+    startedAt: doc.startedAt?.toISOString(),
+    updatedAt: doc.updatedAt?.toISOString(),
+    completedAt: doc.completedAt?.toISOString(),
+    waitingUntil: doc.waitingUntil?.toISOString(),
+    lastError: doc.lastError,
+  };
+}
+
+const slotNumberCache = new Map<string, { at: number; slots: number[] }>();
+
+async function activeSlotNumbers(ownerId: string): Promise<number[]> {
+  const cached = slotNumberCache.get(ownerId);
+  if (cached && Date.now() - cached.at < 8_000) return cached.slots;
+  const listed = await listAccounts(ownerId, "gmail");
+  if (!listed.ok) return cached?.slots || [];
+  const slots = listed.accounts
+    .filter((a) => isActive(a) && typeof a.alias === "string" && /^slot-\d+$/.test(a.alias))
+    .map((a) => Number(String(a.alias).replace("slot-", "")))
+    .filter((n) => n >= 1 && n <= 15)
+    .sort((a, b) => a - b);
+  slotNumberCache.set(ownerId, { at: Date.now(), slots });
+  return slots;
+}
+
+async function readCampaignAttempts(
+  ownerId: string,
+  campaignId: string,
+): Promise<{ to: string; status: "sent" | "failed" }[]> {
+  const coll = await sendsColl();
+  if (coll) {
+    try {
+      const rows = await coll.find({ ownerId, campaignId }).toArray();
+      return rows.map((r) => ({
+        to: String(r.to || ""),
+        status: r.status === "failed" ? "failed" : "sent",
+      }));
+    } catch {
+      /* fall through to memory */
+    }
+  }
+  return memorySends
+    .filter((s) => s.ownerId === ownerId && s.campaignId === campaignId)
+    .map((s) => ({ to: s.to, status: s.status }));
+}
+
+async function readPreviouslySent(ownerId: string, recipients: string[]): Promise<string[]> {
+  if (!recipients.length) return [];
+  const wanted = new Set(recipients);
+  const coll = await sendsColl();
+  if (coll) {
+    try {
+      const rows = await coll
+        .find({ ownerId, status: "sent", to: { $in: recipients } }, { projection: { to: 1 } })
+        .toArray();
+      const out = new Set<string>();
+      for (const row of rows) {
+        const to = String(row.to || "");
+        if (wanted.has(to)) out.add(to);
+      }
+      return [...out];
+    } catch {
+      /* fall through to memory */
+    }
+  }
+  const out = new Set<string>();
+  for (const s of memorySends) {
+    if (s.ownerId === ownerId && s.status === "sent" && wanted.has(s.to)) out.add(s.to);
+  }
+  return [...out];
+}
+
+async function acquireCampaignLock(ownerId: string, ttlMs = 60_000): Promise<boolean> {
+  const client = await getClient();
+  if (!client) return true;
+  try {
+    const col = client.db(process.env.MONGODB_DB || "genspark").collection("processor_locks");
+    const key = `scout-campaign-${ownerId}`;
+    const now = Date.now();
+    const cur = await col.findOne({ key });
+    if (cur && new Date(String(cur.expiresAt)).getTime() > now) return false;
+    await col.updateOne(
+      { key },
+      { $set: { key, expiresAt: new Date(now + ttlMs).toISOString(), at: new Date().toISOString() } },
+      { upsert: true },
+    );
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+async function releaseCampaignLock(ownerId: string): Promise<void> {
+  const client = await getClient();
+  if (!client) return;
+  try {
+    const col = client.db(process.env.MONGODB_DB || "genspark").collection("processor_locks");
+    await col.deleteOne({ key: `scout-campaign-${ownerId}` });
+  } catch {
+    /* lock expires on its own */
+  }
+}
+
+let lastScoutKeepAlive = 0;
+async function maybeScoutKeepAlive(): Promise<void> {
+  if (Date.now() - lastScoutKeepAlive < 10 * 60_000) return;
+  lastScoutKeepAlive = Date.now();
+  const base = (process.env.RENDER_EXTERNAL_URL || process.env.WAKE_URL || "https://genspark-web.onrender.com")
+    .trim()
+    .replace(/\/+$/, "");
+  if (!/^https?:\/\//.test(base)) return;
+  try {
+    await fetch(`${base}/api/scout-ping`, { method: "GET", signal: AbortSignal.timeout(10_000) });
+  } catch {
+    /* best effort */
+  }
+}
+
+async function processScoutCampaign(doc: CampaignDoc): Promise<void> {
+  if (doc.status !== "running") return;
+  const slots = await activeSlotNumbers(doc.ownerId);
+  if (!slots.length) {
+    doc.lastError = "No connected Gmail slot. Connect one to continue.";
+    doc.updatedAt = new Date();
+    await saveCampaign(doc);
+    return;
+  }
+  const attempts = await readCampaignAttempts(doc.ownerId, doc.campaignId);
+  const attempted = new Set([...(doc.alreadySent || []), ...attempts.map((a) => a.to)]);
+  const pending = doc.recipients.filter((r) => !attempted.has(r));
+  if (!pending.length) {
+    doc.status = "done";
+    doc.completedAt = new Date();
+    doc.waitingUntil = undefined;
+    doc.updatedAt = new Date();
+    await saveCampaign(doc);
+    return;
+  }
+  let pendingIndex = 0;
+  let allWaiting = true;
+  let minWaiting = Infinity;
+  const processedNow = new Set<string>();
+  for (const slot of slots) {
+    const key = String(slot);
+    const st = doc.slotState[key] || {};
+    const now = Date.now();
+    const waitingUntil = Number(st.waitingUntil || 0);
+    const nextAt = Number(st.nextAt || 0);
+    if (waitingUntil > now) {
+      minWaiting = Math.min(minWaiting, waitingUntil);
+      continue;
+    }
+    if (nextAt > now) {
+      allWaiting = false;
+      continue;
+    }
+    allWaiting = false;
+    if (pendingIndex >= pending.length) break;
+    const to = pending[pendingIndex++]!;
+    const toName = doc.names[to];
+    const res = await scoutSendEmail({
+      ownerId: doc.ownerId,
+      slot,
+      to,
+      subject: doc.subject,
+      body: doc.body,
+      toName: toName || undefined,
+      campaignId: doc.campaignId,
+    });
+    if (res.limitReached) {
+      const until = res.resetsAt ? new Date(res.resetsAt).getTime() : Date.now() + 24 * 60 * 60 * 1000;
+      doc.slotState[key] = { nextAt: until, waitingUntil: until, lastTo: to };
+      minWaiting = Math.min(minWaiting, until);
+      continue;
+    }
+    processedNow.add(to);
+    const delay = Math.max(1, doc.speedSeconds) * 1000;
+    doc.slotState[key] = { nextAt: Date.now() + delay, lastTo: to };
+    if (!res.ok) doc.lastError = res.error || "Send failed";
+  }
+  const remaining = doc.recipients.filter((r) => !attempted.has(r) && !processedNow.has(r));
+  if (!remaining.length) {
+    doc.status = "done";
+    doc.completedAt = new Date();
+    doc.waitingUntil = undefined;
+  } else if (allWaiting && Number.isFinite(minWaiting)) {
+    doc.waitingUntil = new Date(minWaiting);
+  } else {
+    doc.waitingUntil = undefined;
+  }
+  doc.updatedAt = new Date();
+  await saveCampaign(doc);
+}
+
+let scoutTickRunning = false;
+
+export async function runScoutCampaigns(): Promise<void> {
+  if (scoutTickRunning) return;
+  scoutTickRunning = true;
+  try {
+    const docs = await listRunningCampaigns();
+    if (!docs.length) return;
+    for (const doc of docs) {
+      const locked = await acquireCampaignLock(doc.ownerId);
+      if (!locked) continue;
+      try {
+        await processScoutCampaign(doc);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.warn("[scout-campaign]", msg.slice(0, 180));
+      } finally {
+        await releaseCampaignLock(doc.ownerId);
+      }
+    }
+    void maybeScoutKeepAlive();
+  } finally {
+    scoutTickRunning = false;
+  }
+}
+
+export async function scoutSaveCampaign(
+  ownerId: string,
+  input: { rawText?: string; subject?: string; body?: string; speedSeconds?: number },
+): Promise<{ ok: boolean }> {
+  const existing = await readCampaign(ownerId);
+  const doc: CampaignDoc = existing || {
+    ownerId,
+    campaignId: "",
+    rawText: "",
+    recipients: [],
+    names: {},
+    subject: "",
+    body: "",
+    speedSeconds: 30,
+    status: "idle",
+    updatedAt: new Date(),
+    slotState: {},
+  };
+  if (input.rawText !== undefined) doc.rawText = String(input.rawText).slice(0, 500_000);
+  if (input.subject !== undefined) doc.subject = String(input.subject).slice(0, 300);
+  if (input.body !== undefined) doc.body = String(input.body).slice(0, 20_000);
+  if (input.speedSeconds !== undefined) {
+    doc.speedSeconds = Math.max(1, Math.min(3600, Math.floor(Number(input.speedSeconds) || 30)));
+  }
+  doc.updatedAt = new Date();
+  await saveCampaign(doc);
+  return { ok: true };
+}
+
+export async function scoutStartCampaign(
+  ownerId: string,
+  input: { rawText: string; subject: string; body: string; speedSeconds: number },
+): Promise<{ ok: boolean; error?: string }> {
+  if (!composioConfigured()) {
+    return { ok: false, error: "Composio is not configured. Add COMPOSIO_API_KEY first." };
+  }
+  const recipients = parseScoutEmails(input.rawText || "");
+  if (!recipients.length) return { ok: false, error: "Upload or paste recipient emails first." };
+  const existing = await readCampaign(ownerId);
+  const sameRecipients =
+    Boolean(existing) &&
+    existing!.recipients.length === recipients.length &&
+    existing!.recipients.every((r, i) => r === recipients[i]);
+  const continuing = Boolean(existing && existing.campaignId && sameRecipients && existing.status !== "done");
+  const campaignId = continuing
+    ? existing!.campaignId
+    : `sc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+  const alreadySent = continuing
+    ? existing!.alreadySent || []
+    : await readPreviouslySent(ownerId, recipients);
+  const doc: CampaignDoc = {
+    ownerId,
+    campaignId,
+    rawText: String(input.rawText || "").slice(0, 500_000),
+    recipients,
+    alreadySent,
+    names: scoutNamesFromRaw(input.rawText || ""),
+    subject: String(input.subject || "").slice(0, 300),
+    body: String(input.body || "").slice(0, 20_000),
+    speedSeconds: Math.max(1, Math.min(3600, Math.floor(Number(input.speedSeconds) || 30))),
+    status: "running",
+    startedAt: continuing ? existing!.startedAt || new Date() : new Date(),
+    updatedAt: new Date(),
+    completedAt: undefined,
+    waitingUntil: undefined,
+    lastError: undefined,
+    slotState: {},
+  };
+  await saveCampaign(doc);
+  void runScoutCampaigns().catch(() => {});
+  return { ok: true };
+}
+
+export async function scoutStopCampaign(ownerId: string): Promise<{ ok: boolean }> {
+  const existing = await readCampaign(ownerId);
+  if (!existing) return { ok: true };
+  if (existing.status !== "done") existing.status = "stopped";
+  existing.updatedAt = new Date();
+  await saveCampaign(existing);
+  return { ok: true };
 }

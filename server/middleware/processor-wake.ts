@@ -22,6 +22,7 @@ interface WakeEvent {
 }
 
 const WAKE_PATH = "/api/processor-wake";
+const SCOUT_PING_PATH = "/api/scout-ping";
 const WORKFLOW = "genspark-processor.yml";
 const WAKE_AFTER_HOURS = 3;
 const ACTIVE_STATUSES = new Set(["in_progress", "queued", "waiting", "pending", "requested"]);
@@ -216,15 +217,32 @@ async function handleWake(): Promise<Response> {
   });
 }
 
+async function kickGenspark(): Promise<void> {
+  try {
+    const store = await import("../../src/lib/genspark/store.server");
+    store.ensureGensparkLoop();
+    const scout = await import("../../src/lib/genspark/scout.server");
+    void scout.runScoutCampaigns();
+  } catch {
+    /* best effort */
+  }
+}
+
 export default async function processorWakeMiddleware(
   event: WakeEvent,
   next: () => unknown | Promise<unknown>,
 ): Promise<unknown> {
   const method = (event.req.method || "GET").toUpperCase();
-  if (event.url.pathname !== WAKE_PATH) return next();
+  const path = event.url.pathname;
+  if (path === SCOUT_PING_PATH) {
+    void kickGenspark();
+    return json({ ok: true, action: "scout-ping" });
+  }
+  if (path !== WAKE_PATH) return next();
   if (method !== "GET" && method !== "POST") {
     return json({ ok: false, error: "Use GET or POST." }, 405);
   }
+  void kickGenspark();
   try {
     return await handleWake();
   } catch (err) {

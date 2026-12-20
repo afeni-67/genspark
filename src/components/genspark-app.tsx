@@ -62,7 +62,9 @@ import {
   disconnectScoutGmail,
   getScoutStatus,
   markScoutRepliesSeen,
-  sendScoutEmail,
+  saveScoutCampaign,
+  startScoutCampaign,
+  stopScoutCampaign,
   syncScoutReplies,
 } from "@/lib/genspark/fns";
 import {
@@ -3001,45 +3003,10 @@ function parseScoutEmails(raw: string): string[] {
   return out;
 }
 
-function scoutNamesFromRaw(raw: string): Map<string, string> {
-  const map = new Map<string, string>();
-  const re = /([^\n<>]+?)\s*<([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})>/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(raw)) !== null) {
-    const name = m[1].trim().replace(/^['"]|['"]$/g, "").trim();
-    if (name) map.set(m[2].toLowerCase(), name);
-  }
-  return map;
-}
-
-const GENERIC_EMAIL_LOCALS = new Set([
-  "info", "contact", "support", "admin", "administrator", "sales", "hello",
-  "team", "office", "mail", "webmaster", "postmaster", "noreply", "no-reply",
-  "notifications", "notification", "marketing", "billing", "accounts", "account",
-  "help", "enquiries", "enquiry", "inquiry", "inquiries",
-]);
-
-function nameForScoutEmail(email: string, names: Map<string, string>): string {
-  const explicit = names.get(email.toLowerCase());
-  if (explicit) return explicit;
-  const local = (email.split("@")[0] || "").trim();
-  const lower = local.toLowerCase();
-  if (!local || GENERIC_EMAIL_LOCALS.has(lower)) return "there";
-  const parts = local.split(/[._-]/).map((p) => p.replace(/\d+$/g, "").trim()).filter(Boolean);
-  if (parts.length === 0) return "there";
-  const cleaned = parts.map((p) => p.toLowerCase());
-  if (cleaned.some((p) => !/^[a-z]{2,}$/i.test(p))) return "there";
-  if (cleaned.length === 1) {
-    return cleaned[0].charAt(0).toUpperCase() + cleaned[0].slice(1);
-  }
-  return cleaned.map((p) => p.charAt(0).toUpperCase() + p.slice(1)).join(" ");
-}
-
 function MegaScoutPage({ onBack, ownerId }: { onBack: () => void; ownerId?: string }) {
   const [status, setStatus] = useState<ScoutData | null>(null);
   const [rawText, setRawText] = useState("");
   const [speed, setSpeed] = useState(30);
-  const [active, setActive] = useState(false);
   const [slotState, setSlotState] = useState<Record<number, string>>({});
   const [note, setNote] = useState("");
   const [error, setError] = useState("");
@@ -3049,22 +3016,50 @@ function MegaScoutPage({ onBack, ownerId }: { onBack: () => void; ownerId?: stri
   const [syncingReplies, setSyncingReplies] = useState(false);
   const [subject, setSubject] = useState("");
   const [body, setBody] = useState("");
+  const [hydrated, setHydrated] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
-  const sendingRef = useRef(false);
-  const speedRef = useRef(30);
+  const restoredRef = useRef(false);
+
+  const campaign = status?.campaign;
+  const active = campaign?.status === "running";
 
   useEffect(() => {
     try {
-      setSubject(localStorage.getItem("scout-subject") || "");
-      setBody(localStorage.getItem("scout-body") || "");
+      setSubject((prev) => prev || localStorage.getItem("scout-subject") || "");
+      setBody((prev) => prev || localStorage.getItem("scout-body") || "");
     } catch {
       /* ignore */
     }
   }, []);
 
   useEffect(() => {
-    speedRef.current = speed;
-  }, [speed]);
+    if (!status || restoredRef.current) return;
+    restoredRef.current = true;
+    const c = status.campaign;
+    if (c) {
+      if (c.rawText) setRawText(c.rawText);
+      if (c.subject) setSubject(c.subject);
+      if (c.body) setBody(c.body);
+      if (c.speedSeconds) setSpeed(c.speedSeconds);
+    }
+    setHydrated(true);
+  }, [status]);
+
+  useEffect(() => {
+    if (!hydrated) return;
+    try {
+      localStorage.setItem("scout-subject", subject);
+      localStorage.setItem("scout-body", body);
+    } catch {
+      /* ignore */
+    }
+    const id = window.setTimeout(() => {
+      void saveScoutCampaign({
+        data: { ownerId, rawText, subject, body, speedSeconds: speed },
+      }).catch(() => {});
+    }, 700);
+    return () => window.clearTimeout(id);
+  }, [hydrated, ownerId, rawText, subject, body, speed]);
 
   async function refreshStatus() {
     try {
@@ -3111,7 +3106,6 @@ function MegaScoutPage({ onBack, ownerId }: { onBack: () => void; ownerId?: stri
   }, [ownerId]);
 
   const recipients = useMemo(() => parseScoutEmails(rawText), [rawText]);
-  const recipientNames = useMemo(() => scoutNamesFromRaw(rawText), [rawText]);
   const slots = status?.slots ?? [];
   const connectedCount = slots.filter((s) => s.connected).length;
   const replyGroups = useMemo(() => {
@@ -3206,9 +3200,16 @@ function MegaScoutPage({ onBack, ownerId }: { onBack: () => void; ownerId?: stri
     setComposeOpen(true);
   }
 
-  function stopSending() {
-    sendingRef.current = false;
-    setNote("Stopping after the current email…");
+  async function stopSending() {
+    setNote("Stopping Mega Scout…");
+    setError("");
+    try {
+      await stopScoutCampaign({ data: { ownerId } });
+      await refreshStatus();
+      setNote("Mega Scout stopped. Press Resume to continue from where it stopped.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not stop Mega Scout.");
+    }
   }
 
   async function startSending() {
@@ -3222,98 +3223,28 @@ function MegaScoutPage({ onBack, ownerId }: { onBack: () => void; ownerId?: stri
       setError("Connect at least one Gmail slot first.");
       return;
     }
+    setComposeOpen(false);
+    setError("");
+    setNote("");
     try {
       localStorage.setItem("scout-subject", subject);
       localStorage.setItem("scout-body", body);
     } catch {
       /* ignore */
     }
-    setComposeOpen(false);
-    setError("");
-    setNote("");
-    sendingRef.current = true;
-    setActive(true);
-    let sent = 0;
-    let failed = 0;
-    const total = list.length;
-
-    // Split recipients equally across the connected Gmail slots.
-    const queues = new Map<number, string[]>();
-    const base = Math.floor(total / connected.length);
-    const extra = total % connected.length;
-    let cursor = 0;
-    connected.forEach((slot, i) => {
-      const size = base + (i < extra ? 1 : 0);
-      queues.set(slot, list.slice(cursor, cursor + size));
-      cursor += size;
-    });
-
-    const wait = async (ms: number) => {
-      const end = Date.now() + ms;
-      while (sendingRef.current && Date.now() < end) {
-        await new Promise((r) => window.setTimeout(r, Math.min(500, Math.max(0, end - Date.now()))));
+    try {
+      const res = await startScoutCampaign({
+        data: { ownerId, rawText, subject, body, speedSeconds: speed },
+      });
+      if (!res.ok) {
+        setError(res.error || "Could not start Mega Scout.");
+        return;
       }
-    };
-
-    const waitUntil = async (target: number) => {
-      while (sendingRef.current && Date.now() < target) {
-        await new Promise((r) =>
-          window.setTimeout(r, Math.min(5000, Math.max(0, target - Date.now()))),
-        );
-      }
-    };
-
-    const worker = async (slot: number) => {
-      const queue = [...(queues.get(slot) || [])];
-      let idx = 0;
-      while (sendingRef.current && idx < queue.length) {
-        const to = queue[idx]!;
-        const toName = nameForScoutEmail(to, recipientNames);
-        const finalSubject = (subject.trim() || "Hello")
-          .replaceAll("{{email}}", to)
-          .replace(/\{\{\s*name\s*\}\}/gi, toName)
-          .replace(/\{\s*name\s*\}/gi, toName);
-        const finalBody = (body.trim() || "Hello,")
-          .replaceAll("{{email}}", to)
-          .replace(/\{\{\s*name\s*\}\}/gi, toName)
-          .replace(/\{\s*name\s*\}/gi, toName);
-        setSlotState((p) => ({ ...p, [slot]: `Sending to ${to}` }));
-        try {
-          const res = await sendScoutEmail({
-            data: {
-              ownerId,
-              slot,
-              to,
-              subject: finalSubject,
-              body: finalBody,
-              toName,
-            },
-          });
-          if (res.limitReached) {
-            const target = res.resetsAt ? new Date(res.resetsAt).getTime() : Date.now() + 24 * 60 * 60 * 1000;
-            setSlotState((p) => ({ ...p, [slot]: "Daily limit reached; waiting to resume" }));
-            await waitUntil(target);
-            void refreshStatus();
-            continue;
-          }
-          if (res.ok) sent += 1;
-          else failed += 1;
-        } catch {
-          failed += 1;
-        }
-        void refreshStatus();
-        // Slower, human-like pace per slot: one email every 5–30 seconds.
-        await wait(Math.max(1, speedRef.current) * 1000);
-        idx += 1;
-      }
-      setSlotState((p) => ({ ...p, [slot]: "Idle" }));
-    };
-
-    await Promise.all(connected.map((slot) => worker(slot)));
-    sendingRef.current = false;
-    setActive(false);
-    await refreshStatus();
-    setNote(`Scout finished: ${sent} sent${failed ? `, ${failed} failed` : ""} of ${total}.`);
+      setNote("Mega Scout is running on the server. You can close this page and it will keep sending.");
+      await refreshStatus();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not start Mega Scout.");
+    }
   }
 
   return (
@@ -3363,7 +3294,10 @@ function MegaScoutPage({ onBack, ownerId }: { onBack: () => void; ownerId?: stri
                 onClick={openCompose}
                 className="inline-flex h-12 items-center gap-2 rounded-xl bg-[#1d63f2] px-5 text-sm font-bold text-white shadow-md hover:bg-[#1552d4]"
               >
-                <Play className="size-4 fill-white" /> Activate Mega Scout
+                <Play className="size-4 fill-white" />{" "}
+                {campaign && campaign.status === "stopped" && campaign.pending > 0
+                  ? "Resume Mega Scout"
+                  : "Activate Mega Scout"}
               </button>
             )}
           </div>
@@ -3379,6 +3313,34 @@ function MegaScoutPage({ onBack, ownerId }: { onBack: () => void; ownerId?: stri
           ) : null}
           {note ? (
             <div className="mt-4 rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-blue-900">{note}</div>
+          ) : null}
+          {campaign ? (
+            <div className="mt-4 rounded-xl border border-slate-200 bg-white px-4 py-3 text-sm shadow-sm">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="font-bold text-slate-800">
+                  Server campaign: <span className="capitalize">{campaign.status}</span>
+                </p>
+                <p className="text-xs font-semibold text-slate-600">
+                  {campaign.sent + campaign.failed} / {campaign.total} attempted · {campaign.sent} sent · {campaign.failed} failed · {campaign.pending} remaining
+                </p>
+              </div>
+              <p className="mt-1 text-xs text-slate-500">
+                Saved list and progress. Sending continues on the server when this page or your laptop is off.
+              </p>
+              {campaign.waitingUntil ? (
+                <p className="mt-1 text-xs font-semibold text-amber-700">
+                  Daily 250 limit reached on all connected slots. It resumes automatically at {new Date(campaign.waitingUntil).toLocaleString()}.
+                </p>
+              ) : null}
+              {campaign.completedAt ? (
+                <p className="mt-1 text-xs font-semibold text-green-700">
+                  Finished at {new Date(campaign.completedAt).toLocaleString()}.
+                </p>
+              ) : null}
+              {campaign.lastError ? (
+                <p className="mt-1 text-xs text-red-700">Last issue: {campaign.lastError}</p>
+              ) : null}
+            </div>
           ) : null}
 
           {/* Toolbar */}
@@ -3597,8 +3559,8 @@ function MegaScoutPage({ onBack, ownerId }: { onBack: () => void; ownerId?: stri
               const n = slot?.slot ?? index + 1;
               const color = SCOUT_COLORS[index % SCOUT_COLORS.length]!;
               const connected = Boolean(slot?.connected);
-              const stateText = slotState[n] || (connected ? "Idle" : "Idle");
-              const isSending = stateText.startsWith("Sending") || stateText === "Opening Gmail…";
+              const stateText = slotState[n] || (connected ? (active ? "Server sending" : "Idle") : "Idle");
+              const isSending = stateText.startsWith("Sending") || stateText === "Opening Gmail…" || stateText === "Server sending";
               return (
                 <div key={n} className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
                   <div className="flex items-center justify-between">
