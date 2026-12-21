@@ -2075,6 +2075,7 @@ async function processScoutCampaign(doc: CampaignDoc): Promise<void> {
       // Never send the same recipient twice: the queue excludes everyone
       // who already has a successful send in this campaign.
       if (delivered.has(to)) continue;
+      const startedAt = Date.now();
       const res = await scoutSendEmail({
         ownerId: doc.ownerId,
         slot,
@@ -2106,9 +2107,15 @@ async function processScoutCampaign(doc: CampaignDoc): Promise<void> {
         doc.lastError = res.error || "Send failed";
         continue;
       }
-      if (res.ok) delivered.add(to);
+      if (res.ok) {
+        delivered.add(to);
+        if (doc.lastError && /fetch failed|ECONNRESET|ETIMEDOUT|network/i.test(doc.lastError)) {
+          doc.lastError = undefined;
+        }
+      }
+      // Pace from the start of the send: 1 email per second per slot.
       const delay = Math.max(1, doc.speedSeconds) * 1000;
-      doc.slotState[key] = { nextAt: Date.now() + delay, lastTo: to };
+      doc.slotState[key] = { nextAt: startedAt + delay, lastTo: to };
       if (!res.ok) doc.lastError = res.error || "Send failed";
     }
   };
