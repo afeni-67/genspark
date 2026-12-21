@@ -1633,7 +1633,7 @@ async function activeSlotNumbers(ownerId: string): Promise<number[]> {
 async function readCampaignAttempts(
   ownerId: string,
   campaignId: string,
-): Promise<{ to: string; status: "sent" | "failed" }[]> {
+): Promise<{ to: string; status: "sent" | "failed"; error?: string }[]> {
   const coll = await sendsColl();
   if (coll) {
     try {
@@ -1641,6 +1641,7 @@ async function readCampaignAttempts(
       return rows.map((r) => ({
         to: String(r.to || ""),
         status: r.status === "failed" ? "failed" : "sent",
+        error: typeof r.error === "string" ? r.error : undefined,
       }));
     } catch {
       /* fall through to memory */
@@ -1648,7 +1649,7 @@ async function readCampaignAttempts(
   }
   return memorySends
     .filter((s) => s.ownerId === ownerId && s.campaignId === campaignId)
-    .map((s) => ({ to: s.to, status: s.status }));
+    .map((s) => ({ to: s.to, status: s.status, error: s.error }));
 }
 
 async function readPreviouslySent(ownerId: string, recipients: string[]): Promise<string[]> {
@@ -1733,7 +1734,22 @@ async function processScoutCampaign(doc: CampaignDoc): Promise<void> {
     return;
   }
   const attempts = await readCampaignAttempts(doc.ownerId, doc.campaignId);
-  const attempted = new Set([...(doc.alreadySent || []), ...attempts.map((a) => a.to)]);
+  // Only delivered recipients are final. Sends blocked by a sending limit are
+  // always retried; other failures retire after a few tries.
+  const retryBlocked = new Set<string>();
+  const failureCounts = new Map<string, number>();
+  const delivered = new Set<string>(doc.alreadySent || []);
+  for (const a of attempts) {
+    if (a.status === "sent") {
+      delivered.add(a.to);
+      continue;
+    }
+    if (isGmailLimitError(a.error || "")) continue;
+    const n = (failureCounts.get(a.to) || 0) + 1;
+    failureCounts.set(a.to, n);
+    if (n >= 3) retryBlocked.add(a.to);
+  }
+  const attempted = new Set([...delivered, ...retryBlocked]);
   const pending = doc.recipients.filter((r) => !attempted.has(r));
   if (!pending.length) {
     doc.status = "done";
