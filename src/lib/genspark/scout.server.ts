@@ -2009,21 +2009,29 @@ async function processScoutCampaign(doc: CampaignDoc): Promise<void> {
   }
   const queue = pending.slice();
   const deadline = Date.now() + 45_000;
-  let lastSave = 0;
   const bouncePaused = new Set<number>();
   const lastBounceCheck = new Map<number, number>();
-  while (queue.length && Date.now() < deadline) {
-    const now = Date.now();
-    const jobs: { slot: number; key: string; to: string }[] = [];
-    for (const slot of slots) {
-      const key = String(slot);
+  const stop = { flag: false };
+  // Each slot runs its own worker. Slots never wait for each other, so every
+  // slot sends about 1 email per second independently.
+  const slotWorker = async (slot: number) => {
+    const key = String(slot);
+    while (!stop.flag && Date.now() < deadline) {
       const st = doc.slotState[key] || {};
-      if (bouncePaused.has(slot)) continue;
-      if (Number(st.waitingUntil || 0) > now) continue;
-      if (Number(st.nextAt || 0) > now) continue;
+      const now = Date.now();
+      const waitUntil = Math.max(Number(st.waitingUntil || 0), Number(st.nextAt || 0));
+      if (waitUntil > now) {
+        await sleepMs(Math.min(500, waitUntil - now, Math.max(1, deadline - now)));
+        continue;
+      }
+      if (bouncePaused.has(slot)) {
+        await sleepMs(200);
+        continue;
+      }
+      if (!queue.length) break;
       // Check the inbox for Gmail limit bounces in the background so it
       // never slows the 1-email-per-second-per-slot pace.
-      if (now - (lastBounceCheck.get(slot) || 0) >= 15_000) {
+      if (now - (lastBounceCheck.get(slot) || 0) >= 30_000) {
         lastBounceCheck.set(slot, now);
         void checkSlotBounces(doc.ownerId, slot).then((bounce) => {
           if (!bounce.limitHit) return;
@@ -2032,70 +2040,59 @@ async function processScoutCampaign(doc: CampaignDoc): Promise<void> {
           doc.slotState[key] = { nextAt: until, waitingUntil: until, lastTo: doc.slotState[key]?.lastTo };
         }).catch(() => {});
       }
-      if (!queue.length) break;
-      jobs.push({ slot, key, to: queue.shift()! });
-    }
-    if (!jobs.length) {
-      // Nothing due: check stop state, then wait for the next slot time.
-      if (Date.now() - lastSave > 2000) {
-        const fresh = await readCampaign(doc.ownerId);
-        if (!fresh || fresh.status !== "running") break;
-        lastSave = Date.now();
+      const to = queue.shift();
+      if (!to) break;
+      // Never send the same recipient twice if a successful send exists.
+      if (await hasDeliveredSend(doc.ownerId, doc.campaignId, to)) {
+        delivered.add(to);
+        continue;
       }
-      let soonest = deadline;
-      for (const slot of slots) {
-        const st = doc.slotState[String(slot)] || {};
-        const t = Math.max(Number(st.waitingUntil || 0), Number(st.nextAt || 0));
-        if (t > now && t < soonest) soonest = t;
+      const res = await scoutSendEmail({
+        ownerId: doc.ownerId,
+        slot,
+        to,
+        subject: doc.subject,
+        body: doc.body,
+        toName: doc.names[to] || undefined,
+        campaignId: doc.campaignId,
+      });
+      if (res.limitReached) {
+        queue.unshift(to);
+        const until = res.resetsAt ? new Date(res.resetsAt).getTime() : Date.now() + 24 * 60 * 60 * 1000;
+        doc.slotState[key] = { nextAt: until, waitingUntil: until, lastTo: to };
+        continue;
       }
-      await sleepMs(Math.min(500, Math.max(50, soonest - Date.now())));
-      continue;
+      if (res.authError) {
+        // Gmail login is invalid: pause this slot for a while instead of
+        // retrying every tick. The user needs to reconnect this slot.
+        queue.unshift(to);
+        const until = Date.now() + 30 * 60_000;
+        doc.slotState[key] = { nextAt: until, waitingUntil: until, lastTo: to };
+        doc.lastError = `Slot ${slot}: Gmail login is invalid. Disconnect and reconnect this slot.`;
+        continue;
+      }
+      if (res.ok) delivered.add(to);
+      const delay = Math.max(1, doc.speedSeconds) * 1000;
+      doc.slotState[key] = { nextAt: Date.now() + delay, lastTo: to };
+      if (!res.ok) doc.lastError = res.error || "Send failed";
     }
-    await Promise.all(
-      jobs.map(async ({ slot, key, to }) => {
-        // Never send the same recipient twice if a successful send exists.
-        if (await hasDeliveredSend(doc.ownerId, doc.campaignId, to)) {
-          delivered.add(to);
-          return;
-        }
-        const res = await scoutSendEmail({
-          ownerId: doc.ownerId,
-          slot,
-          to,
-          subject: doc.subject,
-          body: doc.body,
-          toName: doc.names[to] || undefined,
-          campaignId: doc.campaignId,
-        });
-        if (res.limitReached) {
-          queue.unshift(to);
-          const until = res.resetsAt ? new Date(res.resetsAt).getTime() : Date.now() + 24 * 60 * 60 * 1000;
-          doc.slotState[key] = { nextAt: until, waitingUntil: until, lastTo: to };
-          return;
-        }
-        if (res.authError) {
-          // Gmail login is invalid: pause this slot for a while instead of
-          // retrying every tick. The user needs to reconnect this slot.
-          queue.unshift(to);
-          const until = Date.now() + 30 * 60_000;
-          doc.slotState[key] = { nextAt: until, waitingUntil: until, lastTo: to };
-          doc.lastError = `Slot ${slot}: Gmail login is invalid. Disconnect and reconnect this slot.`;
-          return;
-        }
-        if (res.ok) delivered.add(to);
-        const delay = Math.max(1, doc.speedSeconds) * 1000;
-        doc.slotState[key] = { nextAt: Date.now() + delay, lastTo: to };
-        if (!res.ok) doc.lastError = res.error || "Send failed";
-      }),
-    );
-    if (Date.now() - lastSave > 2000) {
+  };
+  const monitor = (async () => {
+    while (!stop.flag && Date.now() < deadline) {
+      await sleepMs(2000);
+      if (stop.flag) break;
       const fresh = await readCampaign(doc.ownerId);
-      if (!fresh || fresh.status !== "running") break;
+      if (!fresh || fresh.status !== "running") {
+        stop.flag = true;
+        break;
+      }
       doc.updatedAt = new Date();
       await saveCampaign(doc);
-      lastSave = Date.now();
     }
-  }
+  })();
+  await Promise.all(slots.map((slot) => slotWorker(slot)));
+  stop.flag = true;
+  await monitor;
   const remaining = doc.recipients.filter((r) => !delivered.has(r) && !retryBlocked.has(r));
   const slotTimes = slots.map((slot) => {
     const st = doc.slotState[String(slot)] || {};
