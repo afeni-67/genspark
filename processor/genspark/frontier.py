@@ -895,21 +895,12 @@ def process_item(job_id: str, item: dict[str, Any], worker_id: str) -> int:
             mode = meta.get("extractMode") or "full-details"
             hits = extract_from_text(text, final or url, mode)
         except Exception:
-            hits = [
-                {
-                    "email": em,
-                    "confidence": 0.85,
-                    "role": "author",
-                    "name": "",
-                    "context": "frontier",
-                }
-                for em in extract_emails(text)
-            ]
+            hits = [{"text": "", "email": em} for em in extract_emails(text)]
         for hit in hits:
             em = str(hit.get("email") or "").strip().lower()
             if not em:
                 continue
-            score = float(hit.get("confidence") or 0.85)
+            score = 0.85
             if any(k in text.lower() for k in ("corresponding", "e-mail", "email", "orcid")):
                 score = max(score, 0.92)
             if save_email(
@@ -917,9 +908,9 @@ def process_item(job_id: str, item: dict[str, Any], worker_id: str) -> int:
                 em,
                 score,
                 final or url,
-                name=str(hit.get("name") or ""),
-                role=str(hit.get("role") or "author"),
-                context=str(hit.get("context") or ""),
+                name=str(hit.get("text") or ""),
+                role="author",
+                context="frontier",
             ):
                 new_n += 1
         mark_done(job_id, key)

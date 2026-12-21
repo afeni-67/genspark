@@ -10,6 +10,7 @@ export type JobStatus =
 
 export type EmailHit = {
   email: string;
+  text?: string;
   confidence: number;
   role: string;
   context: string;

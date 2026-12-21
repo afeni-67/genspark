@@ -143,6 +143,11 @@ _NAME_STOP = {
     "article", "journal", "review", "international", "national", "global", "local",
 }
 
+ROLE_WORDS = {
+    "engineer", "principal", "dr", "doctor", "prof", "professor", "mr", "mrs",
+    "ms", "consultant", "researcher", "independent", "scholar", "analyst", "scientist",
+}
+
 _NAME_PARTICLES = {
     "de", "del", "della", "der", "den", "da", "di", "du", "la", "le", "van", "von",
     "bin", "binti", "al", "el", "st", "and", "ya", "y",
@@ -231,6 +236,17 @@ def _name_match_score(name: str, email: str) -> float:
     return score
 
 
+def _is_role_line(line: str) -> bool:
+    """True when the line is only role words, e.g. 'Principal Engineer'."""
+    toks = [t for t in re.split(r"\s+", line.strip()) if t]
+    if not toks:
+        return False
+    for t in toks:
+        if t.strip(".,;:").lower() not in ROLE_WORDS:
+            return False
+    return True
+
+
 def _front_authors(text: str) -> list[str]:
     """Author names from the title block on the first page."""
     head = (text or "")[:3500]
@@ -258,6 +274,8 @@ def _front_authors(text: str) -> list[str]:
         ):
             continue
         if len(line) > 300:
+            continue
+        if _is_role_line(line):
             continue
         for name in _names_in(line):
             if name not in names:
@@ -327,6 +345,8 @@ def _name_for_email(
                 low = core.lower()
                 if low in _NAME_STOP:
                     break
+                if low in ROLE_WORDS:
+                    continue
                 if low in _NAME_PARTICLES:
                     collected.insert(0, core)
                     continue
@@ -354,8 +374,8 @@ def _name_for_email(
                     best_candidate = cand
             if best_candidate and best_score > 0:
                 return best_candidate
-            if len(collected) >= 2:
-                candidate = _clean_name(" ".join(collected[-2:]))
+            if collected:
+                candidate = _clean_name(" ".join(collected))
                 if candidate:
                     return candidate
 
@@ -399,6 +419,48 @@ def _better_hit(prev: dict | None, hit: dict) -> dict:
     return prev
 
 
+# Helpers: role patterns, qualification lookup, display name, topic extraction
+ROLE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"\b(dr\.?|doctor)\b", re.I), "Dr."),
+    (re.compile(r"\b(prof\.?|professor)\b", re.I), "Prof."),
+    (re.compile(r"\b(mr\.?)\b", re.I), "Mr."),
+    (re.compile(r"\b(mrs\.?)\b", re.I), "Mrs."),
+    (re.compile(r"\b(ms\.?)\b", re.I), "Ms."),
+    (re.compile(r"\b((?:principal\s+)?engineer)\b", re.I), "Engr."),
+]
+
+
+def _qualification_for(name: str, clean: str) -> str:
+    idx = clean.lower().find((name or "").lower())
+    if idx < 0:
+        return ""
+    window = clean[max(0, idx - 200): idx + 200]
+    for rx, label in ROLE_PATTERNS:
+        if rx.search(window):
+            return label
+    return ""
+
+
+def _display_name(name: str, clean: str) -> str:
+    q = _qualification_for(name, clean)
+    return f"{q} {name}" if q else name
+
+
+def _extract_topic(clean: str) -> str:
+    lines = [l.strip() for l in clean.splitlines() if l.strip()]
+    out: list[str] = []
+    for l in lines:
+        low = l.lower()
+        if re.match(r"^(international|volume|issn|no\.?|doi)", low) or re.fullmatch(r"[\d,.\s]+", l):
+            continue
+        if "@" in l or re.search(r"\babstract\b", low) or re.search(r"\bkeywords\b", low):
+            break
+        if not (l.isupper() or l.endswith(":")):
+            break
+        out.append(l)
+    return " ".join(out)
+
+
 def extract_from_text(text: str, source: str, mode: str) -> list[dict]:
     clean = _decode(text)
     front_authors = _front_authors(clean)
@@ -440,7 +502,52 @@ def extract_from_text(text: str, source: str, mode: str) -> list[dict]:
             ),
         }
         found[email] = _better_hit(found.get(email), hit)
-    return sorted(found.values(), key=lambda hit: (-hit["confidence"], hit["email"]))
+    hits = sorted(found.values(), key=lambda hit: (-hit["confidence"], hit["email"]))
+
+    rows: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _row_add(row: dict) -> None:
+        key = (row.get("text") or "", row.get("email") or "")
+        if key in seen:
+            return
+        seen.add(key)
+        rows.append(row)
+
+    used_names: set[str] = set()
+    for hit in hits:
+        name = hit.get("name") or ""
+        if name:
+            used_names.add(name.lower())
+        text_val = _display_name(name, clean) if name else ""
+        row = dict(hit)
+        row["text"] = text_val
+        row["name"] = text_val
+        _row_add(row)
+    for a in front_authors:
+        if a.lower() not in used_names:
+            text_val = _display_name(a, clean)
+            _row_add({
+                "text": text_val,
+                "email": "",
+                "name": text_val,
+                "confidence": 0,
+                "role": "",
+                "context": "",
+                "source": source,
+            })
+    topic = _extract_topic(clean)
+    if topic:
+        _row_add({
+            "text": topic,
+            "email": "",
+            "name": topic,
+            "confidence": 0,
+            "role": "",
+            "context": "",
+            "source": source,
+        })
+    return rows
 
 
 _BROWSER_HEADERS = {
@@ -917,12 +1024,21 @@ def extract_source(text: str = "", url: str = "", mode: str = "emails-only") -> 
             #     article titles/keywords leaking into names and emails.)
             pass
 
-    hits: dict[str, dict] = {}
+    rows: list[dict] = []
+    seen_rows: set[tuple[str, str]] = set()
+
+    def _row_add(row: dict) -> None:
+        key = (row.get("text") or "", row.get("email") or "")
+        if key in seen_rows:
+            return
+        seen_rows.add(key)
+        rows.append(row)
+
     for source, blob in blobs:
-        for hit in extract_from_text(blob, source, mode):
-            hits[hit["email"]] = _better_hit(hits.get(hit["email"]), hit)
+        for row in extract_from_text(blob, source, mode):
+            _row_add(row)
     # Gemini assist when regex is thin but we have paper text (RAEI/scanned-ish PDFs)
-    if len(hits) < 2:
+    if len(rows) < 2:
         for source, blob in blobs:
             if len(blob or "") < 80:
                 continue
@@ -931,12 +1047,13 @@ def extract_source(text: str = "", url: str = "", mode: str = "emails-only") -> 
                 if source == url:
                     continue
             for hit in _llm_extract_emails(blob, source):
-                hits[hit["email"]] = _better_hit(hits.get(hit["email"]), hit)
-            if len(hits) >= 8:
+                row = dict(hit)
+                row["text"] = str(row.get("name") or "")
+                _row_add(row)
+            if len(rows) >= 8:
                 break
-    ordered = sorted(hits.values(), key=lambda hit: (-hit["confidence"], hit["email"]))
     return {
-        "hits": ordered,
+        "rows": rows,
         "pdfs": list(dict.fromkeys(pdfs)),
         "pages": pages,
         "title": title,

@@ -8,7 +8,7 @@ import traceback
 from pathlib import Path
 
 from genspark.agent import run_gemini
-from genspark.extractor import _better_hit, extract_source
+from genspark.extractor import extract_source
 from genspark.shopify import extract_batch, parse_urls
 from genspark import queue
 
@@ -114,7 +114,8 @@ def handle(job: dict, wid: str) -> None:
         seen_u: set[str] = set()
         urls = [u for u in urls if not (u in seen_u or seen_u.add(u))]  # type: ignore
 
-        merged: dict[str, dict] = {}
+        merged: list[dict] = []
+        seen_rows: set[tuple[str, str]] = set()
         pdfs_all: list[str] = []
         processed: set[str] = set()
         # Resume: previously processed URLs stored in resultText header or sourceText notes
@@ -126,10 +127,11 @@ def handle(job: dict, wid: str) -> None:
             for h in hits or []:
                 if not isinstance(h, dict):
                     continue
-                email = str(h.get("email") or "").strip().lower()
-                if not email:
+                key = (str(h.get("text") or ""), str(h.get("email") or ""))
+                if key in seen_rows:
                     continue
-                merged[email] = _better_hit(merged.get(email), h)
+                seen_rows.add(key)
+                merged.append(h)
 
         def _expand_archive(seed: str) -> list[str]:
             """Discover more issue/article listing URLs when still under target."""
@@ -282,7 +284,7 @@ def handle(job: dict, wid: str) -> None:
                     except Exception as exc:  # noqa: BLE001
                         print(f"[{wid}] issue fail {u}: {exc}", flush=True)
                         continue
-                    _merge(result.get("hits") or [])
+                    _merge(result.get("rows") or [])
                     for p in result.get("pdfs") or []:
                         if p and p not in pdfs_all:
                             pdfs_all.append(p)
@@ -301,7 +303,7 @@ def handle(job: dict, wid: str) -> None:
                     patch_fields = {"stage": stage[:240], "progress": pct, "emailsTotal": hits_now}
                     # Full email array only every 3 issues — avoids multi-MB Mongo + Render polls
                     if issues_done % 3 == 0 or (target > 0 and hits_now >= target):
-                        patch_fields["emails"] = list(merged.values())[:250]
+                        patch_fields["emails"] = merged[:250]
                     queue.patch(job_id, **patch_fields)
                     print(f"[{wid}] {stage}", flush=True)
 
@@ -325,8 +327,8 @@ def handle(job: dict, wid: str) -> None:
             print(f"[{wid}] email job {job_id}: FAILED {msg}", flush=True)
             return
         hits = sorted(
-            merged.values(),
-            key=lambda h: (-float(h.get("confidence") or 0), str(h.get("email") or "")),
+            merged,
+            key=lambda h: (str(h.get("email") or "")),
         )
         if target > 0 and len(hits) >= target:
             hits = hits[:target]
