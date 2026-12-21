@@ -128,8 +128,21 @@ _NAME_STOP = {
     "published", "copyright", "received", "accepted", "available", "online", "introduction",
     "conclusion", "references", "figure", "table", "english", "language", "studies", "saudi",
     "arabia", "united", "states", "america", "emirates", "philippines", "oman", "spain", "russia",
-    "development", "london", "page", "kingdom", "publishing", "publisher", "jlds",
+    "development",     "london", "page", "kingdom", "publishing", "publisher", "jlds",
+    "computer", "science", "engineering", "management", "quality", "defense", "mechanism",
+    "mechanisms", "strategy", "strategies", "approach", "approaches", "equipment",
+    "organizational", "agility", "enterprise", "enterprises", "transfer", "data",
+    "security", "sandbox", "shell", "california", "york", "jersey", "india", "china",
+    "using", "towards", "through", "between", "within", "without", "under", "over",
+    "analysis", "design", "implementation", "system", "systems", "framework", "model",
+    "models", "method", "methods", "results", "conclusion", "introduction", "background",
+    "related", "work", "survey", "study", "studies", "case", "application", "applications",
+    "construction", "technology", "technologies", "solution", "solutions", "service",
+    "services", "company", "corporation", "limited", "group", "inc", "llc", "plc",
+    "ltd", "co", "volmar", "using", "based", "new", "old", "research", "paper",
+    "article", "journal", "review", "international", "national", "global", "local",
 }
+
 _NAME_PARTICLES = {
     "de", "del", "della", "der", "den", "da", "di", "du", "la", "le", "van", "von",
     "bin", "binti", "al", "el", "st", "and", "ya", "y",
@@ -164,6 +177,9 @@ def _clean_name(raw: str) -> str:
             continue
         low = core.lower()
         if low in _NAME_STOP:
+            return ""
+        # Reject all-caps title/keyword fragments (real names are not ALL CAPS).
+        if core.isalpha() and core.isupper() and len(core) > 1:
             return ""
         if low in _NAME_PARTICLES:
             out.append(core)
@@ -225,6 +241,11 @@ def _front_authors(text: str) -> list[str]:
     for line in head.splitlines():
         line = re.sub(r"\s+", " ", line).strip()
         if not line or len(line) > 240:
+            continue
+        # Skip all-caps title/keyword lines and lines with digits.
+        if any(tok.isalpha() and tok.isupper() and len(tok) > 2 for tok in line.split()):
+            continue
+        if any(ch.isdigit() for ch in line):
             continue
         low = line.lower()
         if any(
@@ -296,13 +317,46 @@ def _name_for_email(
             )
         )
         if not affiliation:
-            m = re.search(
-                r"((?:[A-ZÀ-ÖØ-ÞĀ-Ž][A-Za-zÀ-ÖØ-öø-ÿĀ-ž'’.-]*\.?\s+){0,4}[A-ZÀ-ÖØ-ÞĀ-Ž][A-Za-zÀ-ÖØ-öø-ÿĀ-ž'’.-]*\.?)$",
-                tail,
-            )
-            if m:
-                candidate = _clean_name(m.group(1))
-                if candidate and len(candidate.split()) >= 2:
+            # Collect only trailing Title-Case tokens (with a lowercase letter),
+            # so all-caps title/keyword fragments are not absorbed into the name.
+            collected: list[str] = []
+            for tok in reversed(tail.split()):
+                core = tok.strip(".,;:()[]")
+                if not core:
+                    break
+                low = core.lower()
+                if low in _NAME_STOP:
+                    break
+                if low in _NAME_PARTICLES:
+                    collected.insert(0, core)
+                    continue
+                if core.isalpha() and core.isupper() and len(core) > 1:
+                    break
+                if not re.match(r"^[A-ZÀ-ÖØ-ÞĀ-Ž][A-Za-zÀ-ÖØ-öø-ÿĀ-ž'’.-]*$", core):
+                    break
+                if len(core) > 1 and not any(c.islower() for c in core):
+                    break
+                collected.insert(0, core)
+                if len(collected) >= 4:
+                    break
+            # Pick the shortest suffix that still matches the email local part,
+            # so leading title/affiliation words are dropped.
+            best_candidate = ""
+            best_score = 0.0
+            for size in range(min(4, len(collected)), 1, -1):
+                suffix = collected[-size:]
+                cand = _clean_name(" ".join(suffix))
+                if not cand:
+                    continue
+                sc = _name_match_score(cand, email)
+                if sc > best_score:
+                    best_score = sc
+                    best_candidate = cand
+            if best_candidate and best_score > 0:
+                return best_candidate
+            if len(collected) >= 2:
+                candidate = _clean_name(" ".join(collected[-2:]))
+                if candidate:
                     return candidate
 
     # 3) Name directly after the email, e.g. 'john@example.com (John Doe)'.
@@ -750,7 +804,6 @@ def extract_source(text: str = "", url: str = "", mode: str = "emails-only") -> 
                     if re.search(r"copyright|template|form|guide", href, re.I):
                         continue
                     found_pdfs.append(href)
-                found_blobs.append((art_url, _html_text_with_authors(ahtml, 25000)))
                 return found_pdfs, found_pages, found_blobs, [art_url]
 
             def _resolve_generic(art_url: str) -> tuple[list[str], list[str], list[tuple[str, str]]]:
@@ -774,7 +827,6 @@ def extract_source(text: str = "", url: str = "", mode: str = "emails-only") -> 
                     if re.search(r"copyright|template|form|guide", href, re.I):
                         continue
                     found_pdfs.append(href)
-                found_blobs.append((art_url, _html_text_with_authors(ahtml, 20000)))
                 return found_pdfs, found_pages, found_blobs
 
             generic_urls = [u for u in article_urls[:80] if not re.search(r"/article/view/[^/?#]+", u)]
@@ -860,10 +912,10 @@ def extract_source(text: str = "", url: str = "", mode: str = "emails-only") -> 
                         blobs.append((pdf, body))
                         pages.append(pdf)
 
-            # 4) Always keep issue/article HTML (author blocks + mailto) in addition to PDFs
-            path_l = urlparse(url).path.lower()
-            if not re.search(r"editorial|about|board|committee|contact-us$", path_l):
-                blobs.append((url, soup.get_text(" ", strip=True)))
+            # 4) Only article PDFs are used as the source of truth.
+            #    (HTML landing pages are intentionally NOT extracted, to avoid
+            #     article titles/keywords leaking into names and emails.)
+            pass
 
     hits: dict[str, dict] = {}
     for source, blob in blobs:
