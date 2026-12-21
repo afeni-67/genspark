@@ -1972,6 +1972,18 @@ async function acquireCampaignLock(ownerId: string, ttlMs = 120_000): Promise<st
   }
 }
 
+async function renewCampaignLock(ownerId: string, token: string, ttlMs = 120_000): Promise<void> {
+  const client = await getClient();
+  if (!client || token === "mem") return;
+  try {
+    const col = client.db(process.env.MONGODB_DB || "genspark").collection("processor_locks");
+    const expiresAt = new Date(Date.now() + ttlMs).toISOString();
+    await col.updateOne({ key: `scout-campaign-${ownerId}`, token }, { $set: { expiresAt } });
+  } catch {
+    /* lock keeps its shorter expiry */
+  }
+}
+
 async function releaseCampaignLock(ownerId: string, token: string): Promise<void> {
   const client = await getClient();
   if (!client || token === "mem") return;
@@ -2002,7 +2014,7 @@ async function maybeScoutKeepAlive(): Promise<void> {
   }
 }
 
-async function processScoutCampaign(doc: CampaignDoc): Promise<void> {
+async function processScoutCampaign(doc: CampaignDoc, lockToken = "mem"): Promise<void> {
   if (doc.status !== "running") return;
   const slots = await activeSlotNumbers(doc.ownerId);
   if (!slots.length) {
@@ -2038,7 +2050,10 @@ async function processScoutCampaign(doc: CampaignDoc): Promise<void> {
     return;
   }
   const queue = pending.slice();
-  const deadline = Date.now() + 45_000;
+  // Keep one worker loop alive for a long window so sends never stop at a
+  // short cycle boundary. A slot that is paused for a long time (daily limit)
+  // exits its own worker; the campaign lock is renewed while running.
+  const deadline = Date.now() + 10 * 60_000;
   const bouncePaused = new Set<number>();
   const lastBounceCheck = new Map<number, number>();
   const stop = { flag: false };
@@ -2051,6 +2066,9 @@ async function processScoutCampaign(doc: CampaignDoc): Promise<void> {
       const now = Date.now();
       const waitUntil = Math.max(Number(st.waitingUntil || 0), Number(st.nextAt || 0));
       if (waitUntil > now) {
+        // A short pace wait stays in the loop. A long pause (daily limit or
+        // Gmail limit until reset) lets this slot worker exit.
+        if (waitUntil - now > 60_000) break;
         await sleepMs(Math.min(500, waitUntil - now, Math.max(1, deadline - now)));
         continue;
       }
@@ -2119,10 +2137,15 @@ async function processScoutCampaign(doc: CampaignDoc): Promise<void> {
       if (!res.ok) doc.lastError = res.error || "Send failed";
     }
   };
+  let lastRenew = Date.now();
   const monitor = (async () => {
     while (!stop.flag && Date.now() < deadline) {
-      await sleepMs(2000);
+      await sleepMs(5000);
       if (stop.flag) break;
+      if (Date.now() - lastRenew >= 30_000) {
+        lastRenew = Date.now();
+        await renewCampaignLock(doc.ownerId, lockToken);
+      }
       const fresh = await readCampaign(doc.ownerId);
       if (!fresh || fresh.status !== "running") {
         stop.flag = true;
@@ -2167,7 +2190,7 @@ export async function runScoutCampaigns(): Promise<void> {
       const lock = await acquireCampaignLock(doc.ownerId);
       if (!lock) continue;
       try {
-        await processScoutCampaign(doc);
+        await processScoutCampaign(doc, lock);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         console.warn("[scout-campaign]", msg.slice(0, 180));
