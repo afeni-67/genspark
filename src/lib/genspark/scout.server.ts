@@ -1653,12 +1653,15 @@ export async function scoutSendEmail(input: {
   if (!composioConfigured()) {
     return { ok: false, error: "Composio is not configured. Add COMPOSIO_API_KEY first." };
   }
+  const dbgT0 = Date.now();
   const startOfToday = startOfTodayDate();
   const sends = await readSends(input.ownerId);
+  const dbgRead = Date.now();
   const sentToday = sends.filter(
     (s) => s.status === "sent" && s.slot === input.slot && s.at.getTime() >= startOfToday.getTime(),
   ).length;
   const dailyLimit = await resolveSlotDailyLimit(input.ownerId, input.slot);
+  const dbgLimit = Date.now();
   if (sentToday >= dailyLimit) {
     const resetsAt = nextResetDate();
     return {
@@ -1681,12 +1684,15 @@ export async function scoutSendEmail(input: {
   if (!acc || !acc.id || !isActive(acc)) {
     return { ok: false, error: `Slot ${input.slot} has no connected Gmail account.` };
   }
+  const dbgList = Date.now();
   const fromEmail = (await fetchAccountEmail(acc.id)) || accountEmail(acc);
+  const dbgEmail = Date.now();
   const res = await executeTool(input.ownerId, acc.id, "GMAIL_SEND_EMAIL", {
     recipient_email: to,
     subject: finalSubject,
     body: finalBody,
   });
+  const dbgTool = Date.now();
   const failed = !res.ok;
   const errText = failed ? res.error || "Gmail send failed" : undefined;
   const threadId = failed
@@ -1704,6 +1710,24 @@ export async function scoutSendEmail(input: {
     campaignId: input.campaignId,
     at: new Date(),
   });
+  {
+    const t = Date.now();
+    const dbg = await collection<Record<string, unknown>>("scout_debug");
+    if (dbg) {
+      void dbg.insertOne({
+        at: new Date(),
+        slot: input.slot,
+        read: dbgRead - dbgT0,
+        limit: dbgLimit - dbgRead,
+        list: dbgList - dbgLimit,
+        email: dbgEmail - dbgList,
+        tool: dbgTool - dbgEmail,
+        rec: t - dbgTool,
+        total: t - dbgT0,
+        err: errText || null,
+      }).catch(() => {});
+    }
+  }
   if (failed && isGmailLimitError(errText || "")) {
     // Gmail itself stopped this slot before the 250 cap. Pause the slot and
     // lock its daily limit to the sends it completed today. The limit rises
