@@ -376,6 +376,12 @@ function isGmailLimitError(text: string): boolean {
   );
 }
 
+function isGmailAuthError(text: string): boolean {
+  return /\b401\b|unauthori[sz]ed|invalid authentication|invalid credentials|access token is invalid|token (is|has been) (invalid|revoked|expired)|reconnect/i.test(
+    String(text || ""),
+  );
+}
+
 function asDate(value: unknown, fallback = new Date()): Date {
   if (value instanceof Date && !Number.isNaN(value.getTime())) return value;
   if (typeof value === "number" && Number.isFinite(value)) {
@@ -1595,6 +1601,7 @@ export async function scoutSendEmail(input: {
   accountId?: string;
   limitReached?: boolean;
   gmailLimit?: boolean;
+  authError?: boolean;
   dailyLimit?: number;
   resetsAt?: string;
 }> {
@@ -1667,6 +1674,9 @@ export async function scoutSendEmail(input: {
       accountId: acc.id,
       error: `Gmail's sending limit was reached on slot ${input.slot} after ${sentToday} sends today. The slot paused and its daily limit is now ${newLimit}. It resumes after ${resetsAt.toISOString()}.`,
     };
+  }
+  if (failed && isGmailAuthError(errText || "")) {
+    return { ok: false, error: errText, accountId: acc.id, authError: true };
   }
   if (failed) return { ok: false, error: errText, accountId: acc.id };
   return { ok: true, accountId: acc.id, dailyLimit };
@@ -1990,6 +2000,15 @@ async function processScoutCampaign(doc: CampaignDoc): Promise<void> {
     if (res.limitReached) {
       const until = res.resetsAt ? new Date(res.resetsAt).getTime() : Date.now() + 24 * 60 * 60 * 1000;
       doc.slotState[key] = { nextAt: until, waitingUntil: until, lastTo: to };
+      minWaiting = Math.min(minWaiting, until);
+      continue;
+    }
+    if (res.authError) {
+      // Gmail login is invalid: pause this slot for a while instead of
+      // retrying every tick. The user needs to reconnect this slot.
+      const until = Date.now() + 30 * 60_000;
+      doc.slotState[key] = { nextAt: until, waitingUntil: until, lastTo: to };
+      doc.lastError = `Slot ${slot}: Gmail login is invalid. Disconnect and reconnect this slot.`;
       minWaiting = Math.min(minWaiting, until);
       continue;
     }
