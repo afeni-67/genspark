@@ -3407,19 +3407,7 @@ Daily sending limit reached on all connected slots. It resumes automatically at 
               <p className="text-xs font-bold">Send Speed (Per Slot)</p>
               <div className="mt-1 flex h-9 items-center gap-1.5 rounded-lg border border-slate-200 px-2">
                 <Zap className="size-4 text-[#2563eb]" />
-                <select
-                  value={speed}
-                  onChange={(e) => setSpeed(Number(e.target.value))}
-                  className="h-full w-full bg-transparent text-sm font-medium outline-none"
-                >
-                  <option value={1}>1 email / 1 sec per slot</option>
-                  <option value={30}>1 email / 30 sec per slot</option>
-                  <option value={25}>1 email / 25 sec</option>
-                  <option value={20}>1 email / 20 sec</option>
-                  <option value={15}>1 email / 15 sec</option>
-                  <option value={10}>1 email / 10 sec</option>
-                  <option value={5}>1 email / 5 sec</option>
-                </select>
+                <span className="text-sm font-medium">1 email / 1 sec per slot</span>
               </div>
             </div>
             <div className="flex items-center gap-5 rounded-xl border border-slate-200 bg-white px-4 py-2 shadow-sm">

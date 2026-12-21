@@ -1734,7 +1734,7 @@ function normalizeCampaign(row: CampaignDoc): CampaignDoc {
     names: row.names && typeof row.names === "object" ? row.names : {},
     subject: String(row.subject || ""),
     body: String(row.body || ""),
-    speedSeconds: Math.max(1, Number(row.speedSeconds) || 1),
+    speedSeconds: 1,
     status: row.status === "running" || row.status === "stopped" || row.status === "done" ? row.status : "idle",
     startedAt: row.startedAt ? asDate(row.startedAt) : undefined,
     updatedAt: row.updatedAt ? asDate(row.updatedAt) : new Date(),
@@ -2156,9 +2156,8 @@ export async function scoutSaveCampaign(
   if (input.rawText !== undefined) doc.rawText = String(input.rawText).slice(0, 500_000);
   if (input.subject !== undefined) doc.subject = String(input.subject).slice(0, 300);
   if (input.body !== undefined) doc.body = String(input.body).slice(0, 20_000);
-  if (input.speedSeconds !== undefined) {
-    doc.speedSeconds = Math.max(1, Math.min(3600, Math.floor(Number(input.speedSeconds) || 1)));
-  }
+  // Sending pace is fixed at 1 email per second per slot.
+  doc.speedSeconds = 1;
   doc.updatedAt = new Date();
   await saveCampaign(doc);
   return { ok: true };
@@ -2194,7 +2193,7 @@ export async function scoutStartCampaign(
     names: scoutNamesFromRaw(input.rawText || ""),
     subject: String(input.subject || "").slice(0, 300),
     body: String(input.body || "").slice(0, 20_000),
-    speedSeconds: Math.max(1, Math.min(3600, Math.floor(Number(input.speedSeconds) || 1))),
+    speedSeconds: 1,
     status: "running",
     startedAt: continuing ? existing!.startedAt || new Date() : new Date(),
     updatedAt: new Date(),
