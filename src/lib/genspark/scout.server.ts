@@ -1734,7 +1734,7 @@ function normalizeCampaign(row: CampaignDoc): CampaignDoc {
     names: row.names && typeof row.names === "object" ? row.names : {},
     subject: String(row.subject || ""),
     body: String(row.body || ""),
-    speedSeconds: Math.max(1, Number(row.speedSeconds) || 30),
+    speedSeconds: Math.max(1, Number(row.speedSeconds) || 1),
     status: row.status === "running" || row.status === "stopped" || row.status === "done" ? row.status : "idle",
     startedAt: row.startedAt ? asDate(row.startedAt) : undefined,
     updatedAt: row.updatedAt ? asDate(row.updatedAt) : new Date(),
@@ -1895,35 +1895,66 @@ async function readPreviouslySent(ownerId: string, recipients: string[]): Promis
   return [...out];
 }
 
-async function acquireCampaignLock(ownerId: string, ttlMs = 60_000): Promise<boolean> {
+async function acquireCampaignLock(ownerId: string, ttlMs = 120_000): Promise<string | null> {
   const client = await getClient();
-  if (!client) return true;
+  if (!client) return "mem";
   try {
     const col = client.db(process.env.MONGODB_DB || "genspark").collection("processor_locks");
     const key = `scout-campaign-${ownerId}`;
     const now = Date.now();
-    const cur = await col.findOne({ key });
-    if (cur && new Date(String(cur.expiresAt)).getTime() > now) return false;
-    await col.updateOne(
-      { key },
-      { $set: { key, expiresAt: new Date(now + ttlMs).toISOString(), at: new Date().toISOString() } },
-      { upsert: true },
+    const token = `${now}-${Math.random().toString(36).slice(2, 10)}`;
+    const expiresAt = new Date(now + ttlMs).toISOString();
+    const at = new Date(now).toISOString();
+    // Take over an expired lock atomically, otherwise insert a fresh one.
+    const upd = await col.updateOne(
+      { key, expiresAt: { $lte: at } },
+      { $set: { token, expiresAt, at } },
     );
-    return true;
+    if (upd.modifiedCount === 1) return token;
+    const cur = await col.findOne({ key });
+    if (cur) return null;
+    try {
+      await col.insertOne({ key, token, expiresAt, at });
+      return token;
+    } catch {
+      return null;
+    }
   } catch {
-    return true;
+    return null;
   }
 }
 
-async function releaseCampaignLock(ownerId: string): Promise<void> {
+async function releaseCampaignLock(ownerId: string, token: string): Promise<void> {
   const client = await getClient();
-  if (!client) return;
+  if (!client || token === "mem") return;
   try {
     const col = client.db(process.env.MONGODB_DB || "genspark").collection("processor_locks");
-    await col.deleteOne({ key: `scout-campaign-${ownerId}` });
+    await col.deleteOne({ key: `scout-campaign-${ownerId}`, token });
   } catch {
     /* lock expires on its own */
   }
+}
+
+async function hasDeliveredSend(ownerId: string, campaignId: string, to: string): Promise<boolean> {
+  const coll = await sendsColl();
+  if (coll) {
+    try {
+      const row = await coll.findOne(
+        { ownerId, campaignId, to, status: "sent" },
+        { projection: { _id: 1 } },
+      );
+      return Boolean(row);
+    } catch {
+      /* fall through to memory */
+    }
+  }
+  return memorySends.some(
+    (s) => s.ownerId === ownerId && s.campaignId === campaignId && s.to === to && s.status === "sent",
+  );
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 let lastScoutKeepAlive = 0;
@@ -1976,65 +2007,95 @@ async function processScoutCampaign(doc: CampaignDoc): Promise<void> {
     await saveCampaign(doc);
     return;
   }
-  let pendingIndex = 0;
-  let allWaiting = true;
-  let minWaiting = Infinity;
-  const processedNow = new Set<string>();
-  for (const slot of slots) {
-    const key = String(slot);
-    const st = doc.slotState[key] || {};
+  const queue = pending.slice();
+  const deadline = Date.now() + 45_000;
+  let lastSave = 0;
+  while (queue.length && Date.now() < deadline) {
     const now = Date.now();
-    const waitingUntil = Number(st.waitingUntil || 0);
-    const nextAt = Number(st.nextAt || 0);
-    if (waitingUntil > now) {
-      minWaiting = Math.min(minWaiting, waitingUntil);
+    const jobs: { slot: number; key: string; to: string }[] = [];
+    for (const slot of slots) {
+      const key = String(slot);
+      const st = doc.slotState[key] || {};
+      if (Number(st.waitingUntil || 0) > now) continue;
+      if (Number(st.nextAt || 0) > now) continue;
+      if (!queue.length) break;
+      jobs.push({ slot, key, to: queue.shift()! });
+    }
+    if (!jobs.length) {
+      // Nothing due: check stop state, then wait for the next slot time.
+      if (Date.now() - lastSave > 2000) {
+        const fresh = await readCampaign(doc.ownerId);
+        if (!fresh || fresh.status !== "running") break;
+        lastSave = Date.now();
+      }
+      let soonest = deadline;
+      for (const slot of slots) {
+        const st = doc.slotState[String(slot)] || {};
+        const t = Math.max(Number(st.waitingUntil || 0), Number(st.nextAt || 0));
+        if (t > now && t < soonest) soonest = t;
+      }
+      await sleepMs(Math.min(500, Math.max(50, soonest - Date.now())));
       continue;
     }
-    if (nextAt > now) {
-      allWaiting = false;
-      continue;
+    await Promise.all(
+      jobs.map(async ({ slot, key, to }) => {
+        // Never send the same recipient twice if a successful send exists.
+        if (await hasDeliveredSend(doc.ownerId, doc.campaignId, to)) {
+          delivered.add(to);
+          return;
+        }
+        const bounce = await checkSlotBounces(doc.ownerId, slot);
+        if (bounce.limitHit) {
+          queue.unshift(to);
+          const until = nextResetDate().getTime();
+          doc.slotState[key] = { nextAt: until, waitingUntil: until, lastTo: doc.slotState[key]?.lastTo };
+          return;
+        }
+        const res = await scoutSendEmail({
+          ownerId: doc.ownerId,
+          slot,
+          to,
+          subject: doc.subject,
+          body: doc.body,
+          toName: doc.names[to] || undefined,
+          campaignId: doc.campaignId,
+        });
+        if (res.limitReached) {
+          queue.unshift(to);
+          const until = res.resetsAt ? new Date(res.resetsAt).getTime() : Date.now() + 24 * 60 * 60 * 1000;
+          doc.slotState[key] = { nextAt: until, waitingUntil: until, lastTo: to };
+          return;
+        }
+        if (res.authError) {
+          // Gmail login is invalid: pause this slot for a while instead of
+          // retrying every tick. The user needs to reconnect this slot.
+          queue.unshift(to);
+          const until = Date.now() + 30 * 60_000;
+          doc.slotState[key] = { nextAt: until, waitingUntil: until, lastTo: to };
+          doc.lastError = `Slot ${slot}: Gmail login is invalid. Disconnect and reconnect this slot.`;
+          return;
+        }
+        if (res.ok) delivered.add(to);
+        const delay = Math.max(1, doc.speedSeconds) * 1000;
+        doc.slotState[key] = { nextAt: Date.now() + delay, lastTo: to };
+        if (!res.ok) doc.lastError = res.error || "Send failed";
+      }),
+    );
+    if (Date.now() - lastSave > 2000) {
+      const fresh = await readCampaign(doc.ownerId);
+      if (!fresh || fresh.status !== "running") break;
+      doc.updatedAt = new Date();
+      await saveCampaign(doc);
+      lastSave = Date.now();
     }
-    allWaiting = false;
-    if (pendingIndex >= pending.length) break;
-    const bounce = await checkSlotBounces(doc.ownerId, slot);
-    if (bounce.limitHit) {
-      const until = nextResetDate().getTime();
-      doc.slotState[key] = { nextAt: until, waitingUntil: until, lastTo: doc.slotState[key]?.lastTo };
-      minWaiting = Math.min(minWaiting, until);
-      continue;
-    }
-    const to = pending[pendingIndex++]!;
-    const toName = doc.names[to];
-    const res = await scoutSendEmail({
-      ownerId: doc.ownerId,
-      slot,
-      to,
-      subject: doc.subject,
-      body: doc.body,
-      toName: toName || undefined,
-      campaignId: doc.campaignId,
-    });
-    if (res.limitReached) {
-      const until = res.resetsAt ? new Date(res.resetsAt).getTime() : Date.now() + 24 * 60 * 60 * 1000;
-      doc.slotState[key] = { nextAt: until, waitingUntil: until, lastTo: to };
-      minWaiting = Math.min(minWaiting, until);
-      continue;
-    }
-    if (res.authError) {
-      // Gmail login is invalid: pause this slot for a while instead of
-      // retrying every tick. The user needs to reconnect this slot.
-      const until = Date.now() + 30 * 60_000;
-      doc.slotState[key] = { nextAt: until, waitingUntil: until, lastTo: to };
-      doc.lastError = `Slot ${slot}: Gmail login is invalid. Disconnect and reconnect this slot.`;
-      minWaiting = Math.min(minWaiting, until);
-      continue;
-    }
-    processedNow.add(to);
-    const delay = Math.max(1, doc.speedSeconds) * 1000;
-    doc.slotState[key] = { nextAt: Date.now() + delay, lastTo: to };
-    if (!res.ok) doc.lastError = res.error || "Send failed";
   }
-  const remaining = doc.recipients.filter((r) => !attempted.has(r) && !processedNow.has(r));
+  const remaining = doc.recipients.filter((r) => !delivered.has(r) && !retryBlocked.has(r));
+  const slotTimes = slots.map((slot) => {
+    const st = doc.slotState[String(slot)] || {};
+    return Number(st.waitingUntil || 0);
+  });
+  const allWaiting = slotTimes.every((t) => t > Date.now());
+  const minWaiting = Math.min(...slotTimes);
   if (!remaining.length) {
     doc.status = "done";
     doc.completedAt = new Date();
@@ -2057,15 +2118,15 @@ export async function runScoutCampaigns(): Promise<void> {
     const docs = await listRunningCampaigns();
     if (!docs.length) return;
     for (const doc of docs) {
-      const locked = await acquireCampaignLock(doc.ownerId);
-      if (!locked) continue;
+      const lock = await acquireCampaignLock(doc.ownerId);
+      if (!lock) continue;
       try {
         await processScoutCampaign(doc);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         console.warn("[scout-campaign]", msg.slice(0, 180));
       } finally {
-        await releaseCampaignLock(doc.ownerId);
+        await releaseCampaignLock(doc.ownerId, lock);
       }
     }
     void maybeScoutKeepAlive();
@@ -2087,7 +2148,7 @@ export async function scoutSaveCampaign(
     names: {},
     subject: "",
     body: "",
-    speedSeconds: 30,
+    speedSeconds: 1,
     status: "idle",
     updatedAt: new Date(),
     slotState: {},
@@ -2096,7 +2157,7 @@ export async function scoutSaveCampaign(
   if (input.subject !== undefined) doc.subject = String(input.subject).slice(0, 300);
   if (input.body !== undefined) doc.body = String(input.body).slice(0, 20_000);
   if (input.speedSeconds !== undefined) {
-    doc.speedSeconds = Math.max(1, Math.min(3600, Math.floor(Number(input.speedSeconds) || 30)));
+    doc.speedSeconds = Math.max(1, Math.min(3600, Math.floor(Number(input.speedSeconds) || 1)));
   }
   doc.updatedAt = new Date();
   await saveCampaign(doc);
@@ -2133,7 +2194,7 @@ export async function scoutStartCampaign(
     names: scoutNamesFromRaw(input.rawText || ""),
     subject: String(input.subject || "").slice(0, 300),
     body: String(input.body || "").slice(0, 20_000),
-    speedSeconds: Math.max(1, Math.min(3600, Math.floor(Number(input.speedSeconds) || 30))),
+    speedSeconds: Math.max(1, Math.min(3600, Math.floor(Number(input.speedSeconds) || 1))),
     status: "running",
     startedAt: continuing ? existing!.startedAt || new Date() : new Date(),
     updatedAt: new Date(),

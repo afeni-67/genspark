@@ -3006,7 +3006,7 @@ function parseScoutEmails(raw: string): string[] {
 function MegaScoutPage({ onBack, ownerId }: { onBack: () => void; ownerId?: string }) {
   const [status, setStatus] = useState<ScoutData | null>(null);
   const [rawText, setRawText] = useState("");
-  const [speed, setSpeed] = useState(30);
+  const [speed, setSpeed] = useState(1);
   const [slotState, setSlotState] = useState<Record<number, string>>({});
   const [note, setNote] = useState("");
   const [error, setError] = useState("");
@@ -3412,7 +3412,8 @@ Daily sending limit reached on all connected slots. It resumes automatically at 
                   onChange={(e) => setSpeed(Number(e.target.value))}
                   className="h-full w-full bg-transparent text-sm font-medium outline-none"
                 >
-                  <option value={30}>1 email / 30 sec</option>
+                  <option value={1}>1 email / 1 sec per slot</option>
+                  <option value={30}>1 email / 30 sec per slot</option>
                   <option value={25}>1 email / 25 sec</option>
                   <option value={20}>1 email / 20 sec</option>
                   <option value={15}>1 email / 15 sec</option>
