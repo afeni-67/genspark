@@ -3559,7 +3559,9 @@ Daily sending limit reached on all connected slots. It resumes automatically at 
               const n = slot?.slot ?? index + 1;
               const color = SCOUT_COLORS[index % SCOUT_COLORS.length]!;
               const connected = Boolean(slot?.connected);
-              const stateText = slotState[n] || (connected ? (active ? "Server sending" : "Idle") : "Idle");
+              const stateText = slot?.duplicateOf
+                ? `Same Gmail as slot ${slot.duplicateOf} — disconnect one`
+                : slotState[n] || (connected ? (active ? "Server sending" : "Idle") : "Idle");
               const isSending = stateText.startsWith("Sending") || stateText === "Opening Gmail…" || stateText === "Server sending";
               return (
                 <div key={n} className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
@@ -3570,10 +3572,14 @@ Daily sending limit reached on all connected slots. It resumes automatically at 
                     </div>
                     <span
                       className={`rounded-full px-2.5 py-0.5 text-[11px] font-bold ${
-                        connected ? "bg-green-100 text-green-700" : "bg-emerald-50 text-emerald-600"
+                        slot?.duplicateOf
+                          ? "bg-amber-100 text-amber-700"
+                          : connected
+                            ? "bg-green-100 text-green-700"
+                            : "bg-emerald-50 text-emerald-600"
                       }`}
                     >
-                      {connected ? "Connected" : "Ready"}
+                      {slot?.duplicateOf ? "Duplicate" : connected ? "Connected" : "Ready"}
                     </span>
                   </div>
                   <div className="mt-3 flex justify-center">

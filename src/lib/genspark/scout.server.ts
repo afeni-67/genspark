@@ -36,6 +36,7 @@ export type ScoutSlot = {
   accountId: string;
   status: string;
   email: string;
+  duplicateOf?: number;
 };
 
 export type ScoutLogRow = {
@@ -370,7 +371,7 @@ async function recordGmailLimitHit(ownerId: string, slot: number, sentToday: num
 
 function isGmailLimitError(text: string): boolean {
   const t = String(text || "");
-  return /(sending|send)\s+(limit|quota)|daily[\s\w-]{0,20}(limit|quota)|quota.?exceeded|rate.?limit|user-rate|too many (messages|emails|mails|sends)|limit exceeded|\b429\b/i.test(
+  return /(sending|send)\s+(limit|quota)|daily[\s\w-]{0,20}(limit|quota)|quota.?exceeded|rate.?limit|user-rate|too many (messages|emails|mails|sends)|limit exceeded|reached a limit|limit for sending mail|\b429\b/i.test(
     t,
   );
 }
@@ -390,6 +391,116 @@ function asDate(value: unknown, fallback = new Date()): Date {
     if (!Number.isNaN(parsed.getTime())) return parsed;
   }
   return fallback;
+}
+
+const bounceCheckedAt = new Map<string, number>();
+const GMAIL_LIMIT_BOUNCE_QUERY = '"You have reached a limit for sending mail" newer_than:3d';
+const GMAIL_LIMIT_BOUNCE_TEXT = /reached a limit|cannot send more|limit for sending mail|sending limit/i;
+
+async function countSlotSentToday(ownerId: string, slot: number): Promise<number> {
+  const start = startOfTodayDate();
+  const coll = await sendsColl();
+  if (coll) {
+    try {
+      return await coll.countDocuments({ ownerId, slot, status: "sent", at: { $gte: start } });
+    } catch {
+      /* fall through to memory */
+    }
+  }
+  return memorySends.filter(
+    (s) => s.ownerId === ownerId && s.slot === slot && s.status === "sent" && s.at.getTime() >= start.getTime(),
+  ).length;
+}
+
+/**
+ * Gmail sometimes accepts the send call and then bounces the message later
+ * with "You have reached a limit for sending mail. Your message was not sent."
+ * This checks the slot inbox for those bounces, marks the affected sends as
+ * failed, and pauses the slot with its daily limit set to the delivered count.
+ */
+async function checkSlotBounces(
+  ownerId: string,
+  slot: number,
+  force = false,
+): Promise<{ limitHit: boolean; delivered: number; newBounces: number }> {
+  const key = `${ownerId}:${slot}`;
+  const now = Date.now();
+  if (!force && now - (bounceCheckedAt.get(key) || 0) < 7_000) {
+    return { limitHit: false, delivered: 0, newBounces: 0 };
+  }
+  bounceCheckedAt.set(key, now);
+  const listed = await listAccounts(ownerId, "gmail");
+  if (!listed.ok) return { limitHit: false, delivered: 0, newBounces: 0 };
+  const acc = bestAccountsByAlias(listed.accounts).get(`slot-${slot}`);
+  if (!acc?.id || !isActive(acc)) return { limitHit: false, delivered: 0, newBounces: 0 };
+  const res = await executeTool(ownerId, acc.id, "GMAIL_FETCH_EMAILS", {
+    query: GMAIL_LIMIT_BOUNCE_QUERY,
+    max_results: 200,
+    include_payload: false,
+    verbose: false,
+  });
+  if (!res.ok) return { limitHit: false, delivered: 0, newBounces: 0 };
+  const messages = asMessages(res.data);
+  if (!messages.length) return { limitHit: false, delivered: 0, newBounces: 0 };
+  const startToday = startOfTodayDate().getTime();
+  const threadIds = new Set<string>();
+  let bounceToday = false;
+  for (const msg of messages) {
+    const subject = String(pickField(msg, ["subject", "subject_line"]) ?? "");
+    const preview = textOf(pickField(msg, ["preview", "snippet", "messageText", "message_text", "body"]));
+    const text = `${subject} ${preview}`;
+    if (text.trim() && !GMAIL_LIMIT_BOUNCE_TEXT.test(text)) continue;
+    const threadId = String(
+      pickField(msg, ["threadId", "thread_id", "threadId_ref", "messageThreadId"]) ?? "",
+    ).trim();
+    if (threadId) threadIds.add(threadId);
+    const ts = asDate(
+      pickField(msg, [
+        "messageTimestamp",
+        "message_timestamp",
+        "internalDate",
+        "internal_date",
+        "timestamp",
+        "date",
+      ]),
+    );
+    if (ts.getTime() >= startToday) bounceToday = true;
+  }
+  let newBounces = 0;
+  if (threadIds.size) {
+    const errText = "Gmail limit: You have reached a limit for sending mail. Your message was not sent.";
+    const coll = await sendsColl();
+    if (coll) {
+      try {
+        const upd = await coll.updateMany(
+          { ownerId, slot, status: "sent", threadId: { $in: [...threadIds] } },
+          { $set: { status: "failed", error: errText, bouncedAt: new Date() } },
+        );
+        newBounces = upd.modifiedCount;
+      } catch {
+        /* fall through to memory */
+      }
+    }
+    if (!newBounces) {
+      for (const s of memorySends) {
+        if (
+          s.ownerId === ownerId &&
+          s.slot === slot &&
+          s.status === "sent" &&
+          s.threadId &&
+          threadIds.has(s.threadId)
+        ) {
+          s.status = "failed";
+          s.error = errText;
+          newBounces += 1;
+        }
+      }
+    }
+  }
+  if (!bounceToday) return { limitHit: false, delivered: 0, newBounces };
+  const delivered = await countSlotSentToday(ownerId, slot);
+  await recordGmailLimitHit(ownerId, slot, delivered);
+  return { limitHit: true, delivered, newBounces };
 }
 
 async function recordSend(doc: SendDoc): Promise<void> {
@@ -669,6 +780,9 @@ type ConnectedAccount = {
   alias?: string;
   status?: string;
   email?: string;
+  created_at?: string;
+  params?: Record<string, unknown>;
+  state?: Record<string, unknown>;
 };
 
 function accountList(json: Record<string, unknown>): ConnectedAccount[] {
@@ -697,19 +811,62 @@ async function listAccounts(
 }
 
 function accountEmail(acc: ConnectedAccount): string {
-  const anyAcc = acc as ConnectedAccount & { params?: Record<string, unknown>; state?: Record<string, unknown> };
-  for (const src of [anyAcc, anyAcc.params, anyAcc.state]) {
-    if (!src) continue;
-    for (const key of ["email", "email_address", "account_email", "user_email"]) {
-      const v = (src as Record<string, unknown>)[key];
-      if (typeof v === "string" && v.includes("@")) return v;
+  const seen = new Set<unknown>();
+  const search = (value: unknown, depth: number): string => {
+    if (!value || typeof value !== "object" || depth > 4 || seen.has(value)) return "";
+    seen.add(value);
+    const obj = value as Record<string, unknown>;
+    for (const key of ["email", "email_address", "account_email", "user_email", "displayName", "display_name"]) {
+      const v = obj[key];
+      if (typeof v === "string" && v.includes("@")) return v.trim();
     }
-  }
-  return "";
+    for (const key of ["params", "state", "val", "auth", "data"]) {
+      const found = search(obj[key], depth + 1);
+      if (found) return found;
+    }
+    return "";
+  };
+  return search(acc, 0);
 }
 
 function isActive(acc: ConnectedAccount | null | undefined): boolean {
   return Boolean(acc) && String(acc?.status || "").toUpperCase() === "ACTIVE";
+}
+
+const accountEmailCache = new Map<string, { at: number; email: string }>();
+
+async function fetchAccountEmail(accountId: string): Promise<string> {
+  if (!accountId) return "";
+  const cached = accountEmailCache.get(accountId);
+  if (cached && Date.now() - cached.at < 10 * 60_000) return cached.email;
+  const res = await composio(`/connected_accounts/${encodeURIComponent(accountId)}`);
+  let email = "";
+  if (res.ok) email = accountEmail(res.json as unknown as ConnectedAccount);
+  accountEmailCache.set(accountId, { at: Date.now(), email });
+  return email;
+}
+
+/** One account per alias, preferring ACTIVE and then the newest connection. */
+function bestAccountsByAlias(accounts: ConnectedAccount[]): Map<string, ConnectedAccount> {
+  const map = new Map<string, ConnectedAccount>();
+  for (const acc of accounts) {
+    if (!acc.alias) continue;
+    const cur = map.get(acc.alias);
+    if (!cur) {
+      map.set(acc.alias, acc);
+      continue;
+    }
+    const accActive = isActive(acc);
+    const curActive = isActive(cur);
+    if (accActive !== curActive) {
+      if (accActive) map.set(acc.alias, acc);
+      continue;
+    }
+    const accTime = Date.parse(String(acc.created_at || "")) || 0;
+    const curTime = Date.parse(String(cur.created_at || "")) || 0;
+    if (accTime >= curTime) map.set(acc.alias, acc);
+  }
+  return map;
 }
 
 function toolData(json: Record<string, unknown>): unknown {
@@ -1004,9 +1161,9 @@ async function doSyncReplies(
   }
 
   const activeBySlot = new Map<number, ConnectedAccount>();
-  for (const acc of listed.accounts) {
+  for (const [alias, acc] of bestAccountsByAlias(listed.accounts)) {
     if (!isActive(acc) || !acc.id) continue;
-    const match = /^slot-(\d+)$/.exec(acc.alias || "");
+    const match = /^slot-(\d+)$/.exec(alias);
     if (match) activeBySlot.set(Number(match[1]), acc);
   }
 
@@ -1228,20 +1385,27 @@ export async function scoutStatus(ownerId: string, slotCount = 15): Promise<Scou
   }
 
   const listed = await listAccounts(ownerId, "gmail");
-  const byAlias = new Map<string, ConnectedAccount>();
-  for (const acc of listed.accounts) {
-    if (acc.alias) byAlias.set(acc.alias, acc);
-  }
+  const byAlias = bestAccountsByAlias(listed.accounts);
+  const seenEmails = new Map<string, number>();
   for (let i = 1; i <= slotCount; i++) {
     const alias = `slot-${i}`;
     const acc = byAlias.get(alias);
+    const connected = isActive(acc);
+    const email = acc?.id ? (await fetchAccountEmail(acc.id)) || accountEmail(acc) : "";
+    const emailKey = email.toLowerCase();
+    let duplicateOf: number | undefined;
+    if (connected && emailKey) {
+      duplicateOf = seenEmails.get(emailKey);
+      if (duplicateOf === undefined) seenEmails.set(emailKey, i);
+    }
     slots.push({
       slot: i,
-      connected: isActive(acc),
+      connected,
       alias,
       accountId: acc?.id || "",
       status: String(acc?.status || "idle"),
-      email: acc ? accountEmail(acc) : "",
+      email,
+      duplicateOf,
     });
   }
 
@@ -1296,16 +1460,21 @@ export async function scoutDisconnectGmail(
   if (!listed.ok) {
     return { configured: true, error: listed.error || "Could not list Gmail accounts." };
   }
-  const acc = listed.accounts.find((a) => a.alias === alias);
-  if (!acc?.id) {
+  // Delete every Composio account under this slot alias, including failed
+  // and expired leftovers, so a reconnect starts clean.
+  const targets = listed.accounts.filter((a) => a.alias === alias && a.id);
+  if (!targets.length) {
     return { configured: true, disconnected: true };
   }
-  const res = await composio(`/connected_accounts/${encodeURIComponent(acc.id)}?revoke_on_delete=true`, {
-    method: "DELETE",
-  });
-  if (!res.ok) {
-    return { configured: true, error: res.error || "Could not disconnect that Gmail account." };
+  const errors: string[] = [];
+  for (const acc of targets) {
+    const res = await composio(`/connected_accounts/${encodeURIComponent(acc.id!)}?revoke_on_delete=true`, {
+      method: "DELETE",
+    });
+    if (res.ok) accountEmailCache.delete(acc.id!);
+    else errors.push(res.error || "Could not disconnect that Gmail account.");
   }
+  if (errors.length) return { configured: true, error: errors[0] };
   return { configured: true, disconnected: true };
 }
 
@@ -1324,7 +1493,7 @@ export async function scoutConnectGmail(
 
   const listed = await listAccounts(ownerId, "gmail");
   if (listed.ok) {
-    const existing = listed.accounts.find((a) => a.alias === alias);
+    const existing = bestAccountsByAlias(listed.accounts).get(alias);
     if (isActive(existing)) {
       return { configured: true, connected: true };
     }
@@ -1456,12 +1625,11 @@ export async function scoutSendEmail(input: {
   const finalBody = applyScoutPlaceholders(input.body, to, input.toName);
   const listed = await listAccounts(input.ownerId, "gmail");
   if (!listed.ok) return { ok: false, error: listed.error || "Could not list Gmail accounts." };
-  const acc = listed.accounts.find(
-    (a) => a.alias === `slot-${input.slot}` && isActive(a) && a.id,
-  );
-  if (!acc || !acc.id) {
+  const acc = bestAccountsByAlias(listed.accounts).get(`slot-${input.slot}`);
+  if (!acc || !acc.id || !isActive(acc)) {
     return { ok: false, error: `Slot ${input.slot} has no connected Gmail account.` };
   }
+  const fromEmail = (await fetchAccountEmail(acc.id)) || accountEmail(acc);
   const res = await executeTool(input.ownerId, acc.id, "GMAIL_SEND_EMAIL", {
     recipient_email: to,
     subject: finalSubject,
@@ -1480,7 +1648,7 @@ export async function scoutSendEmail(input: {
     status: failed ? "failed" : "sent",
     error: errText ? String(errText).slice(0, 300) : undefined,
     threadId: threadId || undefined,
-    fromEmail: accountEmail(acc) || undefined,
+    fromEmail: fromEmail || undefined,
     campaignId: input.campaignId,
     at: new Date(),
   });
@@ -1590,11 +1758,24 @@ async function listRunningCampaigns(): Promise<CampaignDoc[]> {
 function publicCampaign(doc: CampaignDoc | null, sends: SendDoc[]): ScoutCampaign | undefined {
   if (!doc) return undefined;
   const cs = sends.filter((s) => s.campaignId === doc.campaignId);
-  const attempted = new Set([...(doc.alreadySent || []), ...cs.map((s) => s.to)]);
+  const delivered = new Set<string>(doc.alreadySent || []);
+  const failures = new Map<string, number>();
+  const retryBlocked = new Set<string>();
+  for (const s of cs) {
+    if (s.status === "sent") {
+      delivered.add(s.to);
+      continue;
+    }
+    if (isGmailLimitError(s.error || "")) continue;
+    const n = (failures.get(s.to) || 0) + 1;
+    failures.set(s.to, n);
+    if (n >= 3) retryBlocked.add(s.to);
+  }
   const recipientSet = new Set(doc.recipients);
   const baseline = (doc.alreadySent || []).filter((r) => recipientSet.has(r)).length;
   const sent = cs.filter((s) => s.status === "sent").length + baseline;
   const failed = cs.filter((s) => s.status === "failed").length;
+  const pendingCount = doc.recipients.filter((r) => !delivered.has(r) && !retryBlocked.has(r)).length;
   return {
     campaignId: doc.campaignId,
     rawText: doc.rawText,
@@ -1605,7 +1786,7 @@ function publicCampaign(doc: CampaignDoc | null, sends: SendDoc[]): ScoutCampaig
     total: doc.recipients.length,
     sent,
     failed,
-    pending: Math.max(0, doc.recipients.length - attempted.size),
+    pending: pendingCount,
     startedAt: doc.startedAt?.toISOString(),
     updatedAt: doc.updatedAt?.toISOString(),
     completedAt: doc.completedAt?.toISOString(),
@@ -1621,11 +1802,20 @@ async function activeSlotNumbers(ownerId: string): Promise<number[]> {
   if (cached && Date.now() - cached.at < 8_000) return cached.slots;
   const listed = await listAccounts(ownerId, "gmail");
   if (!listed.ok) return cached?.slots || [];
-  const slots = listed.accounts
-    .filter((a) => isActive(a) && typeof a.alias === "string" && /^slot-\d+$/.test(a.alias))
-    .map((a) => Number(String(a.alias).replace("slot-", "")))
-    .filter((n) => n >= 1 && n <= 15)
-    .sort((a, b) => a - b);
+  const byAlias = bestAccountsByAlias(listed.accounts);
+  const slots: number[] = [];
+  const seenEmails = new Set<string>();
+  for (let i = 1; i <= 15; i++) {
+    const acc = byAlias.get(`slot-${i}`);
+    if (!isActive(acc)) continue;
+    const email = ((acc?.id ? await fetchAccountEmail(acc.id) : "") || accountEmail(acc || {})).toLowerCase();
+    if (email) {
+      // Never send from the same Gmail mailbox on two slots at once.
+      if (seenEmails.has(email)) continue;
+      seenEmails.add(email);
+    }
+    slots.push(i);
+  }
   slotNumberCache.set(ownerId, { at: Date.now(), slots });
   return slots;
 }
@@ -1779,6 +1969,13 @@ async function processScoutCampaign(doc: CampaignDoc): Promise<void> {
     }
     allWaiting = false;
     if (pendingIndex >= pending.length) break;
+    const bounce = await checkSlotBounces(doc.ownerId, slot);
+    if (bounce.limitHit) {
+      const until = nextResetDate().getTime();
+      doc.slotState[key] = { nextAt: until, waitingUntil: until, lastTo: doc.slotState[key]?.lastTo };
+      minWaiting = Math.min(minWaiting, until);
+      continue;
+    }
     const to = pending[pendingIndex++]!;
     const toName = doc.names[to];
     const res = await scoutSendEmail({
