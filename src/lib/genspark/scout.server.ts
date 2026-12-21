@@ -2010,14 +2010,28 @@ async function processScoutCampaign(doc: CampaignDoc): Promise<void> {
   const queue = pending.slice();
   const deadline = Date.now() + 45_000;
   let lastSave = 0;
+  const bouncePaused = new Set<number>();
+  const lastBounceCheck = new Map<number, number>();
   while (queue.length && Date.now() < deadline) {
     const now = Date.now();
     const jobs: { slot: number; key: string; to: string }[] = [];
     for (const slot of slots) {
       const key = String(slot);
       const st = doc.slotState[key] || {};
+      if (bouncePaused.has(slot)) continue;
       if (Number(st.waitingUntil || 0) > now) continue;
       if (Number(st.nextAt || 0) > now) continue;
+      // Check the inbox for Gmail limit bounces in the background so it
+      // never slows the 1-email-per-second-per-slot pace.
+      if (now - (lastBounceCheck.get(slot) || 0) >= 15_000) {
+        lastBounceCheck.set(slot, now);
+        void checkSlotBounces(doc.ownerId, slot).then((bounce) => {
+          if (!bounce.limitHit) return;
+          bouncePaused.add(slot);
+          const until = nextResetDate().getTime();
+          doc.slotState[key] = { nextAt: until, waitingUntil: until, lastTo: doc.slotState[key]?.lastTo };
+        }).catch(() => {});
+      }
       if (!queue.length) break;
       jobs.push({ slot, key, to: queue.shift()! });
     }
@@ -2042,13 +2056,6 @@ async function processScoutCampaign(doc: CampaignDoc): Promise<void> {
         // Never send the same recipient twice if a successful send exists.
         if (await hasDeliveredSend(doc.ownerId, doc.campaignId, to)) {
           delivered.add(to);
-          return;
-        }
-        const bounce = await checkSlotBounces(doc.ownerId, slot);
-        if (bounce.limitHit) {
-          queue.unshift(to);
-          const until = nextResetDate().getTime();
-          doc.slotState[key] = { nextAt: until, waitingUntil: until, lastTo: doc.slotState[key]?.lastTo };
           return;
         }
         const res = await scoutSendEmail({
