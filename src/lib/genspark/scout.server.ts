@@ -20,6 +20,7 @@ import { MongoClient } from "mongodb";
 
 const COMPOSIO_BASE = "https://backend.composio.dev/api/v3.1";
 const DAILY_SLOT_LIMIT = 250;
+const DAILY_SLOT_LIMIT_MIN = 1;
 const AUTO_SYNC_MS = 60_000;
 const REPLY_SYNC_DAYS = 60;
 const DEFAULT_ALERT_EMAIL = "abiodunafeni149@gmail.com";
@@ -89,6 +90,7 @@ export type ScoutStatus = {
   todayTotal: number;
   overallTotal: number;
   todayBySlot: Record<string, number>;
+  todayLimitBySlot: Record<string, number>;
   totalBySlot: Record<string, number>;
   log: ScoutLogRow[];
   newReplies: number;
@@ -160,10 +162,20 @@ type SettingsDoc = {
   updatedAt?: Date;
 };
 
+type SlotLimitDoc = {
+  ownerId: string;
+  slot: number;
+  day: string;
+  limit: number;
+  lastHitAt?: Date;
+  updatedAt: Date;
+};
+
 const memorySends: SendDoc[] = [];
 const memoryReplies: ReplyDoc[] = [];
 const memorySettings = new Map<string, SettingsDoc>();
 const memoryCampaigns = new Map<string, CampaignDoc>();
+const memorySlotLimits = new Map<string, SlotLimitDoc>();
 
 let clientPromise: Promise<MongoClient | null> | null = null;
 let clientUri = "";
@@ -221,6 +233,146 @@ async function settingsColl() {
 
 async function campaignsColl() {
   return collection<CampaignDoc>("scout_campaigns");
+}
+
+async function slotLimitsColl() {
+  return collection<SlotLimitDoc>("scout_slot_limits");
+}
+
+function slotLimitKey(ownerId: string, slot: number): string {
+  return `${ownerId}:${slot}`;
+}
+
+function dayKey(date = new Date()): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+function startOfTodayDate(): Date {
+  const d = new Date();
+  d.setHours(0, 0, 0, 0);
+  return d;
+}
+
+function nextResetDate(): Date {
+  return new Date(startOfTodayDate().getTime() + 24 * 60 * 60 * 1000);
+}
+
+function clampSlotLimit(value: number): number {
+  const n = Math.floor(Number(value) || 0);
+  return Math.max(DAILY_SLOT_LIMIT_MIN, Math.min(DAILY_SLOT_LIMIT, n));
+}
+
+function normalizeSlotLimit(row: SlotLimitDoc): SlotLimitDoc {
+  return {
+    ownerId: String(row.ownerId || ""),
+    slot: Number(row.slot) || 0,
+    day: typeof row.day === "string" ? row.day : "",
+    limit: clampSlotLimit(Number(row.limit) || DAILY_SLOT_LIMIT),
+    lastHitAt: row.lastHitAt ? asDate(row.lastHitAt) : undefined,
+    updatedAt: row.updatedAt ? asDate(row.updatedAt) : new Date(),
+  };
+}
+
+/** Daily limit a slot is allowed on a given day from its stored state. */
+function effectiveSlotLimit(doc: SlotLimitDoc | null, today: string): number {
+  if (!doc) return DAILY_SLOT_LIMIT;
+  const stored = clampSlotLimit(doc.limit);
+  if (doc.day === today) return stored;
+  // New day: try one extra send over the last known limit, up to the 250 cap.
+  return stored < DAILY_SLOT_LIMIT ? clampSlotLimit(stored + 1) : DAILY_SLOT_LIMIT;
+}
+
+async function readSlotLimitDoc(ownerId: string, slot: number): Promise<SlotLimitDoc | null> {
+  const coll = await slotLimitsColl();
+  if (coll) {
+    try {
+      const row = await coll.findOne({ ownerId, slot });
+      if (row) return normalizeSlotLimit(row);
+    } catch {
+      /* fall through to memory */
+    }
+  }
+  return memorySlotLimits.get(slotLimitKey(ownerId, slot)) || null;
+}
+
+async function readSlotLimitDocs(ownerId: string): Promise<Map<number, SlotLimitDoc>> {
+  const out = new Map<number, SlotLimitDoc>();
+  const coll = await slotLimitsColl();
+  if (coll) {
+    try {
+      const rows = await coll.find({ ownerId }).toArray();
+      for (const row of rows) {
+        const doc = normalizeSlotLimit(row);
+        if (doc.slot) out.set(doc.slot, doc);
+      }
+      return out;
+    } catch {
+      /* fall through to memory */
+    }
+  }
+  for (const doc of memorySlotLimits.values()) {
+    if (doc.ownerId === ownerId) out.set(doc.slot, doc);
+  }
+  return out;
+}
+
+async function writeSlotLimitDoc(doc: SlotLimitDoc): Promise<void> {
+  memorySlotLimits.set(slotLimitKey(doc.ownerId, doc.slot), doc);
+  const coll = await slotLimitsColl();
+  if (coll) {
+    try {
+      await coll.updateOne({ ownerId: doc.ownerId, slot: doc.slot }, { $set: doc }, { upsert: true });
+    } catch {
+      /* memory copy still holds it */
+    }
+  }
+}
+
+/**
+ * Daily send budget for one slot today.
+ * A slot that hit Gmail's own sending limit keeps the send count it reached
+ * that day and gains one more allowed send on each following day, up to 250.
+ * When persist is true, a new day's increase is saved.
+ */
+async function resolveSlotDailyLimit(ownerId: string, slot: number, persist = true): Promise<number> {
+  const today = dayKey();
+  const doc = await readSlotLimitDoc(ownerId, slot);
+  const limit = effectiveSlotLimit(doc, today);
+  if (persist && doc && doc.day !== today) {
+    await writeSlotLimitDoc({
+      ownerId,
+      slot,
+      day: today,
+      limit,
+      lastHitAt: doc.lastHitAt,
+      updatedAt: new Date(),
+    });
+  }
+  return limit;
+}
+
+/** Gmail blocked a send because this slot used up its own sending limit. */
+async function recordGmailLimitHit(ownerId: string, slot: number, sentToday: number): Promise<number> {
+  const limit = clampSlotLimit(sentToday);
+  await writeSlotLimitDoc({
+    ownerId,
+    slot,
+    day: dayKey(),
+    limit,
+    lastHitAt: new Date(),
+    updatedAt: new Date(),
+  });
+  return limit;
+}
+
+function isGmailLimitError(text: string): boolean {
+  const t = String(text || "");
+  return /(sending|send)\s+(limit|quota)|daily[\s\w-]{0,20}(limit|quota)|quota.?exceeded|rate.?limit|user-rate|too many (messages|emails|mails|sends)|limit exceeded|\b429\b/i.test(
+    t,
+  );
 }
 
 function asDate(value: unknown, fallback = new Date()): Date {
@@ -1015,8 +1167,13 @@ export async function scoutSyncReplies(
 export async function scoutStatus(ownerId: string, slotCount = 15): Promise<ScoutStatus> {
   const sends = await readSends(ownerId);
   const campaignDoc = await readCampaign(ownerId);
-  const startOfToday = new Date();
-  startOfToday.setHours(0, 0, 0, 0);
+  const startOfToday = startOfTodayDate();
+  const today = dayKey();
+  const slotLimitDocs = await readSlotLimitDocs(ownerId);
+  const todayLimitBySlot: Record<string, number> = {};
+  for (let i = 1; i <= slotCount; i++) {
+    todayLimitBySlot[String(i)] = effectiveSlotLimit(slotLimitDocs.get(i) || null, today);
+  }
   const todayBySlot: Record<string, number> = {};
   const totalBySlot: Record<string, number> = {};
   let todayTotal = 0;
@@ -1052,6 +1209,7 @@ export async function scoutStatus(ownerId: string, slotCount = 15): Promise<Scou
       todayTotal,
       overallTotal,
       todayBySlot,
+      todayLimitBySlot,
       totalBySlot,
       log,
       newReplies: await countNewReplies(ownerId),
@@ -1096,6 +1254,7 @@ export async function scoutStatus(ownerId: string, slotCount = 15): Promise<Scou
     todayTotal,
     overallTotal,
     todayBySlot,
+    todayLimitBySlot,
     totalBySlot,
     log,
     newReplies,
@@ -1261,23 +1420,32 @@ export async function scoutSendEmail(input: {
   body: string;
   toName?: string;
   campaignId?: string;
-}): Promise<{ ok: boolean; error?: string; accountId?: string; limitReached?: boolean; resetsAt?: string }> {
+}): Promise<{
+  ok: boolean;
+  error?: string;
+  accountId?: string;
+  limitReached?: boolean;
+  gmailLimit?: boolean;
+  dailyLimit?: number;
+  resetsAt?: string;
+}> {
   if (!composioConfigured()) {
     return { ok: false, error: "Composio is not configured. Add COMPOSIO_API_KEY first." };
   }
-  const startOfToday = new Date();
-  startOfToday.setHours(0, 0, 0, 0);
+  const startOfToday = startOfTodayDate();
   const sends = await readSends(input.ownerId);
   const sentToday = sends.filter(
     (s) => s.status === "sent" && s.slot === input.slot && s.at.getTime() >= startOfToday.getTime(),
   ).length;
-  if (sentToday >= DAILY_SLOT_LIMIT) {
-    const resetsAt = new Date(startOfToday.getTime() + 24 * 60 * 60 * 1000);
+  const dailyLimit = await resolveSlotDailyLimit(input.ownerId, input.slot);
+  if (sentToday >= dailyLimit) {
+    const resetsAt = nextResetDate();
     return {
       ok: false,
       limitReached: true,
+      dailyLimit,
       resetsAt: resetsAt.toISOString(),
-      error: `Slot ${input.slot} reached its daily limit of ${DAILY_SLOT_LIMIT} emails. It resumes after ${resetsAt.toISOString()}.`,
+      error: `Slot ${input.slot} reached its daily limit of ${dailyLimit} emails. It resumes after ${resetsAt.toISOString()}.`,
     };
   }
   const to = input.to.trim().toLowerCase();
@@ -1316,8 +1484,24 @@ export async function scoutSendEmail(input: {
     campaignId: input.campaignId,
     at: new Date(),
   });
+  if (failed && isGmailLimitError(errText || "")) {
+    // Gmail itself stopped this slot before the 250 cap. Pause the slot and
+    // lock its daily limit to the sends it completed today. The limit rises
+    // by one each new day and falls back here if Gmail blocks again.
+    const newLimit = await recordGmailLimitHit(input.ownerId, input.slot, sentToday);
+    const resetsAt = nextResetDate();
+    return {
+      ok: false,
+      limitReached: true,
+      gmailLimit: true,
+      dailyLimit: newLimit,
+      resetsAt: resetsAt.toISOString(),
+      accountId: acc.id,
+      error: `Gmail's sending limit was reached on slot ${input.slot} after ${sentToday} sends today. The slot paused and its daily limit is now ${newLimit}. It resumes after ${resetsAt.toISOString()}.`,
+    };
+  }
   if (failed) return { ok: false, error: errText, accountId: acc.id };
-  return { ok: true, accountId: acc.id };
+  return { ok: true, accountId: acc.id, dailyLimit };
 }
 
 function parseScoutEmails(raw: string): string[] {

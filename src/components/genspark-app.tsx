@@ -3329,7 +3329,7 @@ function MegaScoutPage({ onBack, ownerId }: { onBack: () => void; ownerId?: stri
               </p>
               {campaign.waitingUntil ? (
                 <p className="mt-1 text-xs font-semibold text-amber-700">
-                  Daily 250 limit reached on all connected slots. It resumes automatically at {new Date(campaign.waitingUntil).toLocaleString()}.
+Daily sending limit reached on all connected slots. It resumes automatically at {new Date(campaign.waitingUntil).toLocaleString()}.
                 </p>
               ) : null}
               {campaign.completedAt ? (
@@ -3606,7 +3606,9 @@ function MegaScoutPage({ onBack, ownerId }: { onBack: () => void; ownerId?: stri
                   <div className="mt-3 flex items-center justify-center gap-3 text-xs text-slate-600">
                     <span className="inline-flex items-center gap-1">
                       <Mail className="size-3.5 text-[#2563eb]" /> Today:{" "}
-                      <strong className="text-slate-900">{status?.todayBySlot?.[String(n)] ?? 0}/250</strong>
+                      <strong className="text-slate-900">
+                        {status?.todayBySlot?.[String(n)] ?? 0}/{status?.todayLimitBySlot?.[String(n)] ?? 250}
+                      </strong>
                     </span>
                     <span className="h-3 w-px bg-slate-200" />
                     <span className="inline-flex items-center gap-1">
