@@ -1474,10 +1474,14 @@ export async function scoutDisconnectGmail(
   }
   const errors: string[] = [];
   for (const acc of targets) {
-    const res = await composio(`/connected_accounts/${encodeURIComponent(acc.id!)}?revoke_on_delete=true`, {
-      method: "DELETE",
-    });
-    if (res.ok) accountEmailCache.delete(acc.id!);
+    const id = encodeURIComponent(acc.id!);
+    let res = await composio(`/connected_accounts/${id}?revoke_on_delete=true`, { method: "DELETE" });
+    if (!res.ok && res.status !== 404) {
+      // A broken or expired Gmail token can fail the revoke step. Still remove
+      // the Composio account so the slot can be reconnected.
+      res = await composio(`/connected_accounts/${id}`, { method: "DELETE" });
+    }
+    if (res.ok || res.status === 404) accountEmailCache.delete(acc.id!);
     else errors.push(res.error || "Could not disconnect that Gmail account.");
   }
   if (errors.length) return { configured: true, error: errors[0] };
