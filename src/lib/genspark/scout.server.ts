@@ -286,17 +286,26 @@ function effectiveSlotLimit(doc: SlotLimitDoc | null, today: string): number {
   return stored < DAILY_SLOT_LIMIT ? clampSlotLimit(stored + 1) : DAILY_SLOT_LIMIT;
 }
 
+const slotLimitCache = new Map<string, { at: number; doc: SlotLimitDoc | null }>();
+
 async function readSlotLimitDoc(ownerId: string, slot: number): Promise<SlotLimitDoc | null> {
+  const key = slotLimitKey(ownerId, slot);
+  const cached = slotLimitCache.get(key);
+  if (cached && Date.now() - cached.at < 15_000) return cached.doc;
   const coll = await slotLimitsColl();
   if (coll) {
     try {
       const row = await coll.findOne({ ownerId, slot });
-      if (row) return normalizeSlotLimit(row);
+      const doc = row ? normalizeSlotLimit(row) : null;
+      slotLimitCache.set(key, { at: Date.now(), doc });
+      if (doc) return doc;
     } catch {
       /* fall through to memory */
     }
   }
-  return memorySlotLimits.get(slotLimitKey(ownerId, slot)) || null;
+  const doc = memorySlotLimits.get(key) || null;
+  slotLimitCache.set(key, { at: Date.now(), doc });
+  return doc;
 }
 
 async function readSlotLimitDocs(ownerId: string): Promise<Map<number, SlotLimitDoc>> {
@@ -322,6 +331,7 @@ async function readSlotLimitDocs(ownerId: string): Promise<Map<number, SlotLimit
 
 async function writeSlotLimitDoc(doc: SlotLimitDoc): Promise<void> {
   memorySlotLimits.set(slotLimitKey(doc.ownerId, doc.slot), doc);
+  slotLimitCache.set(slotLimitKey(doc.ownerId, doc.slot), { at: Date.now(), doc });
   const coll = await slotLimitsColl();
   if (coll) {
     try {
@@ -399,6 +409,7 @@ function asDate(value: unknown, fallback = new Date()): Date {
   return fallback;
 }
 
+const sentTodayCache = new Map<string, { at: number; count: number }>();
 const bounceCheckedAt = new Map<string, number>();
 const GMAIL_LIMIT_BOUNCE_QUERY = '"You have reached a limit for sending mail" newer_than:3d';
 const GMAIL_LIMIT_BOUNCE_TEXT = /reached a limit|cannot send more|limit for sending mail|sending limit/i;
@@ -483,6 +494,11 @@ async function checkSlotBounces(
           { $set: { status: "failed", error: errText, bouncedAt: new Date() } },
         );
         newBounces = upd.modifiedCount;
+        if (newBounces) {
+          for (const [k, v] of sentTodayCache) {
+            if (k.startsWith(`${ownerId}:${slot}:`)) v.at = 0;
+          }
+        }
       } catch {
         /* fall through to memory */
       }
@@ -1653,15 +1669,14 @@ export async function scoutSendEmail(input: {
   if (!composioConfigured()) {
     return { ok: false, error: "Composio is not configured. Add COMPOSIO_API_KEY first." };
   }
-  const dbgT0 = Date.now();
-  const startOfToday = startOfTodayDate();
-  const sends = await readSends(input.ownerId);
-  const dbgRead = Date.now();
-  const sentToday = sends.filter(
-    (s) => s.status === "sent" && s.slot === input.slot && s.at.getTime() >= startOfToday.getTime(),
-  ).length;
+  const todayKey = `${input.ownerId}:${input.slot}:${dayKey()}`;
+  let cachedToday = sentTodayCache.get(todayKey);
+  if (!cachedToday || Date.now() - cachedToday.at > 20_000) {
+    cachedToday = { at: Date.now(), count: await countSlotSentToday(input.ownerId, input.slot) };
+    sentTodayCache.set(todayKey, cachedToday);
+  }
+  const sentToday = cachedToday.count;
   const dailyLimit = await resolveSlotDailyLimit(input.ownerId, input.slot);
-  const dbgLimit = Date.now();
   if (sentToday >= dailyLimit) {
     const resetsAt = nextResetDate();
     return {
@@ -1684,15 +1699,12 @@ export async function scoutSendEmail(input: {
   if (!acc || !acc.id || !isActive(acc)) {
     return { ok: false, error: `Slot ${input.slot} has no connected Gmail account.` };
   }
-  const dbgList = Date.now();
   const fromEmail = (await fetchAccountEmail(acc.id)) || accountEmail(acc);
-  const dbgEmail = Date.now();
   const res = await executeTool(input.ownerId, acc.id, "GMAIL_SEND_EMAIL", {
     recipient_email: to,
     subject: finalSubject,
     body: finalBody,
   });
-  const dbgTool = Date.now();
   const failed = !res.ok;
   const errText = failed ? res.error || "Gmail send failed" : undefined;
   const threadId = failed
@@ -1710,23 +1722,8 @@ export async function scoutSendEmail(input: {
     campaignId: input.campaignId,
     at: new Date(),
   });
-  {
-    const t = Date.now();
-    const dbg = await collection<Record<string, unknown>>("scout_debug");
-    if (dbg) {
-      void dbg.insertOne({
-        at: new Date(),
-        slot: input.slot,
-        read: dbgRead - dbgT0,
-        limit: dbgLimit - dbgRead,
-        list: dbgList - dbgLimit,
-        email: dbgEmail - dbgList,
-        tool: dbgTool - dbgEmail,
-        rec: t - dbgTool,
-        total: t - dbgT0,
-        err: errText || null,
-      }).catch(() => {});
-    }
+  if (!failed) {
+    sentTodayCache.set(todayKey, { at: Date.now(), count: sentToday + 1 });
   }
   if (failed && isGmailLimitError(errText || "")) {
     // Gmail itself stopped this slot before the 250 cap. Pause the slot and
@@ -1986,24 +1983,6 @@ async function releaseCampaignLock(ownerId: string, token: string): Promise<void
   }
 }
 
-async function hasDeliveredSend(ownerId: string, campaignId: string, to: string): Promise<boolean> {
-  const coll = await sendsColl();
-  if (coll) {
-    try {
-      const row = await coll.findOne(
-        { ownerId, campaignId, to, status: "sent" },
-        { projection: { _id: 1 } },
-      );
-      return Boolean(row);
-    } catch {
-      /* fall through to memory */
-    }
-  }
-  return memorySends.some(
-    (s) => s.ownerId === ownerId && s.campaignId === campaignId && s.to === to && s.status === "sent",
-  );
-}
-
 function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -2093,11 +2072,9 @@ async function processScoutCampaign(doc: CampaignDoc): Promise<void> {
       }
       const to = queue.shift();
       if (!to) break;
-      // Never send the same recipient twice if a successful send exists.
-      if (await hasDeliveredSend(doc.ownerId, doc.campaignId, to)) {
-        delivered.add(to);
-        continue;
-      }
+      // Never send the same recipient twice: the queue excludes everyone
+      // who already has a successful send in this campaign.
+      if (delivered.has(to)) continue;
       const res = await scoutSendEmail({
         ownerId: doc.ownerId,
         slot,
