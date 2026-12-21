@@ -1339,17 +1339,31 @@ export async function scoutStatus(ownerId: string, slotCount = 15): Promise<Scou
   }
   const todayBySlot: Record<string, number> = {};
   const totalBySlot: Record<string, number> = {};
-  let todayTotal = 0;
-  let overallTotal = 0;
+  const todayRecipients = new Set<string>();
+  const overallRecipients = new Set<string>();
+  const seenToday = new Set<string>();
+  const seenOverall = new Set<string>();
+  if (campaignDoc) {
+    for (const r of campaignDoc.alreadySent || []) overallRecipients.add(r.toLowerCase());
+  }
   for (const s of sends) {
     if (s.status !== "sent") continue;
-    overallTotal += 1;
-    totalBySlot[String(s.slot)] = (totalBySlot[String(s.slot)] || 0) + 1;
-    if (s.at.getTime() >= startOfToday.getTime()) {
-      todayTotal += 1;
+    const to = s.to.toLowerCase();
+    if (campaignDoc && s.campaignId !== campaignDoc.campaignId) continue;
+    const overallKey = campaignDoc ? to : `${s.slot}:${to}`;
+    if (!seenOverall.has(overallKey)) {
+      seenOverall.add(overallKey);
+      if (!campaignDoc) totalBySlot[String(s.slot)] = (totalBySlot[String(s.slot)] || 0) + 1;
+    }
+    overallRecipients.add(overallKey);
+    if (s.at.getTime() >= startOfToday.getTime() && !seenToday.has(to)) {
+      seenToday.add(to);
+      todayRecipients.add(to);
       todayBySlot[String(s.slot)] = (todayBySlot[String(s.slot)] || 0) + 1;
     }
   }
+  const todayTotal = todayRecipients.size;
+  const overallTotal = overallRecipients.size;
   const log: ScoutLogRow[] = sends.slice(0, 40).map((s) => ({
     at: s.at.toISOString(),
     slot: s.slot,
@@ -1786,10 +1800,9 @@ function publicCampaign(doc: CampaignDoc | null, sends: SendDoc[]): ScoutCampaig
     if (n >= 3) retryBlocked.add(s.to);
   }
   const recipientSet = new Set(doc.recipients);
-  const baseline = (doc.alreadySent || []).filter((r) => recipientSet.has(r)).length;
-  const sent = cs.filter((s) => s.status === "sent").length + baseline;
-  const failed = cs.filter((s) => s.status === "failed").length;
-  const pendingCount = doc.recipients.filter((r) => !delivered.has(r) && !retryBlocked.has(r)).length;
+  const sent = doc.recipients.filter((r) => delivered.has(r)).length;
+  const failed = doc.recipients.filter((r) => !delivered.has(r) && retryBlocked.has(r)).length;
+  const pendingCount = doc.recipients.length - sent - failed;
   return {
     campaignId: doc.campaignId,
     rawText: doc.rawText,
