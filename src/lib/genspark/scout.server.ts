@@ -711,39 +711,59 @@ async function composio(
   if (!key) {
     return { ok: false, status: 0, json: {}, error: "Composio is not configured. Add COMPOSIO_API_KEY." };
   }
-  try {
-    const res = await fetch(`${COMPOSIO_BASE}${path}`, {
-      method: init.method || "GET",
-      headers: {
-        "x-api-key": key,
-        "content-type": "application/json",
-        accept: "application/json",
-      },
-      body: init.body === undefined ? undefined : JSON.stringify(init.body),
-      signal: AbortSignal.timeout(20_000),
-    });
-    const text = await res.text();
-    let json: Record<string, unknown> = {};
-    if (text) {
-      try {
-        json = JSON.parse(text) as Record<string, unknown>;
-      } catch {
-        json = {};
+  const method = init.method || "GET";
+  const attempts = method === "GET" ? 2 : 1;
+  let last: { ok: boolean; status: number; json: Record<string, unknown>; error?: string } = {
+    ok: false,
+    status: 0,
+    json: {},
+    error: "Composio request failed",
+  };
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    try {
+      const res = await fetch(`${COMPOSIO_BASE}${path}`, {
+        method,
+        headers: {
+          "x-api-key": key,
+          "content-type": "application/json",
+          accept: "application/json",
+        },
+        body: init.body === undefined ? undefined : JSON.stringify(init.body),
+        signal: AbortSignal.timeout(20_000),
+      });
+      const text = await res.text();
+      let json: Record<string, unknown> = {};
+      if (text) {
+        try {
+          json = JSON.parse(text) as Record<string, unknown>;
+        } catch {
+          json = {};
+        }
+      }
+      if (!res.ok) {
+        const msg = errorText(json) || `Composio HTTP ${res.status}`;
+        last = { ok: false, status: res.status, json, error: msg };
+        if (attempt + 1 < attempts && res.status >= 500) {
+          await new Promise((r) => setTimeout(r, 400));
+          continue;
+        }
+        return last;
+      }
+      return { ok: true, status: res.status, json };
+    } catch (err) {
+      last = {
+        ok: false,
+        status: 0,
+        json: {},
+        error: err instanceof Error ? err.message : "Composio request failed",
+      };
+      if (attempt + 1 < attempts) {
+        await new Promise((r) => setTimeout(r, 400));
+        continue;
       }
     }
-    if (!res.ok) {
-      const msg = errorText(json) || `Composio HTTP ${res.status}`;
-      return { ok: false, status: res.status, json, error: msg };
-    }
-    return { ok: true, status: res.status, json };
-  } catch (err) {
-    return {
-      ok: false,
-      status: 0,
-      json: {},
-      error: err instanceof Error ? err.message : "Composio request failed",
-    };
   }
+  return last;
 }
 
 async function ensureAuthConfig(
@@ -802,10 +822,15 @@ function accountList(json: Record<string, unknown>): ConnectedAccount[] {
   return raw.filter((x): x is ConnectedAccount => Boolean(x) && typeof x === "object");
 }
 
+const accountsCache = new Map<string, { at: number; res: { ok: boolean; accounts: ConnectedAccount[]; error?: string } }>();
+
 async function listAccounts(
   ownerId: string,
   toolkitSlug: string,
 ): Promise<{ ok: boolean; accounts: ConnectedAccount[]; error?: string }> {
+  const cacheKey = `${ownerId}:${toolkitSlug}`;
+  const cached = accountsCache.get(cacheKey);
+  if (cached && Date.now() - cached.at < 4_000) return cached.res;
   const userId = userFor(ownerId);
   const qs = new URLSearchParams();
   qs.set("toolkit_slugs", toolkitSlug);
@@ -813,7 +838,9 @@ async function listAccounts(
   qs.set("limit", "50");
   const res = await composio(`/connected_accounts?${qs.toString()}`);
   if (!res.ok) return { ok: false, accounts: [], error: res.error };
-  return { ok: true, accounts: accountList(res.json) };
+  const out = { ok: true, accounts: accountList(res.json) };
+  accountsCache.set(cacheKey, { at: Date.now(), res: out });
+  return out;
 }
 
 function accountEmail(acc: ConnectedAccount): string {
@@ -2069,6 +2096,13 @@ async function processScoutCampaign(doc: CampaignDoc): Promise<void> {
         const until = Date.now() + 30 * 60_000;
         doc.slotState[key] = { nextAt: until, waitingUntil: until, lastTo: to };
         doc.lastError = `Slot ${slot}: Gmail login is invalid. Disconnect and reconnect this slot.`;
+        continue;
+      }
+      if (!res.ok && /fetch failed|ECONNRESET|ETIMEDOUT|socket|network/i.test(res.error || "")) {
+        // Temporary network error: put the recipient back and retry soon.
+        queue.unshift(to);
+        doc.slotState[key] = { nextAt: Date.now() + 1000, lastTo: doc.slotState[key]?.lastTo };
+        doc.lastError = res.error || "Send failed";
         continue;
       }
       if (res.ok) delivered.add(to);
