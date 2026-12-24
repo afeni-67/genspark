@@ -24,6 +24,7 @@ const DAILY_SLOT_LIMIT_MIN = 1;
 const AUTO_SYNC_MS = 60_000;
 const REPLY_SYNC_DAYS = 60;
 const OUTREACH_LISTS_TTL_MS = 5 * 60_000;
+const DATE_LISTS_TTL_MS = 2 * 60_000;
 const DEFAULT_ALERT_EMAIL = "abiodunafeni149@gmail.com";
 
 function alertEmail(): string {
@@ -109,6 +110,29 @@ export type ScoutOutreachLists = {
   repliedCount: number;
   sentCount: number;
   updatedAt: string;
+};
+
+export type ScoutDateMessage = {
+  id: string;
+  direction: "sent" | "received";
+  email: string;
+  name: string;
+  subject: string;
+  at: string;
+  slot: number;
+  accountEmail: string;
+};
+
+export type ScoutDateLists = {
+  from: string;
+  to: string;
+  accountCount: number;
+  messages: ScoutDateMessage[];
+  received: string[];
+  sent: string[];
+  all: string[];
+  updatedAt: string;
+  error?: string;
 };
 
 type SendDoc = {
@@ -1079,6 +1103,65 @@ function parseAddress(raw: unknown): { email: string; name: string } {
   return { email: "", name: "" };
 }
 
+function parseAddressList(raw: unknown): { email: string; name: string }[] {
+  if (raw == null) return [];
+  if (Array.isArray(raw)) return raw.flatMap((v) => parseAddressList(v));
+  if (typeof raw === "object") {
+    const one = parseAddress(raw);
+    return one.email ? [one] : [];
+  }
+  const text = String(raw).trim();
+  if (!text) return [];
+  const parts: string[] = [];
+  let cur = "";
+  let quoted = false;
+  for (const ch of text) {
+    if (ch === '"') quoted = !quoted;
+    if (!quoted && (ch === "," || ch === ";")) {
+      parts.push(cur);
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  parts.push(cur);
+  const out: { email: string; name: string }[] = [];
+  const seen = new Set<string>();
+  for (const part of parts) {
+    const p = parseAddress(part);
+    if (!p.email || seen.has(p.email)) continue;
+    seen.add(p.email);
+    out.push(p);
+  }
+  return out;
+}
+
+function headerValue(msg: Record<string, unknown>, name: string): unknown {
+  const wanted = name.toLowerCase();
+  const scan = (headers: unknown): unknown => {
+    if (Array.isArray(headers)) {
+      for (const raw of headers) {
+        if (!raw || typeof raw !== "object") continue;
+        const h = raw as Record<string, unknown>;
+        if (String(h.name ?? h.key ?? "").trim().toLowerCase() === wanted) return h.value;
+      }
+    } else if (headers && typeof headers === "object") {
+      for (const [k, v] of Object.entries(headers as Record<string, unknown>)) {
+        if (k.trim().toLowerCase() === wanted) return v;
+      }
+    }
+    return undefined;
+  };
+  const direct = scan(msg.headers);
+  if (direct !== undefined && direct !== "") return direct;
+  const payload = msg.payload;
+  if (payload && typeof payload === "object") {
+    const nested = scan((payload as Record<string, unknown>).headers);
+    if (nested !== undefined && nested !== "") return nested;
+  }
+  return undefined;
+}
+
 function asMessages(payload: unknown, depth = 0): Record<string, unknown>[] {
   if (payload == null || depth > 5) return [];
   if (typeof payload === "string") {
@@ -1200,6 +1283,7 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promis
 
 const autoSyncAt = new Map<string, number>();
 const outreachListsCache = new Map<string, { at: number; lists: ScoutOutreachLists }>();
+const dateListsCache = new Map<string, { at: number; lists: ScoutDateLists }>();
 const activeSyncs = new Map<string, Promise<{ ok: boolean; added: number; error?: string }>>();
 const syncErrors = new Map<string, string>();
 
@@ -1456,6 +1540,204 @@ export async function scoutOutreachLists(ownerId: string, force = false): Promis
     updatedAt: new Date().toISOString(),
   };
   outreachListsCache.set(ownerId, { at: Date.now(), lists });
+  return lists;
+}
+
+function gmailDateParam(ms: number): string {
+  const d = new Date(ms);
+  return `${d.getUTCFullYear()}/${String(d.getUTCMonth() + 1).padStart(2, "0")}/${String(d.getUTCDate()).padStart(2, "0")}`;
+}
+
+/**
+ * Copy-ready email lists for an arbitrary date range across all connected
+ * Gmail accounts in Mega Scout. It does not use a campaign: it reads Gmail
+ * sent mail and received mail in the time frame, takes the other party's
+ * email address, and sorts every message by date (newest first).
+ * The "received" list holds senders of incoming messages; the "sent" list
+ * holds recipients of outgoing messages. "all" merges both by recent date.
+ * Cached for 2 minutes; pass force=true to update now.
+ */
+export async function scoutDateLists(
+  ownerId: string,
+  from: string,
+  to: string,
+  force = false,
+): Promise<ScoutDateLists> {
+  const cacheKey = `${ownerId}:${from}:${to}`;
+  const cached = dateListsCache.get(cacheKey);
+  if (!force && cached && Date.now() - cached.at < DATE_LISTS_TTL_MS) return cached.lists;
+  const base: ScoutDateLists = {
+    from,
+    to,
+    accountCount: 0,
+    messages: [],
+    received: [],
+    sent: [],
+    all: [],
+    updatedAt: new Date().toISOString(),
+  };
+  const fromMs = Date.parse(`${from}T00:00:00Z`);
+  const toStartMs = Date.parse(`${to}T00:00:00Z`);
+  if (!Number.isFinite(fromMs) || !Number.isFinite(toStartMs)) {
+    return { ...base, error: "Use valid dates in YYYY-MM-DD format." };
+  }
+  if (fromMs > toStartMs) {
+    return { ...base, error: "The start date must be on or before the end date." };
+  }
+  if (toStartMs - fromMs > 366 * 24 * 60 * 60 * 1000) {
+    return { ...base, error: "Choose a time frame of one year or less." };
+  }
+  const toEndMs = toStartMs + 24 * 60 * 60 * 1000;
+  if (!composioConfigured()) {
+    return { ...base, error: "Composio is not configured. Add COMPOSIO_API_KEY." };
+  }
+  const listed = await listAccounts(ownerId, "gmail");
+  if (!listed.ok) {
+    return { ...base, error: listed.error || "Could not list Gmail accounts." };
+  }
+  const byAlias = bestAccountsByAlias(listed.accounts);
+  const accounts: { slot: number; accountId: string; email: string }[] = [];
+  const seenEmails = new Set<string>();
+  for (let i = 1; i <= 15; i++) {
+    const acc = byAlias.get(`slot-${i}`);
+    if (!acc?.id || !isActive(acc)) continue;
+    const email = (((await fetchAccountEmail(acc.id)) || accountEmail(acc)) || "").trim().toLowerCase();
+    if (email && seenEmails.has(email)) continue;
+    if (email) seenEmails.add(email);
+    accounts.push({ slot: i, accountId: acc.id, email });
+  }
+  if (!accounts.length) {
+    return { ...base, error: "No connected Gmail account. Connect a slot in Mega Scout first." };
+  }
+  // Pad the Gmail date query by one day on each side and filter exact
+  // timestamps below, so time-zone offsets do not drop messages.
+  const qAfter = gmailDateParam(fromMs - 24 * 60 * 60 * 1000);
+  const qBefore = gmailDateParam(toEndMs + 24 * 60 * 60 * 1000);
+  const tasks: { acc: { slot: number; accountId: string; email: string }; direction: "sent" | "received" }[] = [];
+  for (const acc of accounts) {
+    tasks.push({ acc, direction: "sent" });
+    tasks.push({ acc, direction: "received" });
+  }
+  const errors: string[] = [];
+  const messages: ScoutDateMessage[] = [];
+  const seenKeys = new Set<string>();
+  await mapLimit(tasks, 4, async (task) => {
+    const query =
+      task.direction === "sent"
+        ? `in:sent after:${qAfter} before:${qBefore}`
+        : `-in:sent -in:drafts -in:spam -in:trash -in:chats after:${qAfter} before:${qBefore}`;
+    const res = await executeTool(ownerId, task.acc.accountId, "GMAIL_FETCH_EMAILS", {
+      query,
+      max_results: 100,
+      include_payload: false,
+      verbose: false,
+    });
+    if (!res.ok) {
+      errors.push(`Slot ${task.acc.slot}: ${res.error || "Gmail read failed"}`);
+      return;
+    }
+    const own = task.acc.email;
+    for (const msg of asMessages(res.data)) {
+      const ts = asDate(
+        pickField(msg, [
+          "messageTimestamp",
+          "message_timestamp",
+          "internalDate",
+          "internal_date",
+          "timestamp",
+          "date",
+          "receivedAt",
+          "received_at",
+        ]),
+      );
+      const atMs = ts.getTime();
+      if (atMs < fromMs || atMs >= toEndMs) continue;
+      const subject = String(pickField(msg, ["subject", "subject_line"]) ?? "").trim();
+      const threadId = String(
+        pickField(msg, ["threadId", "thread_id", "threadId_ref", "messageThreadId"]) ?? "",
+      ).trim();
+      const rawId = String(
+        pickField(msg, ["messageId", "message_id", "id", "gmail_message_id"]) ?? "",
+      ).trim();
+      const messageId =
+        rawId ||
+        createHash("sha1")
+          .update(`${threadId}|${atMs}|${subject}|${task.direction}`)
+          .digest("hex");
+      const add = (email: string, name: string) => {
+        const e = email.trim().toLowerCase();
+        if (!e || (own && e === own)) return;
+        const key = `${task.direction}:${messageId}:${e}`;
+        if (seenKeys.has(key)) return;
+        seenKeys.add(key);
+        messages.push({
+          id: key,
+          direction: task.direction,
+          email: e,
+          name: name || "",
+          subject,
+          at: ts.toISOString(),
+          slot: task.acc.slot,
+          accountEmail: task.acc.email,
+        });
+      };
+      if (task.direction === "sent") {
+        const rawTo =
+          pickField(msg, [
+            "to",
+            "recipient",
+            "recipients",
+            "to_addresses",
+            "to_emails",
+            "recipient_email",
+            "recipient_emails",
+          ]) ?? headerValue(msg, "to");
+        for (const p of parseAddressList(rawTo)) add(p.email, p.name);
+      } else {
+        const rawFrom =
+          pickField(msg, ["sender", "from", "from_email", "sender_email", "fromAddress"]) ??
+          headerValue(msg, "from");
+        const sender = parseAddress(rawFrom);
+        if (!sender.email) continue;
+        if (own && sender.email === own) continue;
+        if (isAutomatedReply(sender.email, subject)) continue;
+        add(sender.email, sender.name);
+      }
+    }
+  });
+  messages.sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
+  const sentSeen = new Set<string>();
+  const receivedSeen = new Set<string>();
+  const allSeen = new Set<string>();
+  const sent: string[] = [];
+  const received: string[] = [];
+  const all: string[] = [];
+  for (const m of messages) {
+    if (m.direction === "sent" && !sentSeen.has(m.email)) {
+      sentSeen.add(m.email);
+      sent.push(m.email);
+    }
+    if (m.direction === "received" && !receivedSeen.has(m.email)) {
+      receivedSeen.add(m.email);
+      received.push(m.email);
+    }
+    if (!allSeen.has(m.email)) {
+      allSeen.add(m.email);
+      all.push(m.email);
+    }
+  }
+  const lists: ScoutDateLists = {
+    from,
+    to,
+    accountCount: accounts.length,
+    messages,
+    received,
+    sent,
+    all,
+    updatedAt: new Date().toISOString(),
+    error: errors.length ? errors.join(" · ") : undefined,
+  };
+  dateListsCache.set(cacheKey, { at: Date.now(), lists });
   return lists;
 }
 

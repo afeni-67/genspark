@@ -28,6 +28,7 @@ import { fetchGeminiModels, generateGeminiReply } from "./gemini-api.server";
 import {
   runScoutCampaigns,
   scoutConnectGmail,
+  scoutDateLists,
   scoutDisconnectGmail,
   scoutMarkRepliesSeen,
   scoutOutreachLists,
@@ -334,6 +335,19 @@ export const getScoutOutreachLists = createServerFn({ method: "POST" })
     z.object({ ownerId: z.string().max(64).optional(), force: z.boolean().optional() }).parse(input ?? {}),
   )
   .handler(async ({ data }) => scoutOutreachLists(data.ownerId || "public", Boolean(data.force)));
+
+const scoutDateSchema = z.object({
+  ownerId: z.string().max(64).optional(),
+  from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  force: z.boolean().optional(),
+});
+
+export const getScoutDateLists = createServerFn({ method: "POST" })
+  .validator((input: unknown) => scoutDateSchema.parse(input ?? {}))
+  .handler(async ({ data }) =>
+    scoutDateLists(data.ownerId || "public", data.from, data.to, Boolean(data.force)),
+  );
 
 export const markScoutRepliesSeen = createServerFn({ method: "POST" })
   .validator((input: unknown) =>

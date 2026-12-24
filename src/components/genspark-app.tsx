@@ -60,6 +60,7 @@ import {
   toggleWorkspaceGeminiKey,
   connectScoutGmail,
   disconnectScoutGmail,
+  getScoutDateLists,
   getScoutOutreachLists,
   getScoutStatus,
   markScoutRepliesSeen,
@@ -80,7 +81,7 @@ import {
 
 type Phase = "idle" | "need-source" | "need-mode";
 type ChatMsg = { role: "user" | "assistant"; text: string };
-type View = "home" | "chat" | "library" | "settings" | "journal" | "shopify" | "aistudio" | "scout";
+type View = "home" | "chat" | "library" | "settings" | "journal" | "shopify" | "aistudio" | "scout" | "scoutdates";
 
 const VIEW_PATHS: Record<View, string> = {
   home: "/",
@@ -91,6 +92,7 @@ const VIEW_PATHS: Record<View, string> = {
   shopify: "/shopify",
   aistudio: "/aistudio",
   scout: "/scout",
+  scoutdates: "/scout-dates",
 };
 
 const SALE_END = Date.parse("2026-12-02T23:59:59Z");
@@ -572,7 +574,15 @@ export function GensparkApp({ initialView = "home", initialJobId }: { initialVie
         ) : null}
 
         {view === "scout" ? (
-          <MegaScoutPage onBack={() => setView("home")} ownerId={authUser?.id} />
+          <MegaScoutPage
+            onBack={() => setView("home")}
+            onOpenDateLists={() => setView("scoutdates")}
+            ownerId={authUser?.id}
+          />
+        ) : null}
+
+        {view === "scoutdates" ? (
+          <ScoutDateListsPage onBack={() => setView("scout")} ownerId={authUser?.id} />
         ) : null}
 
         {view === "settings" ? (
@@ -2991,6 +3001,7 @@ const SCOUT_COLORS = [
 
 type ScoutData = Awaited<ReturnType<typeof getScoutStatus>>;
 type ScoutListsData = Awaited<ReturnType<typeof getScoutOutreachLists>>;
+type ScoutDateData = Awaited<ReturnType<typeof getScoutDateLists>>;
 
 function parseScoutEmails(raw: string): string[] {
   const found = raw.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g) || [];
@@ -3005,7 +3016,291 @@ function parseScoutEmails(raw: string): string[] {
   return out;
 }
 
-function MegaScoutPage({ onBack, ownerId }: { onBack: () => void; ownerId?: string }) {
+function dateInputValue(d: Date): string {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+function ScoutDateListsPage({ onBack, ownerId }: { onBack: () => void; ownerId?: string }) {
+  const [to, setTo] = useState(() => dateInputValue(new Date()));
+  const [from, setFrom] = useState(() => {
+    const d = new Date();
+    d.setDate(d.getDate() - 6);
+    return dateInputValue(d);
+  });
+  const [data, setData] = useState<ScoutDateData | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [updating, setUpdating] = useState(false);
+  const [error, setError] = useState("");
+  const [copiedKey, setCopiedKey] = useState("");
+
+  async function load(force = false) {
+    if (!from || !to) return;
+    setError("");
+    if (force) setUpdating(true);
+    else setLoading(true);
+    try {
+      const res = await getScoutDateLists({ data: { ownerId, from, to, force } });
+      setData(res);
+      if (res.error) setError(res.error);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not read messages for these dates.");
+    } finally {
+      setLoading(false);
+      setUpdating(false);
+    }
+  }
+
+  useEffect(() => {
+    void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ownerId, from, to]);
+
+  useEffect(() => {
+    const id = window.setInterval(() => void load(false), 60_000);
+    return () => window.clearInterval(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ownerId, from, to]);
+
+  function setPreset(days: number) {
+    const end = new Date();
+    const start = new Date();
+    start.setDate(end.getDate() - (days - 1));
+    setFrom(dateInputValue(start));
+    setTo(dateInputValue(end));
+  }
+
+  async function copyText(key: string, text: string) {
+    if (!text) return;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const el = document.createElement("textarea");
+        el.value = text;
+        el.style.position = "fixed";
+        el.style.opacity = "0";
+        document.body.appendChild(el);
+        el.select();
+        document.execCommand("copy");
+        document.body.removeChild(el);
+      }
+      setCopiedKey(key);
+      window.setTimeout(() => setCopiedKey((k) => (k === key ? "" : k)), 1600);
+    } catch {
+      setError("Could not copy. Select the text and copy it manually.");
+    }
+  }
+
+  const busy = loading || updating;
+  const listCards: { key: "all" | "received" | "sent"; title: string; note: string; tone: string; head: string }[] = [
+    {
+      key: "all",
+      title: "All emails",
+      note: "Replies and sent recipients together, newest first",
+      tone: "border-slate-200",
+      head: "bg-slate-50 text-slate-800",
+    },
+    {
+      key: "received",
+      title: "Replies / received",
+      note: "People who sent a message in this time frame",
+      tone: "border-green-200",
+      head: "bg-green-50 text-green-900",
+    },
+    {
+      key: "sent",
+      title: "Sent recipients",
+      note: "People you sent a message to in this time frame",
+      tone: "border-blue-200",
+      head: "bg-blue-50 text-blue-900",
+    },
+  ];
+
+  return (
+    <div className="flex h-full min-h-0 flex-col overflow-hidden bg-[#f5f7fb] text-slate-900">
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        <div className="mx-auto w-full max-w-[1440px] px-4 pb-6 pt-4 sm:px-6">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={onBack}
+                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50"
+              >
+                ← Mega Scout
+              </button>
+              <span className="grid size-12 place-items-center rounded-2xl bg-white text-[#2563eb] shadow-sm ring-1 ring-slate-200">
+                <Clock3 className="size-7" />
+              </span>
+              <div>
+                <h1 className="text-2xl font-extrabold leading-tight tracking-tight">Mail by Date</h1>
+                <p className="text-sm font-medium text-[#2563eb]">Global copy-ready email lists from your connected Gmail accounts.</p>
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void load(true)}
+              className="inline-flex h-12 items-center gap-2 rounded-xl bg-[#1d63f2] px-5 text-sm font-bold text-white shadow-md hover:bg-[#1552d4] disabled:opacity-60"
+            >
+              <RefreshCw className={`size-4 ${busy ? "animate-spin" : ""}`} /> Quick update
+            </button>
+          </div>
+
+          {error ? (
+            <div className="mt-4 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900">{error}</div>
+          ) : null}
+
+          <div className="mt-4 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+            <div className="flex flex-wrap items-end gap-3">
+              <label className="text-xs font-bold text-slate-700">
+                From
+                <input
+                  type="date"
+                  value={from}
+                  max={to}
+                  onChange={(e) => setFrom(e.target.value)}
+                  className="mt-1 block h-11 rounded-xl border border-slate-300 px-3 text-sm font-medium outline-none focus:border-[#2563eb]"
+                />
+              </label>
+              <label className="text-xs font-bold text-slate-700">
+                To
+                <input
+                  type="date"
+                  value={to}
+                  min={from}
+                  onChange={(e) => setTo(e.target.value)}
+                  className="mt-1 block h-11 rounded-xl border border-slate-300 px-3 text-sm font-medium outline-none focus:border-[#2563eb]"
+                />
+              </label>
+              <div className="flex flex-wrap items-center gap-2">
+                {[
+                  { label: "Today", days: 1 },
+                  { label: "Last 7 days", days: 7 },
+                  { label: "Last 30 days", days: 30 },
+                ].map((p) => (
+                  <button
+                    key={p.label}
+                    type="button"
+                    onClick={() => setPreset(p.days)}
+                    className="h-11 rounded-xl border border-slate-200 bg-white px-4 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                  >
+                    {p.label}
+                  </button>
+                ))}
+              </div>
+              <div className="ml-auto text-right text-[11px] text-slate-500">
+                <p className="font-semibold text-slate-700">
+                  {data ? `${data.accountCount} connected Gmail ${data.accountCount === 1 ? "account" : "accounts"}` : "Connecting…"}
+                </p>
+                {data?.updatedAt ? <p>Updated {new Date(data.updatedAt).toLocaleString()}</p> : null}
+              </div>
+            </div>
+            <p className="mt-2 text-[11px] text-slate-500">
+              This reads sent and received mail in the time frame from every Gmail account connected in Mega Scout. It is not tied to a campaign. Lists update every minute, or press Quick update.
+            </p>
+          </div>
+
+          <div className="mt-4 grid grid-cols-1 gap-3 lg:grid-cols-3">
+            {listCards.map((card) => {
+              const emails = data?.[card.key] ?? [];
+              return (
+                <div key={card.key} className={`rounded-xl border bg-white ${card.tone}`}>
+                  <div className={`flex flex-wrap items-center justify-between gap-2 rounded-t-xl px-3 py-2 ${card.head}`}>
+                    <div>
+                      <p className="text-sm font-bold">{card.title}</p>
+                      <p className="text-[11px] opacity-80">{emails.length} emails · {card.note}</p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={!emails.length}
+                      onClick={() => void copyText(card.key, emails.join("\n"))}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                    >
+                      <Copy className="size-3.5" /> {copiedKey === card.key ? "Copied" : "Copy list"}
+                    </button>
+                  </div>
+                  <textarea
+                    readOnly
+                    value={emails.join("\n")}
+                    rows={8}
+                    placeholder={loading ? "Reading Gmail…" : "No emails in this time frame."}
+                    className="h-56 w-full resize-y rounded-b-xl bg-white px-3 py-2 font-mono text-xs text-slate-700 outline-none"
+                  />
+                </div>
+              );
+            })}
+          </div>
+
+          <div className="mt-4 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Mail className="size-5 text-[#2563eb]" />
+                <h2 className="text-sm font-bold">Messages, newest first</h2>
+                <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-600">
+                  {data?.messages.length ?? 0} messages from all accounts
+                </span>
+              </div>
+              <span className="text-[11px] text-slate-500">
+                {data ? `${data.received.length} replies · ${data.sent.length} sent recipients` : ""}
+              </span>
+            </div>
+            {data?.messages?.length ? (
+              <ul className="mt-3 max-h-[520px] divide-y divide-slate-100 overflow-y-auto">
+                {data.messages.slice(0, 300).map((msg) => (
+                  <li key={msg.id} className="flex flex-wrap items-start justify-between gap-2 px-1 py-2.5">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span
+                          className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-bold ${
+                            msg.direction === "sent" ? "bg-blue-50 text-blue-700" : "bg-green-50 text-green-700"
+                          }`}
+                        >
+                          {msg.direction === "sent" ? <Send className="size-3" /> : <BadgeCheck className="size-3" />}
+                          {msg.direction === "sent" ? "Sent to" : "Received from"}
+                        </span>
+                        <span className="font-mono text-xs font-semibold text-slate-800">{msg.email}</span>
+                        {msg.name ? <span className="text-xs text-slate-500">{msg.name}</span> : null}
+                      </div>
+                      <p className="mt-1 truncate text-xs font-medium text-slate-700">{msg.subject || "(no subject)"}</p>
+                      <p className="mt-0.5 text-[11px] text-slate-400">
+                        {new Date(msg.at).toLocaleString()} · {msg.accountEmail || `Slot ${msg.slot}`}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void copyText(msg.id, msg.email)}
+                      className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-slate-200 px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                    >
+                      <Copy className="size-3.5" /> {copiedKey === msg.id ? "Copied" : "Copy"}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="mt-3 text-xs text-slate-500">
+                {loading ? "Reading Gmail accounts…" : "No messages found in this time frame."}
+              </p>
+            )}
+            {data && data.messages.length > 300 ? (
+              <p className="mt-2 text-[11px] text-slate-500">Showing the newest 300 messages. Every email is still in the lists above.</p>
+            ) : null}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function MegaScoutPage({
+  onBack,
+  onOpenDateLists,
+  ownerId,
+}: {
+  onBack: () => void;
+  onOpenDateLists: () => void;
+  ownerId?: string;
+}) {
   const [status, setStatus] = useState<ScoutData | null>(null);
   const [rawText, setRawText] = useState("");
   const [speed, setSpeed] = useState(1);
@@ -3416,7 +3711,7 @@ Daily sending limit reached on all connected slots. It resumes automatically at 
 
           {/* Toolbar */}
           <div className="mt-5 grid grid-cols-1 gap-3 lg:grid-cols-[auto_auto_minmax(260px,1fr)_auto_auto]">
-            <div className="flex items-center gap-3">
+            <div className="flex flex-wrap items-center gap-3">
               <button
                 type="button"
                 onClick={() => setLogOpen((v) => !v)}
@@ -3452,6 +3747,15 @@ Daily sending limit reached on all connected slots. It resumes automatically at 
               >
                 <Copy className="size-5 text-[#2563eb]" />
                 Lists
+              </button>
+              <button
+                type="button"
+                onClick={onOpenDateLists}
+                title="Copy-ready email lists by date from your connected Gmail accounts"
+                className="inline-flex h-14 items-center gap-2 rounded-xl border border-slate-200 bg-white px-5 text-sm font-semibold shadow-sm hover:bg-slate-50"
+              >
+                <Clock3 className="size-5 text-[#2563eb]" />
+                Date lists
               </button>
               <button
                 type="button"

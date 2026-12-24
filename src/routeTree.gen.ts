@@ -15,6 +15,7 @@ import { Route as ChatRouteImport } from './routes/chat'
 import { Route as ExtractRouteImport } from './routes/extract'
 import { Route as LibraryRouteImport } from './routes/library'
 import { Route as ScoutRouteImport } from './routes/scout'
+import { Route as ScoutDatesRouteImport } from './routes/scout-dates'
 import { Route as SettingsRouteImport } from './routes/settings'
 import { Route as ShopifyRouteImport } from './routes/shopify'
 import { Route as ExtractJobIdRouteImport } from './routes/extract.$jobId'
@@ -49,6 +50,11 @@ const ScoutRoute = ScoutRouteImport.update({
   path: '/scout',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ScoutDatesRoute = ScoutDatesRouteImport.update({
+  id: '/scout-dates',
+  path: '/scout-dates',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const SettingsRoute = SettingsRouteImport.update({
   id: '/settings',
   path: '/settings',
@@ -72,6 +78,7 @@ export interface FileRoutesByFullPath {
   '/extract': typeof ExtractRouteWithChildren
   '/library': typeof LibraryRoute
   '/scout': typeof ScoutRoute
+  '/scout-dates': typeof ScoutDatesRoute
   '/settings': typeof SettingsRoute
   '/shopify': typeof ShopifyRoute
   '/extract/$jobId': typeof ExtractJobIdRoute
@@ -83,6 +90,7 @@ export interface FileRoutesByTo {
   '/extract': typeof ExtractRouteWithChildren
   '/library': typeof LibraryRoute
   '/scout': typeof ScoutRoute
+  '/scout-dates': typeof ScoutDatesRoute
   '/settings': typeof SettingsRoute
   '/shopify': typeof ShopifyRoute
   '/extract/$jobId': typeof ExtractJobIdRoute
@@ -95,6 +103,7 @@ export interface FileRoutesById {
   '/extract': typeof ExtractRouteWithChildren
   '/library': typeof LibraryRoute
   '/scout': typeof ScoutRoute
+  '/scout-dates': typeof ScoutDatesRoute
   '/settings': typeof SettingsRoute
   '/shopify': typeof ShopifyRoute
   '/extract/$jobId': typeof ExtractJobIdRoute
@@ -108,6 +117,7 @@ export interface FileRouteTypes {
     | '/extract'
     | '/library'
     | '/scout'
+    | '/scout-dates'
     | '/settings'
     | '/shopify'
     | '/extract/$jobId'
@@ -119,6 +129,7 @@ export interface FileRouteTypes {
     | '/extract'
     | '/library'
     | '/scout'
+    | '/scout-dates'
     | '/settings'
     | '/shopify'
     | '/extract/$jobId'
@@ -130,6 +141,7 @@ export interface FileRouteTypes {
     | '/extract'
     | '/library'
     | '/scout'
+    | '/scout-dates'
     | '/settings'
     | '/shopify'
     | '/extract/$jobId'
@@ -142,6 +154,7 @@ export interface RootRouteChildren {
   ExtractRoute: typeof ExtractRouteWithChildren
   LibraryRoute: typeof LibraryRoute
   ScoutRoute: typeof ScoutRoute
+  ScoutDatesRoute: typeof ScoutDatesRoute
   SettingsRoute: typeof SettingsRoute
   ShopifyRoute: typeof ShopifyRoute
 }
@@ -190,6 +203,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ScoutRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/scout-dates': {
+      id: '/scout-dates'
+      path: '/scout-dates'
+      fullPath: '/scout-dates'
+      preLoaderRoute: typeof ScoutDatesRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/settings': {
       id: '/settings'
       path: '/settings'
@@ -232,6 +252,7 @@ const rootRouteChildren: RootRouteChildren = {
   ExtractRoute: ExtractRouteWithChildren,
   LibraryRoute: LibraryRoute,
   ScoutRoute: ScoutRoute,
+  ScoutDatesRoute: ScoutDatesRoute,
   SettingsRoute: SettingsRoute,
   ShopifyRoute: ShopifyRoute,
 }
