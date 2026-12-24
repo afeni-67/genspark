@@ -14,6 +14,7 @@
  *
  * Alerts: when new replies arrive, Mega Scout emails one summary to the alert
  * address (default abiodunafeni149@gmail.com) from a connected Gmail slot.
+ * This is private: it runs only for the afeni1@gmail.com owner.
  */
 import { createHash } from "node:crypto";
 import { MongoClient } from "mongodb";
@@ -26,6 +27,12 @@ const REPLY_SYNC_DAYS = 60;
 const OUTREACH_LISTS_TTL_MS = 5 * 60_000;
 const DATE_LISTS_TTL_MS = 2 * 60_000;
 const DEFAULT_ALERT_EMAIL = "abiodunafeni149@gmail.com";
+
+const ALERT_OWNER_ID = createHash("sha256").update("afeni1@gmail.com").digest("hex").slice(0, 24);
+
+function alertsEnabledFor(ownerId: string): boolean {
+  return ownerId === ALERT_OWNER_ID;
+}
 
 function alertEmail(): string {
   return (process.env.SCOUT_ALERT_EMAIL || DEFAULT_ALERT_EMAIL).trim();
@@ -1196,6 +1203,9 @@ function isAutomatedReply(fromEmail: string, subject: string): boolean {
 }
 
 async function alertsStatusFrom(ownerId: string): Promise<ScoutAlertStatus> {
+  if (!alertsEnabledFor(ownerId)) {
+    return { toEmail: "", lastAlertAt: "", lastAlertError: "" };
+  }
   const settings = await readSettings(ownerId);
   return {
     toEmail: alertEmail(),
@@ -1206,6 +1216,7 @@ async function alertsStatusFrom(ownerId: string): Promise<ScoutAlertStatus> {
 
 async function sendReplyAlertEmail(ownerId: string, docs: ReplyDoc[]): Promise<{ ok: boolean; error?: string }> {
   if (!docs.length) return { ok: true };
+  if (!alertsEnabledFor(ownerId)) return { ok: true };
   const to = alertEmail();
   if (!composioConfigured()) return { ok: false, error: "Composio is not configured." };
 
