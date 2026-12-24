@@ -60,6 +60,7 @@ import {
   toggleWorkspaceGeminiKey,
   connectScoutGmail,
   disconnectScoutGmail,
+  getScoutOutreachLists,
   getScoutStatus,
   markScoutRepliesSeen,
   saveScoutCampaign,
@@ -2989,6 +2990,7 @@ const SCOUT_COLORS = [
 ];
 
 type ScoutData = Awaited<ReturnType<typeof getScoutStatus>>;
+type ScoutListsData = Awaited<ReturnType<typeof getScoutOutreachLists>>;
 
 function parseScoutEmails(raw: string): string[] {
   const found = raw.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g) || [];
@@ -3014,6 +3016,11 @@ function MegaScoutPage({ onBack, ownerId }: { onBack: () => void; ownerId?: stri
   const [composeOpen, setComposeOpen] = useState(false);
   const [responsesOpen, setResponsesOpen] = useState(false);
   const [syncingReplies, setSyncingReplies] = useState(false);
+  const [listsOpen, setListsOpen] = useState(false);
+  const [lists, setLists] = useState<ScoutListsData | null>(null);
+  const [listsLoading, setListsLoading] = useState(false);
+  const [listsSyncing, setListsSyncing] = useState(false);
+  const [copiedKey, setCopiedKey] = useState("");
   const [subject, setSubject] = useState("");
   const [body, setBody] = useState("");
   const [hydrated, setHydrated] = useState(false);
@@ -3091,6 +3098,7 @@ function MegaScoutPage({ onBack, ownerId }: { onBack: () => void; ownerId?: stri
       if (!res.ok && res.error) setError(res.error);
       else setNote(res.added ? `${res.added} new replies found.` : "No new replies yet.");
       await refreshStatus();
+      await refreshLists(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not sync replies.");
     } finally {
@@ -3098,9 +3106,72 @@ function MegaScoutPage({ onBack, ownerId }: { onBack: () => void; ownerId?: stri
     }
   }
 
+  async function refreshLists(force = false) {
+    try {
+      setListsLoading(true);
+      const data = await getScoutOutreachLists({ data: { ownerId, force } });
+      setLists(data);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not read the email lists.");
+    } finally {
+      setListsLoading(false);
+    }
+  }
+
+  async function toggleLists() {
+    const opening = !listsOpen;
+    setListsOpen(opening);
+    if (opening) await refreshLists();
+  }
+
+  async function syncListsNow() {
+    setListsSyncing(true);
+    setError("");
+    try {
+      const res = await syncScoutReplies({ data: { ownerId } });
+      if (!res.ok && res.error) setError(res.error);
+      else setNote(res.added ? `${res.added} new replies found. Lists updated.` : "No new replies. Lists updated.");
+      await refreshLists(true);
+      await refreshStatus();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not sync the lists.");
+    } finally {
+      setListsSyncing(false);
+    }
+  }
+
+  async function copyList(key: string, emails: string[]) {
+    const text = emails.join("\n");
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const el = document.createElement("textarea");
+        el.value = text;
+        el.style.position = "fixed";
+        el.style.opacity = "0";
+        document.body.appendChild(el);
+        el.select();
+        document.execCommand("copy");
+        document.body.removeChild(el);
+      }
+      setCopiedKey(key);
+      window.setTimeout(() => setCopiedKey((k) => (k === key ? "" : k)), 1600);
+    } catch {
+      setError("Could not copy. Select the text and copy it manually.");
+    }
+  }
+
   useEffect(() => {
     void refreshStatus();
     const id = window.setInterval(() => void refreshStatus(), 5000);
+    return () => window.clearInterval(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ownerId]);
+
+  useEffect(() => {
+    void refreshLists();
+    const id = window.setInterval(() => void refreshLists(true), 5 * 60 * 1000);
     return () => window.clearInterval(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ownerId]);
@@ -3372,6 +3443,18 @@ Daily sending limit reached on all connected slots. It resumes automatically at 
               </button>
               <button
                 type="button"
+                onClick={() => void toggleLists()}
+                className={`inline-flex h-14 items-center gap-2 rounded-xl border px-5 text-sm font-semibold shadow-sm ${
+                  listsOpen
+                    ? "border-blue-400 bg-blue-50 text-blue-900"
+                    : "border-slate-200 bg-white hover:bg-slate-50"
+                }`}
+              >
+                <Copy className="size-5 text-[#2563eb]" />
+                Lists
+              </button>
+              <button
+                type="button"
                 onClick={() => fileRef.current?.click()}
                 className="inline-flex h-14 items-center gap-2 rounded-xl bg-[#1d63f2] px-6 text-sm font-bold text-white shadow-md hover:bg-[#1552d4]"
               >
@@ -3539,6 +3622,85 @@ Daily sending limit reached on all connected slots. It resumes automatically at 
                   No replies yet. Mega Scout checks each connected Gmail inbox every minute and shows replies here, grouped by the Gmail account that sent the email.
                 </p>
               )}
+            </div>
+          ) : null}
+
+          {listsOpen ? (
+            <div className="mt-4 rounded-2xl border border-blue-200 bg-white p-4 shadow-sm">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Copy className="size-5 text-[#2563eb]" />
+                  <h2 className="text-sm font-bold">Copy-ready email lists</h2>
+                  <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-600">
+                    {lists ? `${lists.replied.length} replied · ${lists.sentNoReply.length} sent, no reply` : "Loading…"}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={listsSyncing || listsLoading}
+                    onClick={() => void syncListsNow()}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-200 px-3 text-xs font-semibold hover:bg-slate-50 disabled:opacity-60"
+                  >
+                    <RefreshCw className={`size-3.5 ${listsSyncing || listsLoading ? "animate-spin" : ""}`} /> Sync now
+                  </button>
+                  <button type="button" onClick={() => setListsOpen(false)} className="text-xs text-slate-500">
+                    Close
+                  </button>
+                </div>
+              </div>
+              <p className="mt-2 text-[11px] text-slate-500">
+                List 1 has everyone who replied. List 2 has everyone marked as sent who did not reply. Lists update every 5 minutes, or press Sync now.
+                {lists?.updatedAt ? ` Last updated: ${new Date(lists.updatedAt).toLocaleString()}.` : ""}
+              </p>
+              <div className="mt-3 grid grid-cols-1 gap-3 lg:grid-cols-2">
+                <div className="rounded-xl border border-green-200">
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-t-xl bg-green-50 px-3 py-2">
+                    <div>
+                      <p className="text-sm font-bold text-green-900">Replied</p>
+                      <p className="text-[11px] text-green-700">{lists?.replied.length ?? 0} emails</p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={!lists?.replied.length}
+                      onClick={() => void copyList("replied", lists?.replied ?? [])}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-green-200 bg-white px-3 text-xs font-bold text-green-800 hover:bg-green-50 disabled:opacity-50"
+                    >
+                      <Copy className="size-3.5" /> {copiedKey === "replied" ? "Copied" : "Copy list"}
+                    </button>
+                  </div>
+                  <textarea
+                    readOnly
+                    value={(lists?.replied ?? []).join("\n")}
+                    rows={8}
+                    placeholder="No replies yet."
+                    className="h-56 w-full resize-y rounded-b-xl bg-white px-3 py-2 font-mono text-xs text-slate-700 outline-none"
+                  />
+                </div>
+                <div className="rounded-xl border border-slate-200">
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-t-xl bg-slate-50 px-3 py-2">
+                    <div>
+                      <p className="text-sm font-bold text-slate-800">Sent, no reply</p>
+                      <p className="text-[11px] text-slate-600">{lists?.sentNoReply.length ?? 0} emails</p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={!lists?.sentNoReply.length}
+                      onClick={() => void copyList("sentNoReply", lists?.sentNoReply ?? [])}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                    >
+                      <Copy className="size-3.5" /> {copiedKey === "sentNoReply" ? "Copied" : "Copy list"}
+                    </button>
+                  </div>
+                  <textarea
+                    readOnly
+                    value={(lists?.sentNoReply ?? []).join("\n")}
+                    rows={8}
+                    placeholder="No sent emails yet."
+                    className="h-56 w-full resize-y rounded-b-xl bg-white px-3 py-2 font-mono text-xs text-slate-700 outline-none"
+                  />
+                </div>
+              </div>
             </div>
           ) : null}
 

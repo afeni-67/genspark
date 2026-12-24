@@ -23,6 +23,7 @@ const DAILY_SLOT_LIMIT = 250;
 const DAILY_SLOT_LIMIT_MIN = 1;
 const AUTO_SYNC_MS = 60_000;
 const REPLY_SYNC_DAYS = 60;
+const OUTREACH_LISTS_TTL_MS = 5 * 60_000;
 const DEFAULT_ALERT_EMAIL = "abiodunafeni149@gmail.com";
 
 function alertEmail(): string {
@@ -100,6 +101,14 @@ export type ScoutStatus = {
   alerts: ScoutAlertStatus;
   campaign?: ScoutCampaign;
   error?: string;
+};
+
+export type ScoutOutreachLists = {
+  replied: string[];
+  sentNoReply: string[];
+  repliedCount: number;
+  sentCount: number;
+  updatedAt: string;
 };
 
 type SendDoc = {
@@ -1190,6 +1199,7 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promis
 }
 
 const autoSyncAt = new Map<string, number>();
+const outreachListsCache = new Map<string, { at: number; lists: ScoutOutreachLists }>();
 const activeSyncs = new Map<string, Promise<{ ok: boolean; added: number; error?: string }>>();
 const syncErrors = new Map<string, string>();
 
@@ -1364,10 +1374,89 @@ export async function scoutSyncReplies(
   }
   autoSyncAt.set(ownerId, Date.now());
   const run = doSyncReplies(ownerId).finally(() => {
+    outreachListsCache.delete(ownerId);
     activeSyncs.delete(ownerId);
   });
   activeSyncs.set(ownerId, run);
   return run;
+}
+
+async function readSentRecipientSet(ownerId: string): Promise<Set<string>> {
+  const out = new Set<string>();
+  const coll = await sendsColl();
+  if (coll) {
+    try {
+      const rows = await coll
+        .find({ ownerId, status: "sent" }, { projection: { to: 1 } })
+        .toArray();
+      for (const row of rows) {
+        const to = String(row.to || "").trim().toLowerCase();
+        if (to) out.add(to);
+      }
+      return out;
+    } catch {
+      /* fall through to memory */
+    }
+  }
+  for (const s of memorySends) {
+    if (s.ownerId !== ownerId || s.status !== "sent") continue;
+    const to = s.to.trim().toLowerCase();
+    if (to) out.add(to);
+  }
+  return out;
+}
+
+async function readRepliedRecipientSet(ownerId: string): Promise<Set<string>> {
+  const out = new Set<string>();
+  const coll = await repliesColl();
+  if (coll) {
+    try {
+      const rows = await coll
+        .find({ ownerId }, { projection: { recipient: 1, fromEmail: 1 } })
+        .toArray();
+      for (const row of rows) {
+        const email = String(row.recipient || row.fromEmail || "").trim().toLowerCase();
+        if (email) out.add(email);
+      }
+      return out;
+    } catch {
+      /* fall through to memory */
+    }
+  }
+  for (const r of memoryReplies) {
+    if (r.ownerId !== ownerId) continue;
+    const email = String(r.recipient || r.fromEmail || "").trim().toLowerCase();
+    if (email) out.add(email);
+  }
+  return out;
+}
+
+/**
+ * Two copy-ready lists for an owner:
+ *  - replied: everyone who replied.
+ *  - sentNoReply: everyone marked as sent who did not reply.
+ * Gmail has no seen/read status, so the second list is all sent recipients
+ * minus the ones in the first list.
+ * Cached for 5 minutes; pass force=true (manual sync) to recompute now.
+ */
+export async function scoutOutreachLists(ownerId: string, force = false): Promise<ScoutOutreachLists> {
+  const cached = outreachListsCache.get(ownerId);
+  if (!force && cached && Date.now() - cached.at < OUTREACH_LISTS_TTL_MS) return cached.lists;
+  const [sent, replied] = await Promise.all([
+    readSentRecipientSet(ownerId),
+    readRepliedRecipientSet(ownerId),
+  ]);
+  const repliedList = [...replied].sort();
+  const sentNoReplyList = [...sent].filter((e) => !replied.has(e)).sort();
+  const lists: ScoutOutreachLists = {
+    replied: repliedList,
+    sentNoReply: sentNoReplyList,
+    repliedCount: repliedList.length,
+    sentCount: sent.size,
+    updatedAt: new Date().toISOString(),
+  };
+  outreachListsCache.set(ownerId, { at: Date.now(), lists });
+  return lists;
 }
 
 export async function scoutStatus(ownerId: string, slotCount = 15): Promise<ScoutStatus> {
@@ -1722,6 +1811,7 @@ export async function scoutSendEmail(input: {
     campaignId: input.campaignId,
     at: new Date(),
   });
+  outreachListsCache.delete(input.ownerId);
   if (!failed) {
     sentTodayCache.set(todayKey, { at: Date.now(), count: sentToday + 1 });
   }

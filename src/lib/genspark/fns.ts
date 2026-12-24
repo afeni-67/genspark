@@ -30,6 +30,7 @@ import {
   scoutConnectGmail,
   scoutDisconnectGmail,
   scoutMarkRepliesSeen,
+  scoutOutreachLists,
   scoutSaveCampaign,
   scoutSendEmail,
   scoutStartCampaign,
@@ -327,6 +328,12 @@ export const syncScoutReplies = createServerFn({ method: "POST" })
     z.object({ ownerId: z.string().max(64).optional() }).parse(input ?? {}),
   )
   .handler(async ({ data }) => scoutSyncReplies(data.ownerId || "public", true));
+
+export const getScoutOutreachLists = createServerFn({ method: "POST" })
+  .validator((input: unknown) =>
+    z.object({ ownerId: z.string().max(64).optional(), force: z.boolean().optional() }).parse(input ?? {}),
+  )
+  .handler(async ({ data }) => scoutOutreachLists(data.ownerId || "public", Boolean(data.force)));
 
 export const markScoutRepliesSeen = createServerFn({ method: "POST" })
   .validator((input: unknown) =>
