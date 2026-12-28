@@ -162,7 +162,8 @@ const journalEnqueueSchema = z.object({
     .max(200),
   extractMode: z.enum(["emails-only", "full-details"]),
   ownerId: z.string().max(64).optional(),
-  targetEmails: z.number().int().min(0).max(5000).optional(),
+  targetEmails: z.number().int().min(0).max(10000).optional(),
+  issn: z.string().max(16).optional(),
 });
 
 export const startJournalExtraction = createServerFn({ method: "POST" })

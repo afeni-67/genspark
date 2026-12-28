@@ -4618,7 +4618,7 @@ function JournalExtractPage({
                   <div className="mt-4">
                     <p className="text-xs font-medium text-muted">BULK TARGET (newest → oldest until count)</p>
                     <div className="mt-2 flex flex-wrap gap-1.5">
-                      {[500, 1000, 1500, 2000, 2500, 3000, 4000, 5000].map((n) => (
+                      {[500, 1000, 1500, 2000, 2500, 3000, 4000, 5000, 10000].map((n) => (
                         <button
                           key={n}
                           type="button"

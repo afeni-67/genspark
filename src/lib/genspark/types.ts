@@ -45,6 +45,7 @@ export type Job = {
   bulkId?: string;
   targetEmails?: number;
   priority?: number;
+  issn?: string;
 };
 
 export type WorkerBeat = {

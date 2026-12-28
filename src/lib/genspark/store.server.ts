@@ -862,6 +862,7 @@ export async function enqueue(input: {
   ownerId?: string;
   bulkId?: string;
   targetEmails?: number;
+  issn?: string;
 }): Promise<{ job: Job; note: string }> {
   ensureLoop();
   // Credits are informational only — no hard limit.
@@ -892,6 +893,7 @@ export async function enqueue(input: {
     ownerId: (input.ownerId || "").slice(0, 64),
     bulkId: (input.bulkId || "").slice(0, 64) || undefined,
     targetEmails: input.targetEmails || undefined,
+    issn: input.issn ? input.issn.slice(0, 16) : undefined,
     priority: input.targetEmails && input.targetEmails > 0 ? 100 : input.type === "ai-agent" ? 80 : 50,
   };
   // Track spend but never block the queue
@@ -1281,9 +1283,10 @@ export async function enqueueJournalIssues(input: {
   ownerId?: string;
   /** Walk newest→oldest until this many unique emails (single bulk job) */
   targetEmails?: number;
+  issn?: string;
 }): Promise<{ jobs: Job[]; note: string }> {
   ensureLoop();
-  const target = input.targetEmails && input.targetEmails > 0 ? Math.min(5000, Math.floor(input.targetEmails)) : 0;
+  const target = input.targetEmails && input.targetEmails > 0 ? Math.min(10000, Math.floor(input.targetEmails)) : 0;
   const issues = sortIssuesNewestFirst(input.issues).slice(0, target ? 200 : 40);
   if (!issues.length) throw new Error("Pick at least one issue.");
 
@@ -1302,6 +1305,7 @@ export async function enqueueJournalIssues(input: {
       ownerId: input.ownerId,
       bulkId,
       targetEmails: target,
+      issn: input.issn,
       // claim_next sorts by priority desc
     });
     void wakeEmailMatrix().catch(() => {});

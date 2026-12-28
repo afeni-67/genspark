@@ -936,11 +936,134 @@ def process_item(job_id: str, item: dict[str, Any], worker_id: str) -> int:
         return 0
 
 
+def _openalex_source_id(issn: str) -> str:
+    """Resolve an ISSN to an OpenAlex source id (cached on the job doc)."""
+    issn = (issn or "").strip()
+    if not issn:
+        return ""
+    try:
+        import urllib.request, json
+        url = f"https://api.openalex.org/sources?filter=issn:{issn}"
+        req = urllib.request.Request(url, headers={"User-Agent": "genspark/1.0"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            d = json.loads(r.read())
+        res = (d.get("results") or [])
+        if res:
+            return str(res[0].get("id") or "").rstrip("/").split("/")[-1]
+    except Exception:
+        pass
+    return ""
+
+
+def discover_openalex_pdfs(job: dict[str, Any], limit: int = 500) -> tuple[list[str], str]:
+    """Fetch a batch of direct PDF URLs from OpenAlex for a journal (by ISSN).
+
+    Returns (pdf_urls, next_cursor). Cursor is stored on the job doc so the
+    next batch can continue where this one stopped.
+    """
+    issn = str(job.get("issn") or "").strip()
+    if not issn:
+        return [], ""
+    source_id = str(job.get("openalexSourceId") or "").strip()
+    if not source_id:
+        source_id = _openalex_source_id(issn)
+        if source_id:
+            try:
+                queue.db().jobs.update_one(
+                    {"id": job.get("id")}, {"$set": {"openalexSourceId": source_id}}
+                )
+            except Exception:
+                pass
+    if not source_id:
+        return [], ""
+    page = int(job.get("openalexPage") or 1)
+    pdfs: list[str] = []
+    deadline = time.monotonic() + 60.0
+    api_key = os.environ.get("OPENALEX_API_KEY", "").strip()
+    try:
+        import urllib.request, json, urllib.parse
+        while len(pdfs) < limit and time.monotonic() < deadline:
+            if page > 100:
+                break
+            params = {
+                "filter": f"primary_location.source.id:{source_id}",
+                "per-page": "100",
+                "page": str(page),
+                "select": "primary_location,publication_date",
+                "sort": "publication_date:desc",
+            }
+            if api_key:
+                params["api_key"] = api_key
+            url = "https://api.openalex.org/works?" + urllib.parse.urlencode(params)
+            req = urllib.request.Request(url, headers={"User-Agent": "genspark/1.0"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                d = json.loads(r.read())
+            res = d.get("results") or []
+            if not res:
+                break
+            for w in res:
+                pl = w.get("primary_location") or {}
+                pu = pl.get("pdf_url")
+                if pu and isinstance(pu, str) and pu.startswith("http"):
+                    pdfs.append(pu)
+                    if len(pdfs) >= limit:
+                        break
+            page += 1
+    except Exception as exc:  # noqa: BLE001
+        print(f"[openalex] {exc}", flush=True)
+    # Persist next page for next batch
+    try:
+        queue.db().jobs.update_one(
+            {"id": job.get("id")},
+            {"$set": {"openalexPage": page}},
+        )
+    except Exception:
+        pass
+    # Dedupe
+    seen: set[str] = set()
+    out: list[str] = []
+    for u in pdfs:
+        if u not in seen:
+            seen.add(u)
+            out.append(u)
+    return out[:limit], (next_cursor or cursor)
+
+
+def _resolve_job_issn(job: dict[str, Any]) -> str:
+    """Return ISSN for a job, parsing it from the source URL/title if needed."""
+    issn = str(job.get("issn") or "").strip()
+    if issn:
+        return issn
+    for cand in (job.get("sourceUrl") or "", job.get("sourceText") or "", job.get("title") or ""):
+        try:
+            from urllib.parse import urlparse, parse_qs
+            q = parse_qs(urlparse(str(cand)).query)
+            for key in ("issn", "ISSN"):
+                if q.get(key):
+                    issn = str(q[key][0]).strip()
+                    if issn:
+                        return issn
+        except Exception:
+            pass
+        m = re.search(r"issn[=:\s]*\(?([0-9]{4}-?[0-9]{3}[0-9Xx])\)?", str(cand), re.I)
+        if m:
+            return m.group(1).strip()
+    return ""
+
+
 def seed_job_frontier(job: dict[str, Any]) -> int:
     """Load initial issue URLs from job into frontier (once)."""
     job_id = job.get("id") or ""
     ensure_indexes()
     db = queue.db()
+    # Resolve ISSN (from job doc or source URL) and persist it.
+    issn = _resolve_job_issn(job)
+    if issn and not job.get("issn"):
+        job["issn"] = issn
+        try:
+            db.jobs.update_one({"id": job_id}, {"$set": {"issn": issn}})
+        except Exception:
+            pass
     # already seeded?
     if db.frontier.count_documents({"job": job_id}, limit=1):
         return 0
@@ -970,6 +1093,15 @@ def seed_job_frontier(job: dict[str, Any]) -> int:
     # even when the theme has no archive page or custom pagination.
     if oai_articles:
         added += enqueue_urls(job_id, oai_articles, kind="article", rank_base=5000)
+    # OpenAlex: for journals that expose an ISSN (e.g. IEEE Xplore, where the
+    # OJS issue pages are not scrapable), fetch direct PDF URLs from OpenAlex.
+    _issn = _resolve_job_issn(job)
+    if _issn:
+        job["issn"] = _issn
+        pdfs, _ = discover_openalex_pdfs(job, limit=500)
+        if pdfs:
+            added += enqueue_urls(job_id, pdfs, kind="pdf", rank_base=10000, scope_seed="")
+            print(f"[seed] openalex seeded {len(pdfs)} pdfs", flush=True)
     return added
 
 
@@ -1049,6 +1181,15 @@ def run_frontier_bulk(job: dict[str, Any], worker_id: str, deadline: float) -> d
             # only enqueue truly new
             added = enqueue_urls(job_id, more_issues, kind="issue", rank_base=10_000)
             added += enqueue_urls(job_id, more_articles, kind="article", rank_base=15_000)
+            # OpenAlex: keep feeding PDFs for ISSN-backed journals.
+            _j = queue.db().jobs.find_one({"id": job_id}) or job
+            _issn = _resolve_job_issn(_j)
+            if added == 0 and _issn:
+                _j["issn"] = _issn
+                pdfs, _ = discover_openalex_pdfs(_j, limit=500)
+                if pdfs:
+                    added += enqueue_urls(job_id, pdfs, kind="pdf", rank_base=10_000, scope_seed="")
+                    queue.patch(job_id, stage=f"OpenAlex +{len(pdfs)} PDFs", progress=15)
             if added:
                 queue.patch(job_id, stage=f"Re-enumerated +{added} issue URLs", progress=15)
                 idle_rounds = 0
@@ -1173,13 +1314,18 @@ def _try_finish_bulk(job_id: str, worker_id: str, target: int) -> None:
         if pending_or_leased(job_id) > 0:
             db.jobs.update_one({"id": job_id}, {"$set": {"finisher": "", "finisherAt": "", "updatedAt": _iso()}})
             return
-        job = db.jobs.find_one({"id": job_id}, {"sourceUrl": 1, "sourceText": 1}) or {}
+        job = db.jobs.find_one({"id": job_id}, {"sourceUrl": 1, "sourceText": 1, "issn": 1, "openalexCursor": 1, "openalexSourceId": 1}) or {}
         seed = (job.get("sourceUrl") or "").strip()
         added = 0
         try:
             more_issues, more_articles = discover_job_seed_urls(job, deadline_seconds=45.0)
             added = enqueue_urls(job_id, more_issues, kind="issue", rank_base=30_000)
             added += enqueue_urls(job_id, more_articles, kind="article", rank_base=35_000)
+            _issn = _resolve_job_issn(job)
+            if added == 0 and _issn:
+                job["issn"] = _issn
+                pdfs, _ = discover_openalex_pdfs(job, limit=500)
+                added += enqueue_urls(job_id, pdfs, kind="pdf", rank_base=30_000, scope_seed="")
         except Exception as exc:  # noqa: BLE001
             print(f"[{worker_id}] re-enumerate failed: {exc}", flush=True)
         if added:
