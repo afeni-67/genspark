@@ -976,49 +976,86 @@ def discover_openalex_pdfs(job: dict[str, Any], limit: int = 500) -> tuple[list[
                 pass
     if not source_id:
         return [], ""
-    page = int(job.get("openalexPage") or 1)
+    api_key = os.environ.get("OPENALEX_API_KEY", "").strip()
     pdfs: list[str] = []
     deadline = time.monotonic() + 60.0
-    api_key = os.environ.get("OPENALEX_API_KEY", "").strip()
     try:
         import urllib.request, json, urllib.parse
-        while len(pdfs) < limit and time.monotonic() < deadline:
-            if page > 100:
-                break
-            params = {
-                "filter": f"primary_location.source.id:{source_id}",
-                "per-page": "100",
-                "page": str(page),
-                "select": "primary_location,publication_date",
-                "sort": "publication_date:desc",
-            }
-            if api_key:
+        if api_key:
+            # Cursor paging unlocks the full catalog (>10k works).
+            cursor = str(job.get("openalexCursor") or "*").strip() or "*"
+            while len(pdfs) < limit and time.monotonic() < deadline and cursor:
+                params = {
+                    "filter": f"primary_location.source.id:{source_id}",
+                    "per-page": "100",
+                    "cursor": cursor,
+                    "select": "primary_location,publication_date",
+                    "sort": "publication_date:desc",
+                }
                 params["api_key"] = api_key
-            url = "https://api.openalex.org/works?" + urllib.parse.urlencode(params)
-            req = urllib.request.Request(url, headers={"User-Agent": "genspark/1.0"})
-            with urllib.request.urlopen(req, timeout=30) as r:
-                d = json.loads(r.read())
-            res = d.get("results") or []
-            if not res:
-                break
-            for w in res:
-                pl = w.get("primary_location") or {}
-                pu = pl.get("pdf_url")
-                if pu and isinstance(pu, str) and pu.startswith("http"):
-                    pdfs.append(pu)
-                    if len(pdfs) >= limit:
-                        break
-            page += 1
+                url = "https://api.openalex.org/works?" + urllib.parse.urlencode(params)
+                req = urllib.request.Request(url, headers={"User-Agent": "genspark/1.0"})
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    d = json.loads(r.read())
+                res = d.get("results") or []
+                if not res:
+                    cursor = ""
+                    break
+                for w in res:
+                    pl = w.get("primary_location") or {}
+                    pu = pl.get("pdf_url")
+                    if pu and isinstance(pu, str) and pu.startswith("http"):
+                        pdfs.append(pu)
+                        if len(pdfs) >= limit:
+                            break
+                cursor = str(d.get("meta", {}).get("next_cursor") or "").strip()
+        else:
+            # Anonymous page paging caps at 100 pages (10k works).
+            page = int(job.get("openalexPage") or 1)
+            while len(pdfs) < limit and time.monotonic() < deadline:
+                if page > 100:
+                    break
+                params = {
+                    "filter": f"primary_location.source.id:{source_id}",
+                    "per-page": "100",
+                    "page": str(page),
+                    "select": "primary_location,publication_date",
+                    "sort": "publication_date:desc",
+                }
+                url = "https://api.openalex.org/works?" + urllib.parse.urlencode(params)
+                req = urllib.request.Request(url, headers={"User-Agent": "genspark/1.0"})
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    d = json.loads(r.read())
+                res = d.get("results") or []
+                if not res:
+                    break
+                for w in res:
+                    pl = w.get("primary_location") or {}
+                    pu = pl.get("pdf_url")
+                    if pu and isinstance(pu, str) and pu.startswith("http"):
+                        pdfs.append(pu)
+                        if len(pdfs) >= limit:
+                            break
+                page += 1
+            # Persist next page
+            try:
+                queue.db().jobs.update_one(
+                    {"id": job.get("id")},
+                    {"$set": {"openalexPage": page}},
+                )
+            except Exception:
+                pass
     except Exception as exc:  # noqa: BLE001
         print(f"[openalex] {exc}", flush=True)
-    # Persist next page for next batch
-    try:
-        queue.db().jobs.update_one(
-            {"id": job.get("id")},
-            {"$set": {"openalexPage": page}},
-        )
-    except Exception:
-        pass
+    # Persist cursor for next batch (cursor mode)
+    if api_key:
+        try:
+            queue.db().jobs.update_one(
+                {"id": job.get("id")},
+                {"$set": {"openalexCursor": cursor}},
+            )
+        except Exception:
+            pass
     # Dedupe
     seen: set[str] = set()
     out: list[str] = []
@@ -1026,7 +1063,7 @@ def discover_openalex_pdfs(job: dict[str, Any], limit: int = 500) -> tuple[list[
         if u not in seen:
             seen.add(u)
             out.append(u)
-    return out[:limit], (next_cursor or cursor)
+    return out[:limit], ""
 
 
 def _resolve_job_issn(job: dict[str, Any]) -> str:
