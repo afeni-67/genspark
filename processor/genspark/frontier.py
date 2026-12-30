@@ -163,7 +163,7 @@ def fetch_pdf(url: str, *, slow: bool = False) -> tuple[bytes, str]:
                     break
     if data[:4] != b"%PDF":
         raise RuntimeError("not_pdf")
-    if len(data) > 25_000_000:
+    if len(data) > 60_000_000:
         raise RuntimeError("too_large")
     return data, url
 
@@ -504,6 +504,11 @@ def pending_or_leased(job_id: str) -> int:
     return queue.db().frontier.count_documents(
         {"job": job_id, "state": {"$in": ["pending", "leased"]}}
     )
+
+
+def deferred_count(job_id: str) -> int:
+    """PDFs held back for a later batch (state='deferred')."""
+    return queue.db().frontier.count_documents({"job": job_id, "state": "deferred"})
 
 
 def release_dead_leases(job_id: str, max_age_seconds: int = 75) -> int:
@@ -926,7 +931,7 @@ def process_item(job_id: str, item: dict[str, Any], worker_id: str) -> int:
         if "not_pdf" in msg:
             # Files can fail once (rate limit, garbled body, temporary HTML
             # error page). Retry before giving up instead of silently skipping.
-            if attempts <= 1:
+            if attempts <= 3:
                 mark_retry(job_id, key, attempts, slow=False)
             else:
                 mark_skip(job_id, key, msg[:80])
@@ -1212,6 +1217,16 @@ def run_frontier_bulk(job: dict[str, Any], worker_id: str, deadline: float) -> d
         # nothing to claim
         pending = pending_or_leased(job_id)
         if pending == 0:
+            if deferred_count(job_id) > 0:
+                # A held batch exists for later. Finish without expanding.
+                _try_finish_bulk(job_id, worker_id, target)
+                cur = queue.db().jobs.find_one({"id": job_id}, {"status": 1}) or {}
+                if cur.get("status") not in ("running", "queued"):
+                    hits = list_emails(job_id, limit=max(target or 5000, 5000))
+                    return {"summary": "finished", "count": len(hits)}
+                idle_rounds = 0
+                time.sleep(2)
+                continue
             # try one more discovery expansion from every journal of the job
             seed = (job.get("sourceUrl") or "").strip()
             more_issues, more_articles = discover_job_seed_urls(job, deadline_seconds=45.0)
@@ -1350,6 +1365,15 @@ def _try_finish_bulk(job_id: str, worker_id: str, target: int) -> None:
             return
         if pending_or_leased(job_id) > 0:
             db.jobs.update_one({"id": job_id}, {"$set": {"finisher": "", "finisherAt": "", "updatedAt": _iso()}})
+            return
+        if deferred_count(job_id) > 0:
+            # A held batch exists for later. Complete without expanding.
+            hits = list_emails(job_id, limit=max(target or 5000, 5000))
+            summary = (
+                f"Done — {len(hits)} unique emails via frontier. "
+                f"{deferred_count(job_id)} PDFs are deferred for the next batch."
+            )
+            queue.complete(job_id, stage=summary[:240], emails=hits, progress=100)
             return
         job = db.jobs.find_one({"id": job_id}, {"sourceUrl": 1, "sourceText": 1, "issn": 1, "openalexCursor": 1, "openalexSourceId": 1}) or {}
         seed = (job.get("sourceUrl") or "").strip()
