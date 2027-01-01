@@ -2134,8 +2134,52 @@ function sanitizeHarnessText(raw: string): string {
     .trim();
 }
 
+function parseHarnessFiles(text: string): { name: string; body: string }[] {
+  const files: { name: string; body: string }[] = [];
+  const parts = text.split(/(?====\s*FILE:)/i);
+  for (const part of parts) {
+    const m = part.match(/===\s*FILE:\s*([^\s=]+)\s*===([\s\S]*)/i);
+    if (!m) continue;
+    files.push({
+      name: m[1]!.trim().replace(/^\.?\//, ""),
+      body: m[2]!.replace(/ZIP_BASE64:[A-Za-z0-9+/=]+/g, "").trim(),
+    });
+  }
+  return files;
+}
+
+// Build one self-contained HTML page so CSS/JS files from the reply work inside an iframe.
+function buildPreviewDoc(files: { name: string; body: string }[]): { title: string; doc: string } | null {
+  const byName = new Map(files.map((f) => [f.name, f]));
+  const htmlEntry =
+    files.find((f) => /(^|\/)index\.html?$/i.test(f.name)) ||
+    files.find((f) => /\.html?$/i.test(f.name));
+  if (!htmlEntry) return null;
+  const resolve = (from: string, ref: string) => {
+    const clean = ref.trim().split(/[?#]/)[0]!.replace(/^\.\//, "").replace(/^\//, "");
+    if (byName.has(clean)) return byName.get(clean)!;
+    const dir = from.includes("/") ? from.slice(0, from.lastIndexOf("/") + 1) : "";
+    return byName.get((dir + clean).replace(/\/\.\//g, "/"));
+  };
+  let doc = htmlEntry.body;
+  doc = doc.replace(/<link\b[^>]*href=["']([^"']+)["'][^>]*>/gi, (tag, href: string) => {
+    if (!/stylesheet/i.test(tag) && !/\.css(\?|#|$)/i.test(href)) return tag;
+    const f = resolve(htmlEntry.name, href);
+    return f ? `<style>\n${f.body}\n</style>` : tag;
+  });
+  doc = doc.replace(/<script\b[^>]*\bsrc=["']([^"']+)["'][^>]*>\s*<\/script>/gi, (tag, src: string) => {
+    const f = resolve(htmlEntry.name, src);
+    if (!f) return tag;
+    const open = tag.match(/<script\b([^>]*)>/i)?.[1] || "";
+    const attrs = open.replace(/\bsrc=["'][^"']+["']/i, "").trim();
+    return `<script${attrs ? " " + attrs : ""}>\n${f.body}\n</script>`;
+  });
+  return { title: htmlEntry.name, doc };
+}
+
 function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: string }) {
   const [models, setModels] = useState<{ id: string; displayName: string }[]>([]);
+  const [preview, setPreview] = useState<{ title: string; doc: string } | null>(null);
   const [model, setModel] = useState("");
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
@@ -2328,9 +2372,10 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
     a.click();
   }
 
-  function renderBody(text: string) {
+  function renderBody(text: string, onPreview: (p: { title: string; doc: string }) => void) {
     const hasZip = /ZIP_BASE64:/.test(text);
     const hasFiles = /===\s*FILE:/i.test(text);
+    const previewDoc = hasFiles ? buildPreviewDoc(parseHarnessFiles(text)) : null;
     if (!hasZip && !hasFiles && (/<!DOCTYPE\s+html/i.test(text) || /<html[\s>]/i.test(text))) {
       return (
         <p className="text-sm text-red-500">
@@ -2343,13 +2388,24 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
       return (
         <div className="space-y-3">
           {(hasZip || hasFiles) && (
-            <button
-              type="button"
-              onClick={() => downloadHarnessZip(text)}
-              className="rounded-full bg-indigo px-4 py-2 text-xs font-medium text-white"
-            >
-              {hasZip ? "Download project ZIP" : "Download project files"}
-            </button>
+            <div className="flex flex-wrap gap-2">
+              {previewDoc ? (
+                <button
+                  type="button"
+                  onClick={() => onPreview(previewDoc)}
+                  className="rounded-full bg-fg px-4 py-2 text-xs font-medium text-bg"
+                >
+                  Preview page
+                </button>
+              ) : null}
+              <button
+                type="button"
+                onClick={() => downloadHarnessZip(text)}
+                className="rounded-full bg-indigo px-4 py-2 text-xs font-medium text-white"
+              >
+                {hasZip ? "Download project ZIP" : "Download project files"}
+              </button>
+            </div>
           )}
           {parts.map((part, i) => {
             const m = part.match(/===\s*FILE:\s*([^\s=]+)\s*===([\s\S]*)/i);
@@ -2466,7 +2522,7 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
               {m.role === "user" ? (
                 <p className="text-sm leading-relaxed">{m.text}</p>
               ) : (
-                renderBody(m.text)
+                renderBody(m.text, setPreview)
               )}
             </div>
           </div>
@@ -2535,6 +2591,46 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
           Strict harness mode: every prompt is an ai-agent job. Progress and reply refresh about once a second.
         </p>
       </div>
+
+      {preview ? (
+        <div className="fixed inset-0 z-50 flex flex-col bg-black/70 p-3 sm:p-6">
+          <div className="mx-auto flex h-full w-full max-w-6xl flex-col overflow-hidden rounded-2xl border border-line bg-bg">
+            <div className="flex items-center justify-between gap-3 border-b border-line px-4 py-2.5">
+              <div className="min-w-0">
+                <div className="text-[10px] font-semibold uppercase tracking-wide text-indigo">Preview</div>
+                <div className="truncate text-sm font-medium">{preview.title}</div>
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const blob = new Blob([preview.doc], { type: "text/html" });
+                    const url = URL.createObjectURL(blob);
+                    window.open(url, "_blank", "noopener");
+                    window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+                  }}
+                  className="rounded-full border border-line px-3 py-1.5 text-xs font-medium"
+                >
+                  Open in new tab
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPreview(null)}
+                  className="rounded-full bg-fg px-3 py-1.5 text-xs font-medium text-bg"
+                >
+                  Close
+                </button>
+              </div>
+            </div>
+            <iframe
+              title={`Preview of ${preview.title}`}
+              srcDoc={preview.doc}
+              sandbox="allow-scripts allow-forms allow-modals allow-popups"
+              className="min-h-0 flex-1 bg-white"
+            />
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }
