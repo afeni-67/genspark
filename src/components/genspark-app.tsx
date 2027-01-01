@@ -2291,15 +2291,6 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
     setHarness(null);
 
     try {
-      setMessages((prev) => [
-        ...prev,
-        {
-          role: "system",
-          text: `Queued on Gemini CLI harness · model ${model}`,
-          kind: "harness",
-        },
-      ]);
-
       // STRICT: every message goes to processor Gemini CLI harness — never live generateContent chat.
       const queued = await enqueueWorkspaceJob({
         data: {
@@ -2478,7 +2469,9 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
             <span className="inline-flex h-2 w-2 animate-pulse rounded-full bg-indigo" />
             <span className="font-medium text-fg">Gemini CLI harness</span>
             <span className="text-muted">{harness.status}</span>
-            <span className="truncate text-muted">· {harness.stage}</span>
+            <span className="truncate text-muted">
+              · {harness.stage} · {Math.max(0, Math.round((Date.now() - new Date(harness.startedAt).getTime()) / 1000))}s since send
+            </span>
             <span className="ml-auto shrink-0 text-[10px] text-muted">
               {harness.progress}% · {model}
             </span>
