@@ -186,7 +186,7 @@ function slimJob(job: Job, hotCap = 120): Job {
   const emails = Array.isArray(job.emails) ? job.emails : [];
   const isHot = job.status === "running" || job.status === "queued";
   const cap = isHot ? hotCap : 30;
-  const textCap = job.type === "ai-agent" ? 20_000 : isHot ? 4000 : 500;
+  const textCap = job.type === "ai-agent" ? 60_000 : isHot ? 4000 : 500;
   return {
     ...job,
     emails: emails.slice(0, cap),

@@ -422,8 +422,36 @@ def run_gemini(prompt: str, workspace: Path, model: str | None = None, on_step=N
                 continue
             last_err = f"Key #{idx + 1} model={model_id}: empty response"
             continue
-
         files = _files_from_output(output)
+        # Collect files the CLI wrote straight into the workspace (tool calls).
+        known = {n for n, _ in files}
+        extras: list[tuple[str, str]] = []
+        try:
+            for base, dirs, names in os.walk(workspace):
+                dirs[:] = [d for d in dirs if d not in (".git", "node_modules", "__pycache__")]
+                for name in names:
+                    p = Path(base) / name
+                    rel = p.relative_to(workspace).as_posix()
+                    if rel == "PROMPT.md" or rel.startswith(".") or rel in known:
+                        continue
+                    try:
+                        body = p.read_text(encoding="utf-8", errors="ignore").strip()
+                    except Exception:
+                        continue
+                    if not body or len(body) > 300_000:
+                        continue
+                    extras.append((rel, body))
+        except Exception:
+            extras = []
+        if extras:
+            emit(f"Collected {len(extras)} file{'' if len(extras) == 1 else 's'} written by the CLI")
+            blocks = [output.rstrip(), ""]
+            for name, body in extras:
+                blocks.append(f"=== FILE: {name} ===")
+                blocks.append(body)
+                blocks.append("")
+            output = "\n".join(blocks)
+            files = files + extras
         emit(f"Finishing · {len(files)} file{'' if len(files) == 1 else 's'} written" if files else "Finishing reply")
         header = f"[model: {model_id}]\n\n"
         if files:
@@ -431,10 +459,10 @@ def run_gemini(prompt: str, workspace: Path, model: str | None = None, on_step=N
                 b64 = _zip_files(files)
                 # keep under ~1.5MB text for Mongo
                 if len(b64) < 1_400_000:
-                    return header + output[:10000] + "\n\nZIP_BASE64:" + b64
+                    return header + output[:60_000] + "\n\nZIP_BASE64:" + b64
             except Exception as zip_exc:  # noqa: BLE001
                 print(f"zip failed: {zip_exc}", flush=True)
-        return header + output[:12000]
+        return header + output[:60_000]
 
     return (
         f"All Gemini API keys failed for model={model_id}.\n"
