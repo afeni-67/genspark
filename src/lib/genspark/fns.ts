@@ -1,6 +1,8 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import {
+  aiChatMessages,
+  aiChats,
   aiHistory,
   armRelay,
   cancelJob,
@@ -112,6 +114,7 @@ const enqueueSchema = z.object({
   sourceText: z.string().max(80_000),
   extractMode: z.enum(["emails-only", "full-details"]),
   ownerId: z.string().max(64).optional(),
+  chatId: z.string().max(80).optional(),
 });
 
 export const enqueueWorkspaceJob = createServerFn({ method: "POST" })
@@ -208,6 +211,19 @@ export const getAiHistory = createServerFn({ method: "GET" })
     return z.object({ ownerId: z.string().max(64).optional(), limit: z.number().int().min(1).max(20).optional() }).parse(input);
   })
   .handler(async ({ data }) => aiHistory(data || {}));
+
+export const getAiChats = createServerFn({ method: "GET" })
+  .validator((input: unknown) => {
+    if (input == null || input === undefined) return {};
+    return z.object({ ownerId: z.string().max(64).optional(), limit: z.number().int().min(1).max(80).optional() }).parse(input);
+  })
+  .handler(async ({ data }) => aiChats(data || {}));
+
+export const getAiChat = createServerFn({ method: "GET" })
+  .validator((input: unknown) =>
+    z.object({ ownerId: z.string().max(64).optional(), chatId: z.string().min(1).max(90) }).parse(input),
+  )
+  .handler(async ({ data }) => aiChatMessages(data));
 
 export const getProjectSettings = createServerFn({ method: "GET" }).handler(async () =>
   listProjectSettings(),

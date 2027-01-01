@@ -53,6 +53,8 @@ import {
   listLiveGeminiModels,
   loginWorkspaceUser,
   registerWorkspaceUser,
+  getAiChat,
+  getAiChats,
   getAiHistory,
   getGeminiKeys,
   getGeminiModels,
@@ -2551,6 +2553,7 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
   >([]);
   const [harness, setHarness] = useState<{
     jobId: string;
+    chatId: string;
     stage: string;
     status: string;
     progress: number;
@@ -2558,8 +2561,21 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
     steps: { at: string; text: string }[];
     startedAt: string;
   } | null>(null);
+  const [chats, setChats] = useState<
+    { id: string; title: string; updatedAt: string; status: string; live: boolean }[]
+  >([]);
+  const [chatsLoading, setChatsLoading] = useState(true);
+  const [activeChatId, setActiveChatId] = useState<string | null>(null);
+  const [chatLoading, setChatLoading] = useState(false);
+  const [chatMenuOpen, setChatMenuOpen] = useState(false);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const startedRef = useRef(false);
+  const activeChatRef = useRef<string | null>(null);
+  const openSeqRef = useRef(0);
+
+  useEffect(() => {
+    activeChatRef.current = activeChatId;
+  }, [activeChatId]);
 
   useEffect(() => {
     void (async () => {
@@ -2582,54 +2598,115 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, busy, harness?.stage, harness?.steps.length]);
 
-  // Load the real CLI history saved by the processor (jobs + steps + replies).
+  async function refreshChats() {
+    try {
+      const list = await getAiChats({ data: { ownerId, limit: 40 } });
+      setChats(list || []);
+    } catch {
+      /* ignore chat list errors */
+    }
+  }
+
+  async function openChat(id: string) {
+    const seq = ++openSeqRef.current;
+    setChatMenuOpen(false);
+    setPreview(null);
+    setError("");
+    setActiveChatId(id);
+    setChatLoading(true);
+    setMessages([]);
+    try {
+      const jobs = await getAiChat({ data: { ownerId, chatId: id } });
+      if (seq !== openSeqRef.current) return;
+      const rows = [...(jobs || [])].sort((a, b) => (a.createdAt < b.createdAt ? -1 : 1));
+      const hist: typeof messages = [];
+      let live: {
+        jobId: string;
+        chatId: string;
+        stage: string;
+        status: string;
+        progress: number;
+        resultText: string;
+        steps: { at: string; text: string }[];
+        startedAt: string;
+      } | null = null;
+      for (const job of rows) {
+        const modelName = (job.title.match(/^Harness · (.+)$/) || [])[1] || model;
+        const userText = extractHarnessPrompt(job.prompt || "");
+        if (job.status === "queued" || job.status === "running") {
+          live = {
+            jobId: job.id,
+            chatId: id,
+            stage: job.stage || "Sending",
+            status: job.status,
+            progress: typeof job.progress === "number" ? job.progress : 0,
+            resultText: job.resultText || "",
+            steps: Array.isArray(job.steps) ? job.steps : [],
+            startedAt: job.createdAt || new Date().toISOString(),
+          };
+          continue;
+        }
+        if (userText) hist.push({ role: "user", text: userText });
+        hist.push({
+          role: "model",
+          kind: "harness",
+          jobId: job.id,
+          modelName,
+          text:
+            job.status === "completed"
+              ? sanitizeHarnessText(job.resultText || "Harness finished with empty output.")
+              : job.status === "cancelled"
+                ? "Cancelled before the processor started. Send again to retry."
+                : sanitizeHarnessText(job.error || job.stage || "Harness failed."),
+          steps: Array.isArray(job.steps) ? job.steps : [],
+        });
+      }
+      setMessages(hist);
+      if (live) {
+        const liveJob = live;
+        setHarness((prev) =>
+          prev &&
+          prev.jobId !== liveJob.jobId &&
+          prev.status !== "completed" &&
+          prev.status !== "failed" &&
+          prev.status !== "cancelled"
+            ? prev
+            : liveJob,
+        );
+        setBusy(true);
+      }
+    } catch {
+      /* ignore chat load errors */
+    } finally {
+      if (seq === openSeqRef.current) setChatLoading(false);
+    }
+  }
+
+  function newChat() {
+    openSeqRef.current += 1;
+    setChatMenuOpen(false);
+    setActiveChatId(null);
+    setMessages([]);
+    setPreview(null);
+    setError("");
+    setChatLoading(false);
+  }
+
+  // Load the chat list once, then open the newest chat.
   useEffect(() => {
     let stop = false;
     void (async () => {
+      setChatsLoading(true);
       try {
-        const jobs = await getAiHistory({ data: { ownerId, limit: 12 } });
-        if (stop || startedRef.current) return;
-        const rows = [...(jobs || [])].sort((a, b) => (a.createdAt < b.createdAt ? -1 : 1));
-        const hist: typeof messages = [];
-        let live: Job | null = null;
-        for (const job of rows) {
-          const modelName = (job.title.match(/^Harness · (.+)$/) || [])[1] || "";
-          const userText = extractHarnessPrompt(job.prompt || "");
-          if (job.status === "completed" || job.status === "failed") {
-            if (userText) hist.push({ role: "user", text: userText });
-            hist.push({
-              role: "model",
-              kind: "harness",
-              jobId: job.id,
-              modelName,
-              text:
-                job.status === "completed"
-                  ? sanitizeHarnessText(job.resultText || "Harness finished with empty output.")
-                  : sanitizeHarnessText(job.error || job.stage || "Harness failed."),
-              steps: Array.isArray(job.steps) ? job.steps : [],
-            });
-          } else if (job.status === "queued" || job.status === "running") {
-            live = job;
-          }
-        }
-        if (stop || startedRef.current) return;
-        if (hist.length) {
-          setMessages((prev) => (prev.length ? prev : hist));
-          setBusy((prev) => prev || Boolean(live));
-        }
-        if (live) {
-          setHarness({
-            jobId: live.id,
-            stage: live.stage || "Sending",
-            status: live.status,
-            progress: typeof live.progress === "number" ? live.progress : 0,
-            resultText: live.resultText || "",
-            steps: Array.isArray(live.steps) ? live.steps : [],
-            startedAt: live.createdAt || new Date().toISOString(),
-          });
-        }
+        const list = await getAiChats({ data: { ownerId, limit: 40 } });
+        if (stop) return;
+        setChats(list || []);
+        const first = list?.[0];
+        if (first && !startedRef.current) void openChat(first.id);
       } catch {
-        /* ignore history load errors */
+        /* ignore chat list errors */
+      } finally {
+        if (!stop) setChatsLoading(false);
       }
     })();
     return () => {
@@ -2643,6 +2720,7 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
     if (harness.status === "completed" || harness.status === "failed" || harness.status === "cancelled") return;
     let stop = false;
     let inFlight = false;
+    const jobChatId = harness?.chatId || "";
     const tick = async () => {
       if (inFlight) return;
       inFlight = true;
@@ -2651,36 +2729,45 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
         if (stop) return;
         const job = (jobs || []).find((j) => j.id === harness.jobId);
         if (!job) return;
-        setHarness({
-          jobId: job.id,
-          stage: job.stage || job.status,
-          status: job.status,
-          progress: typeof job.progress === "number" ? job.progress : 0,
-          resultText: job.resultText || "",
-          steps: Array.isArray(job.steps) ? job.steps : [],
-          startedAt: job.createdAt || new Date().toISOString(),
-        });
-        if (job.status === "completed" || job.status === "failed" || job.status === "cancelled") {
-          setMessages((prev) => {
-            const without = prev.filter((m) => !(m.kind === "harness" && m.jobId === job.id));
-            return [
-              ...without,
-              {
-                role: "model",
-                kind: "harness",
+        setHarness((prev) =>
+          prev
+            ? {
+                ...prev,
                 jobId: job.id,
-                modelName: model,
+                stage: job.stage || job.status,
+                status: job.status,
+                progress: typeof job.progress === "number" ? job.progress : 0,
+                resultText: job.resultText || "",
                 steps: Array.isArray(job.steps) ? job.steps : [],
-                text:
-                  job.status === "completed"
-                    ? sanitizeHarnessText(job.resultText || "Harness finished with empty output.")
-                    : job.status === "cancelled"
-                      ? "Cancelled before the processor started. Send again to retry."
-                      : sanitizeHarnessText(job.error || job.stage || "Harness failed."),
-              },
-            ];
-          });
+                startedAt: job.createdAt || prev.startedAt,
+              }
+            : prev,
+        );
+        if (job.status === "completed" || job.status === "failed" || job.status === "cancelled") {
+          const jobModel = (job.title.match(/^Harness · (.+)$/) || [])[1] || model;
+          if (activeChatRef.current === jobChatId) {
+            setMessages((prev) => {
+              const without = prev.filter((m) => !(m.kind === "harness" && m.jobId === job.id));
+              return [
+                ...without,
+                {
+                  role: "model",
+                  kind: "harness",
+                  jobId: job.id,
+                  modelName: jobModel,
+                  steps: Array.isArray(job.steps) ? job.steps : [],
+                  text:
+                    job.status === "completed"
+                      ? sanitizeHarnessText(job.resultText || "Harness finished with empty output.")
+                      : job.status === "cancelled"
+                        ? "Cancelled before the processor started. Send again to retry."
+                        : sanitizeHarnessText(job.error || job.stage || "Harness failed."),
+                },
+              ];
+            });
+          }
           setBusy(false);
+          void refreshChats();
         }
       } catch {
         /* ignore */
@@ -2706,6 +2793,26 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
     setInput("");
     setError("");
     startedRef.current = true;
+    openSeqRef.current += 1;
+    let chatId = activeChatId;
+    const isNewChat = !chatId;
+    if (!chatId) {
+      chatId = `chat_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+      const title = text.replace(/\s+/g, " ").trim().slice(0, 70) || "New chat";
+      setActiveChatId(chatId);
+      setChats((prev) => [
+        { id: chatId!, title, updatedAt: new Date().toISOString(), status: "queued", live: true },
+        ...prev,
+      ]);
+    } else {
+      setChats((prev) =>
+        prev.map((c) =>
+          c.id === chatId
+            ? { ...c, status: "queued", live: true, updatedAt: new Date().toISOString() }
+            : c,
+        ),
+      );
+    }
     setMessages((prev) => [...prev, { role: "user", text }]);
     setBusy(true);
     setHarness(null);
@@ -2733,6 +2840,7 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
           sourceText: "",
           extractMode: "emails-only",
           ownerId: ownerId || undefined,
+          chatId,
         },
       });
 
@@ -2741,6 +2849,7 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
       }
       setHarness({
         jobId: queued.job.id,
+        chatId,
         stage: "Sending",
         status: queued.job.status,
         progress: 0,
@@ -2752,6 +2861,12 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
       startedRef.current = false;
       setError(err instanceof Error ? err.message : "Could not send the message. Try again.");
       setBusy(false);
+      if (isNewChat) {
+        setActiveChatId(null);
+        setMessages([]);
+        setChats((prev) => prev.filter((c) => c.id !== chatId));
+      }
+      void refreshChats();
     }
   }
 
@@ -2853,12 +2968,100 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
   }
 
 
+  const chatList = (
+    <>
+      <div className="flex items-center justify-between gap-2 border-b border-line px-3 py-2.5">
+        <span className="text-[10px] font-semibold uppercase tracking-wide text-muted">Chats</span>
+        <button
+          type="button"
+          onClick={newChat}
+          className="rounded-full bg-fg px-2.5 py-1 text-[11px] font-medium text-bg"
+        >
+          + New chat
+        </button>
+      </div>
+      <div className="min-h-0 flex-1 space-y-1 overflow-y-auto p-2">
+        {chatsLoading && !chats.length ? (
+          <p className="px-2 py-3 text-[11px] text-muted">Loading chats…</p>
+        ) : null}
+        {!chatsLoading && !chats.length ? (
+          <p className="px-2 py-3 text-[11px] text-muted">No chats yet. Send a message to start one.</p>
+        ) : null}
+        {activeChatId === null ? (
+          <div className="rounded-xl border border-dashed border-line px-2.5 py-2 text-xs text-muted">
+            New chat
+          </div>
+        ) : null}
+        {chats.map((c) => (
+          <button
+            key={c.id}
+            type="button"
+            onClick={() => void openChat(c.id)}
+            className={`block w-full rounded-xl px-2.5 py-2 text-left transition ${
+              activeChatId === c.id ? "bg-fg text-bg" : "text-fg hover:bg-menu"
+            }`}
+          >
+            <span className="flex items-center gap-1.5">
+              {c.live ? (
+                <span
+                  className={`inline-flex h-1.5 w-1.5 shrink-0 animate-pulse rounded-full ${
+                    activeChatId === c.id ? "bg-bg" : "bg-indigo"
+                  }`}
+                />
+              ) : null}
+              <span className="truncate text-xs font-medium">{c.title || "Chat"}</span>
+            </span>
+            <span
+              className={`mt-0.5 block text-[10px] ${
+                activeChatId === c.id ? "text-bg/70" : "text-muted"
+              }`}
+            >
+              {c.live ? "Working · " : ""}
+              {c.updatedAt
+                ? new Date(c.updatedAt).toLocaleString([], {
+                    month: "short",
+                    day: "numeric",
+                    hour: "2-digit",
+                    minute: "2-digit",
+                  })
+                : ""}
+            </span>
+          </button>
+        ))}
+      </div>
+    </>
+  );
+
   return (
-    <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-bg">
+    <div className="flex min-h-0 flex-1 overflow-hidden bg-bg">
+      <aside className="hidden w-60 shrink-0 flex-col border-r border-line bg-menu/40 md:flex">
+        {chatList}
+      </aside>
+      {chatMenuOpen ? (
+        <div className="fixed inset-0 z-40 flex md:hidden">
+          <div className="flex h-full w-72 max-w-[85%] flex-col border-r border-line bg-bg">
+            {chatList}
+          </div>
+          <button
+            type="button"
+            aria-label="Close chats"
+            onClick={() => setChatMenuOpen(false)}
+            className="h-full flex-1 bg-black/50"
+          />
+        </div>
+      ) : null}
+      <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
       <div className="flex items-center justify-between gap-3 border-b border-line px-4 py-3 pr-14">
         <div className="min-w-0">
           <button type="button" onClick={onBack} className="text-xs text-muted hover:text-fg">
             ← Back
+          </button>
+          <button
+            type="button"
+            onClick={() => setChatMenuOpen(true)}
+            className="ml-3 rounded-full border border-line px-2.5 py-1 text-[11px] font-medium md:hidden"
+          >
+            Chats
           </button>
           <h1 className="text-lg font-semibold tracking-tight">AI Studio</h1>
           <p className="text-[11px] text-muted">
@@ -2906,7 +3109,9 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
       ) : null}
 
       <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-5">
-        {messages.length === 0 ? (
+        {chatLoading ? (
+          <p className="pt-10 text-center text-xs text-muted">Loading chat…</p>
+        ) : messages.length === 0 ? (
           <div className="mx-auto flex max-w-lg flex-col items-center gap-3 pt-16 text-center">
             <div className="grid h-14 w-14 place-items-center rounded-2xl bg-fg text-lg font-semibold text-bg">G</div>
             <h2 className="text-xl font-semibold">Gemini CLI harness</h2>
@@ -2957,7 +3162,7 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
             </div>
           </div>
         ))}
-        {harness && busy && harness.status !== "completed" && harness.status !== "failed" && harness.status !== "cancelled" ? (
+        {harness && busy && harness.chatId === activeChatId && harness.status !== "completed" && harness.status !== "failed" && harness.status !== "cancelled" ? (
           <div className="flex justify-start">
             <div className="w-full max-w-[min(42rem,92%)] rounded-2xl border border-line bg-menu px-4 py-3">
               <div className="mb-2 flex items-center gap-2 text-[10px] font-semibold uppercase tracking-wide text-indigo">
@@ -3020,6 +3225,8 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
         <p className="mx-auto mt-1.5 max-w-3xl text-[10px] text-muted">
           Progress and the CLI history refresh about once a second.
         </p>
+      </div>
+
       </div>
 
       {preview ? (

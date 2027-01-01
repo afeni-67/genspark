@@ -43,6 +43,7 @@ export type Job = {
   error: string;
   creditsUsed: number;
   ownerId?: string;
+  chatId?: string;
   bulkId?: string;
   targetEmails?: number;
   priority?: number;

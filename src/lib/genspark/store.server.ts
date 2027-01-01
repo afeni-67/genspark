@@ -291,6 +291,117 @@ export async function aiHistory(input: { ownerId?: string; limit?: number }): Pr
   );
 }
 
+/** User text inside a stored harness prompt. */
+function harnessPromptText(prompt: string): string {
+  const marker = prompt.lastIndexOf("User message:");
+  if (marker >= 0) return prompt.slice(marker + "User message:".length).trim();
+  return prompt.replace(/^\[model:[^\]]+\]\s*/, "").trim();
+}
+
+export type AiChatSummary = {
+  id: string;
+  title: string;
+  updatedAt: string;
+  status: Job["status"];
+  live: boolean;
+};
+
+/** Chat list for AI Studio. Jobs without a chatId become their own chat. */
+export async function aiChats(input: { ownerId?: string; limit?: number }): Promise<AiChatSummary[]> {
+  const limit = Math.min(Math.max(1, input.limit ?? 40), 80);
+  const database = await db();
+  let rows: Job[];
+  if (!database) {
+    rows = [...mem().jobs]
+      .filter((j) => j.type === "ai-agent" && (!input.ownerId || !j.ownerId || j.ownerId === input.ownerId))
+      .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))
+      .slice(0, limit * 3);
+  } else {
+    const filter: Record<string, unknown> = { type: "ai-agent" };
+    if (input.ownerId) filter.ownerId = input.ownerId;
+    const docs = await database
+      .collection<Job & { _id?: unknown }>("jobs")
+      .find(filter, { projection: { resultText: 0, steps: 0, emails: 0 } })
+      .sort({ createdAt: -1 })
+      .limit(limit * 3)
+      .toArray();
+    rows = docs.map(withoutMongoId);
+  }
+  const byChat = new Map<string, AiChatSummary>();
+  for (const job of rows) {
+    const id = job.chatId || job.id;
+    const active = job.status === "queued" || job.status === "running";
+    const text = harnessPromptText(job.prompt || "").replace(/\s+/g, " ").trim();
+    const title = (text || job.title || "Chat").slice(0, 70);
+    const existing = byChat.get(id);
+    if (!existing) {
+      byChat.set(id, {
+        id,
+        title,
+        updatedAt: job.createdAt || job.updatedAt || "",
+        status: job.status,
+        live: active,
+      });
+    } else {
+      // Rows are newest first: the earliest prompt gives the chat title.
+      existing.title = title;
+      if (active) {
+        existing.status = job.status;
+        existing.live = true;
+      }
+      if ((job.createdAt || "") > existing.updatedAt) existing.updatedAt = job.createdAt;
+    }
+  }
+  return [...byChat.values()].sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1)).slice(0, limit);
+}
+
+/** One chat with its messages (jobs) in time order. */
+export async function aiChatMessages(input: { ownerId?: string; chatId: string }): Promise<Job[]> {
+  const chatId = (input.chatId || "").slice(0, 90);
+  if (!chatId) return [];
+  const cap = (job: Job): Job => ({
+    ...job,
+    resultText: (job.resultText || "").slice(0, 30_000),
+    steps: (job.steps || []).slice(-40),
+  });
+  const database = await db();
+  if (!database) {
+    return [...mem().jobs]
+      .filter(
+        (j) =>
+          j.type === "ai-agent" &&
+          (j.chatId || j.id) === chatId &&
+          (!input.ownerId || !j.ownerId || j.ownerId === input.ownerId),
+      )
+      .sort((a, b) => (a.createdAt < b.createdAt ? -1 : 1))
+      .slice(-40)
+      .map((j) => cap(slimJob(j)));
+  }
+  const filter: Record<string, unknown> = {
+    type: "ai-agent",
+    $or: [{ chatId }, { id: chatId }],
+  };
+  if (input.ownerId) filter.ownerId = input.ownerId;
+  const rows = await database
+    .collection<Job & { _id?: unknown }>("jobs")
+    .find(filter, { projection: { resultText: 0 } })
+    .sort({ createdAt: 1 })
+    .limit(60)
+    .toArray();
+  const ids = rows.map((r) => r.id).filter(Boolean);
+  const texts = new Map<string, string>();
+  if (ids.length) {
+    const textRows = await database
+      .collection<{ id: string; resultText?: string }>("jobs")
+      .find({ id: { $in: ids } }, { projection: { id: 1, resultText: 1 } })
+      .toArray();
+    for (const t of textRows) texts.set(t.id, (t.resultText || "").slice(0, 30_000));
+  }
+  return rows.map((row) =>
+    cap(slimJob(withoutMongoId({ ...row, resultText: texts.get(row.id) || "" }))),
+  );
+}
+
 /** Lightweight job list for 0.5s live progress polling. */
 export async function progressSnapshot(input: {
   ownerId?: string;
@@ -1047,6 +1158,7 @@ export async function enqueue(input: {
   sourceText: string;
   extractMode: ExtractMode;
   ownerId?: string;
+  chatId?: string;
   bulkId?: string;
   targetEmails?: number;
   issn?: string;
@@ -1079,6 +1191,7 @@ export async function enqueue(input: {
     error: "",
     creditsUsed: cost,
     ownerId: (input.ownerId || "").slice(0, 64),
+    chatId: (input.chatId || "").slice(0, 80) || undefined,
     bulkId: (input.bulkId || "").slice(0, 64) || undefined,
     targetEmails: input.targetEmails || undefined,
     issn: input.issn ? input.issn.slice(0, 16) : undefined,
