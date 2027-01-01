@@ -728,14 +728,20 @@ let cfTickAt = 0;
 export async function cloudflareTick(force = false): Promise<void> {
   if (!isCloudflareRuntime()) return;
   const now = Date.now();
-  if (!force && now - cfTickAt < 1200) return;
-  cfTickAt = now;
-  try {
-    await runScoutCampaigns();
-  } catch {
-    /* next tick retries */
+  const scoutDue = force || now - cfTickAt >= 1200;
+  const monitorDue = now - lastEnsureAt > 20_000;
+  if (!scoutDue && !monitorDue) return;
+  if (scoutDue) {
+    cfTickAt = now;
+    try {
+      await runScoutCampaigns();
+    } catch {
+      /* next tick retries */
+    }
   }
-  if (force || now - lastEnsureAt > 20_000) {
+  // Processor control and GitHub lookups always stay on the 20s throttle so a
+  // fast pinger cannot burn the GitHub API rate limit.
+  if (monitorDue) {
     lastEnsureAt = now;
     try {
       await reclaimStaleJobs();
@@ -752,7 +758,7 @@ export async function cloudflareTick(force = false): Promise<void> {
     } catch {
       /* ignore */
     }
-    if (force || now - lastRotateAt > 20_000) {
+    if (now - lastRotateAt > 20_000) {
       lastRotateAt = now;
       try {
         await matrixRotationCheck();
