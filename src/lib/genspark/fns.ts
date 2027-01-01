@@ -14,7 +14,9 @@ import {
   startProcessors,
   refillCredits,
   snapshot,
+  cloudflareTick,
 } from "./store.server";
+import { isCloudflareRuntime } from "./runtime";
 import { parseWebsiteList } from "./shopify.server";
 import { loginUser, registerUser } from "./auth-simple.server";
 import {
@@ -313,8 +315,12 @@ export const startScoutCampaign = createServerFn({ method: "POST" })
     const { ownerId, ...rest } = data;
     const res = await scoutStartCampaign(ownerId || "public", rest);
     if (res.ok) {
-      ensureGensparkLoop();
-      void runScoutCampaigns().catch(() => {});
+      if (isCloudflareRuntime()) {
+        void cloudflareTick(true).catch(() => {});
+      } else {
+        ensureGensparkLoop();
+        void runScoutCampaigns().catch(() => {});
+      }
     }
     return res;
   });

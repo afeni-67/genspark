@@ -4,6 +4,7 @@ processor/.venv/
 .vercel/
 .grok/
 dist/
+.wrangler/
 .env
 .env.*
 !.env.example

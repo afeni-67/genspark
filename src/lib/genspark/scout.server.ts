@@ -18,6 +18,7 @@
  */
 import { createHash } from "node:crypto";
 import { MongoClient } from "mongodb";
+import { isCloudflareRuntime } from "./runtime";
 
 const COMPOSIO_BASE = "https://backend.composio.dev/api/v3.1";
 const DAILY_SLOT_LIMIT = 250;
@@ -2498,7 +2499,7 @@ let lastScoutKeepAlive = 0;
 async function maybeScoutKeepAlive(): Promise<void> {
   if (Date.now() - lastScoutKeepAlive < 10 * 60_000) return;
   lastScoutKeepAlive = Date.now();
-  const base = (process.env.RENDER_EXTERNAL_URL || process.env.WAKE_URL || "https://genspark-web.onrender.com")
+  const base = (process.env.RENDER_EXTERNAL_URL || process.env.WAKE_URL || "https://genspark-ai.pages.dev")
     .trim()
     .replace(/\/+$/, "");
   if (!/^https?:\/\//.test(base)) return;
@@ -2548,7 +2549,12 @@ async function processScoutCampaign(doc: CampaignDoc, lockToken = "mem"): Promis
   // Keep one worker loop alive for a long window so sends never stop at a
   // short cycle boundary. A slot that is paused for a long time (daily limit)
   // exits its own worker; the campaign lock is renewed while running.
-  const deadline = Date.now() + 10 * 60_000;
+  // Cloudflare has a 30s request window and 50 external fetches per request
+  // on the free plan: send a bounded batch, then let the next tick continue.
+  const cfRuntime = isCloudflareRuntime();
+  const deadline = Date.now() + (cfRuntime ? 20_000 : 10 * 60_000);
+  const maxSends = cfRuntime ? 35 : Number.MAX_SAFE_INTEGER;
+  let sendsStarted = 0;
   const bouncePaused = new Set<number>();
   const lastBounceCheck = new Map<number, number>();
   const stop = { flag: false };
@@ -2574,7 +2580,7 @@ async function processScoutCampaign(doc: CampaignDoc, lockToken = "mem"): Promis
       if (!queue.length) break;
       // Check the inbox for Gmail limit bounces in the background so it
       // never slows the 1-email-per-second-per-slot pace.
-      if (now - (lastBounceCheck.get(slot) || 0) >= 30_000) {
+      if (!cfRuntime && now - (lastBounceCheck.get(slot) || 0) >= 30_000) {
         lastBounceCheck.set(slot, now);
         void checkSlotBounces(doc.ownerId, slot).then((bounce) => {
           if (!bounce.limitHit) return;
@@ -2588,6 +2594,8 @@ async function processScoutCampaign(doc: CampaignDoc, lockToken = "mem"): Promis
       // Never send the same recipient twice: the queue excludes everyone
       // who already has a successful send in this campaign.
       if (delivered.has(to)) continue;
+      if (sendsStarted >= maxSends) break;
+      sendsStarted += 1;
       const startedAt = Date.now();
       const res = await scoutSendEmail({
         ownerId: doc.ownerId,

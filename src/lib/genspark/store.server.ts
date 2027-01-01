@@ -4,6 +4,7 @@ import { extractSource } from "./extractor";
 import { extractShopifyBatch, parseWebsiteList } from "./shopify.server";
 import { generateGeminiReply } from "./gemini-api.server";
 import { runScoutCampaigns } from "./scout.server";
+import { isCloudflareRuntime } from "./runtime";
 
 type Memory = {
   credits: number;
@@ -716,8 +717,63 @@ export function ensureGensparkLoop(): void {
   ensureLoop();
 }
 
+let cfTickAt = 0;
+
+/**
+ * One bounded tick for request-based runtimes (Cloudflare Workers / Pages).
+ * There is no long-lived process there, so requests (site polls, the tick
+ * endpoint and the GitHub Actions pinger) drive scout sending and the
+ * processor controller instead of setInterval loops.
+ */
+export async function cloudflareTick(force = false): Promise<void> {
+  if (!isCloudflareRuntime()) return;
+  const now = Date.now();
+  if (!force && now - cfTickAt < 1200) return;
+  cfTickAt = now;
+  try {
+    await runScoutCampaigns();
+  } catch {
+    /* next tick retries */
+  }
+  if (force || now - lastEnsureAt > 20_000) {
+    lastEnsureAt = now;
+    try {
+      await reclaimStaleJobs();
+    } catch {
+      /* ignore */
+    }
+    try {
+      await ensureProcessors();
+    } catch {
+      /* ignore */
+    }
+    try {
+      await keepHarnessAlive();
+    } catch {
+      /* ignore */
+    }
+    if (force || now - lastRotateAt > 20_000) {
+      lastRotateAt = now;
+      try {
+        await matrixRotationCheck();
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
+
 function ensureLoop() {
   const g = globalThis as typeof globalThis & { __gensparkLoop?: boolean; __gensparkAbortGuard?: boolean };
+  if (isCloudflareRuntime()) {
+    // No persistent timers on Cloudflare: cloudflareTick() runs on requests.
+    if (!g.__gensparkLoop) {
+      g.__gensparkLoop = true;
+      pushLog("Request-driven Cloudflare tick is active.");
+      void loadRelay();
+    }
+    return;
+  }
   if (!g.__gensparkAbortGuard) {
     g.__gensparkAbortGuard = true;
     process.on("unhandledRejection", (reason) => {

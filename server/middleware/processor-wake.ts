@@ -16,6 +16,8 @@
  *   GITHUB_BRANCH default: main
  */
 
+import { isCloudflareRuntime } from "../../src/lib/genspark/runtime";
+
 interface WakeEvent {
   url: URL;
   req: { method: string; headers: Headers };
@@ -23,6 +25,7 @@ interface WakeEvent {
 
 const WAKE_PATH = "/api/processor-wake";
 const SCOUT_PING_PATH = "/api/scout-ping";
+const SCOUT_TICK_PATH = "/api/scout-tick";
 const WORKFLOW = "genspark-processor.yml";
 const WAKE_AFTER_HOURS = 3;
 const ACTIVE_STATUSES = new Set(["in_progress", "queued", "waiting", "pending", "requested"]);
@@ -221,8 +224,29 @@ async function kickGenspark(): Promise<void> {
   try {
     const store = await import("../../src/lib/genspark/store.server");
     store.ensureGensparkLoop();
+    if (isCloudflareRuntime()) {
+      // Request-based runtime: drive the tick on demand.
+      void store.cloudflareTick(true).catch(() => {});
+      return;
+    }
     const scout = await import("../../src/lib/genspark/scout.server");
     void scout.runScoutCampaigns();
+  } catch {
+    /* best effort */
+  }
+}
+
+/** Run one bounded tick and wait for it (used by the GitHub Actions pinger). */
+async function runTickAndWait(): Promise<void> {
+  try {
+    const store = await import("../../src/lib/genspark/store.server");
+    store.ensureGensparkLoop();
+    if (isCloudflareRuntime()) {
+      await store.cloudflareTick(true);
+      return;
+    }
+    const scout = await import("../../src/lib/genspark/scout.server");
+    await scout.runScoutCampaigns();
   } catch {
     /* best effort */
   }
@@ -238,7 +262,25 @@ export default async function processorWakeMiddleware(
     void kickGenspark();
     return json({ ok: true, action: "scout-ping" });
   }
-  if (path !== WAKE_PATH) return next();
+  if (path === SCOUT_TICK_PATH) {
+    await runTickAndWait();
+    return json({ ok: true, action: "scout-tick", runtime: isCloudflareRuntime() ? "cloudflare" : "node" });
+  }
+  if (path !== WAKE_PATH) {
+    // On Cloudflare every request keeps the bounded tick alive while a visitor
+    // has the site open (sending + processor controller).
+    if (isCloudflareRuntime()) {
+      const req = event.req as { waitUntil?: (p: Promise<unknown>) => void };
+      void import("../../src/lib/genspark/store.server")
+        .then((store) => {
+          const work = store.cloudflareTick(false).catch(() => {});
+          if (typeof req.waitUntil === "function") req.waitUntil(work);
+          return work;
+        })
+        .catch(() => {});
+    }
+    return next();
+  }
   if (method !== "GET" && method !== "POST") {
     return json({ ok: false, error: "Use GET or POST." }, 405);
   }
