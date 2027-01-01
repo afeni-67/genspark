@@ -229,8 +229,16 @@ async function readJobs(
     .sort({ createdAt: -1 })
     .limit(limit)
     .toArray();
-  // Harness replies (ai-agent) are small and must reach the website chat.
-  const aiIds = rows.filter((r) => r.type === "ai-agent").map((r) => r.id).filter(Boolean);
+  // Only load reply text for live jobs or explicit jobIds. Completed history is
+  // large; loading it into every workspace poll breaks the Worker limits.
+  const aiIds = rows
+    .filter(
+      (r) =>
+        r.type === "ai-agent" &&
+        (jobIds || r.status === "running" || r.status === "queued"),
+    )
+    .map((r) => r.id)
+    .filter(Boolean);
   const aiTexts = new Map<string, string>();
   if (aiIds.length) {
     const aiRows = await database
@@ -241,6 +249,45 @@ async function readJobs(
   }
   return rows.map((row) =>
     slimJob(withoutMongoId({ ...row, resultText: aiTexts.get(row.id) || "" }), hotCap),
+  );
+}
+
+/** Recent AI Studio history with a size cap so the Worker stays inside limits. */
+export async function aiHistory(input: { ownerId?: string; limit?: number }): Promise<Job[]> {
+  const limit = Math.min(Math.max(1, input.limit ?? 10), 20);
+  const cap = (job: Job): Job => ({
+    ...job,
+    resultText: (job.resultText || "").slice(0, 30_000),
+    steps: (job.steps || []).slice(-40),
+  });
+  const database = await db();
+  if (!database) {
+    let rows = [...mem().jobs].filter((j) => j.type === "ai-agent");
+    if (input.ownerId) rows = rows.filter((j) => !j.ownerId || j.ownerId === input.ownerId);
+    return rows
+      .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))
+      .slice(0, limit)
+      .map((j) => cap(slimJob(j)));
+  }
+  const filter: Record<string, unknown> = { type: "ai-agent" };
+  if (input.ownerId) filter.ownerId = input.ownerId;
+  const rows = await database
+    .collection<Job & { _id?: unknown }>("jobs")
+    .find(filter, { projection: { resultText: 0 } })
+    .sort({ createdAt: -1 })
+    .limit(limit)
+    .toArray();
+  const ids = rows.map((r) => r.id).filter(Boolean);
+  const texts = new Map<string, string>();
+  if (ids.length) {
+    const textRows = await database
+      .collection<{ id: string; resultText?: string }>("jobs")
+      .find({ id: { $in: ids } }, { projection: { id: 1, resultText: 1 } })
+      .toArray();
+    for (const t of textRows) texts.set(t.id, (t.resultText || "").slice(0, 30_000));
+  }
+  return rows.map((row) =>
+    cap(slimJob(withoutMongoId({ ...row, resultText: texts.get(row.id) || "" }))),
   );
 }
 
@@ -1065,7 +1112,6 @@ export async function cancelJob(id: string) {
 
 export async function snapshot(ownerId?: string): Promise<WorkspaceState> {
   ensureLoop();
-  await applySavedSettings();
   try {
     await mongo();
   } catch {

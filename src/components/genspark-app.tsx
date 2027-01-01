@@ -53,6 +53,7 @@ import {
   listLiveGeminiModels,
   loginWorkspaceUser,
   registerWorkspaceUser,
+  getAiHistory,
   getGeminiKeys,
   getGeminiModels,
   getProjectSettings,
@@ -2586,7 +2587,7 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
     let stop = false;
     void (async () => {
       try {
-        const jobs = await getWorkspaceProgress({ data: { ownerId, types: ["ai-agent"] } });
+        const jobs = await getAiHistory({ data: { ownerId, limit: 12 } });
         if (stop || startedRef.current) return;
         const rows = [...(jobs || [])].sort((a, b) => (a.createdAt < b.createdAt ? -1 : 1));
         const hist: typeof messages = [];

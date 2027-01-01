@@ -1,6 +1,7 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import {
+  aiHistory,
   armRelay,
   cancelJob,
   getJobEmails as getJobEmailsStore,
@@ -200,6 +201,13 @@ export const loginWorkspaceUser = createServerFn({ method: "POST" })
   )
   .handler(async ({ data }) => loginUser(data));
 
+
+export const getAiHistory = createServerFn({ method: "GET" })
+  .validator((input: unknown) => {
+    if (input == null || input === undefined) return {};
+    return z.object({ ownerId: z.string().max(64).optional(), limit: z.number().int().min(1).max(20).optional() }).parse(input);
+  })
+  .handler(async ({ data }) => aiHistory(data || {}));
 
 export const getProjectSettings = createServerFn({ method: "GET" }).handler(async () =>
   listProjectSettings(),
