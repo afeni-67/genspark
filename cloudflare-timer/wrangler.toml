@@ -1,0 +1,6 @@
+name = "genspark-timer"
+main = "worker.js"
+compatibility_date = "2027-01-01"
+
+[triggers]
+crons = ["* * * * *"]
