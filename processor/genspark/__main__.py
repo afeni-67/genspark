@@ -360,6 +360,7 @@ def handle(job: dict, wid: str) -> None:
 
     # AI agent / Gemini CLI harness
     queue.patch(job_id, stage="Harness picked up the job", progress=12)
+    queue.step(job_id, f"Job claimed by {wid}")
     folder = tempfile.mkdtemp(prefix="genspark-agent-")
 
     # Live status pulse so the UI behaves like AI Studio while the CLI runs.
@@ -367,6 +368,16 @@ def handle(job: dict, wid: str) -> None:
 
     stopped = Event()
     began = time.time()
+
+    last_step_at = {"t": 0.0}
+
+    def on_step(text: str) -> None:
+        now = time.time()
+        # Keep steps readable: skip identical spam faster than 1.5s.
+        if text.startswith("Thinking:") and now - last_step_at["t"] < 1.0:
+            return
+        last_step_at["t"] = now
+        queue.step(job_id, text)
 
     def pulse() -> None:
         while not stopped.wait(1):
@@ -380,14 +391,18 @@ def handle(job: dict, wid: str) -> None:
     heartbeat = Thread(target=pulse, daemon=True)
     heartbeat.start()
     try:
-        text = run_gemini(job.get("prompt") or "", Path(folder))
+        queue.step(job_id, "Processor is starting the Gemini CLI harness")
+        text = run_gemini(job.get("prompt") or "", Path(folder), on_step=on_step)
         stopped.set()
         heartbeat.join(timeout=1)
+        elapsed = int(time.time() - began)
+        queue.step(job_id, f"Finished in {elapsed}s")
         queue.complete(job_id, stage="Agent finished", resultText=text, emails=[], pdfs=[])
         print(f"[{wid}] agent finished {job_id}", flush=True)
     except Exception as exc:  # noqa: BLE001
         stopped.set()
         heartbeat.join(timeout=1)
+        queue.step(job_id, f"Error: {str(exc)[:160]}")
         print(traceback.format_exc(), flush=True)
         queue.complete(
             job_id,

@@ -39,6 +39,7 @@ export type Job = {
   emailsTotal?: number;
   pdfs: string[];
   resultText: string;
+  steps?: { at: string; text: string }[];
   error: string;
   creditsUsed: number;
   ownerId?: string;

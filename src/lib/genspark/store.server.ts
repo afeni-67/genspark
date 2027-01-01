@@ -192,6 +192,7 @@ function slimJob(job: Job, hotCap = 120): Job {
     emails: emails.slice(0, cap),
     emailsTotal: typeof job.emailsTotal === "number" ? job.emailsTotal : emails.length,
     resultText: (job.resultText || "").slice(0, textCap),
+    steps: Array.isArray(job.steps) ? job.steps.slice(-80) : [],
     pdfs: Array.isArray(job.pdfs) ? job.pdfs.slice(0, 30) : [],
   };
 }
@@ -1026,6 +1027,7 @@ export async function enqueue(input: {
     emails: [] as EmailHit[],
     pdfs: [],
     resultText: "",
+    steps: [],
     error: "",
     creditsUsed: cost,
     ownerId: (input.ownerId || "").slice(0, 64),

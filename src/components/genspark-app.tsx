@@ -2115,11 +2115,12 @@ function isRealEmail(s: string): boolean {
 
 function sanitizeHarnessText(raw: string): string {
   const s = raw || "";
+  // File-marker replies can contain a full HTML document — never treat them as error pages.
+  if (/ZIP_BASE64:/.test(s) || /===\s*FILE:/i.test(s)) return s;
   // Render/Cloudflare error pages must never paint as chat
   if (/<!DOCTYPE\s+html/i.test(s) || /<html[\s>]/i.test(s) || /Bad Gateway/i.test(s) || /This service is currently unavailable/i.test(s)) {
     return "Harness or server returned an HTML error page (often a temporary 502). Retry the message — do not treat this as model output.";
   }
-  if (/ZIP_BASE64:/.test(s) || /===\s*FILE:/i.test(s)) return s;
   // strip tags for plain replies that accidentally include markup
   return s
     .replace(/<script[\s\S]*?<\/script>/gi, " ")
@@ -2149,6 +2150,8 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
     status: string;
     progress: number;
     resultText: string;
+    steps: { at: string; text: string }[];
+    startedAt: string;
   } | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
@@ -2171,7 +2174,7 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, busy, harness?.stage]);
+  }, [messages, busy, harness?.stage, harness?.steps.length]);
 
   // Poll harness job every 0.15s — near live chat speed
   useEffect(() => {
@@ -2193,6 +2196,8 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
           status: job.status,
           progress: typeof job.progress === "number" ? job.progress : 0,
           resultText: job.resultText || "",
+          steps: Array.isArray(job.steps) ? job.steps : [],
+          startedAt: job.createdAt || new Date().toISOString(),
         });
         if (job.status === "completed" || job.status === "failed" || job.status === "cancelled") {
           setMessages((prev) => {
@@ -2285,6 +2290,8 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
         status: queued.job.status,
         progress: 0,
         resultText: "",
+        steps: [],
+        startedAt: queued.job.createdAt || new Date().toISOString(),
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not queue harness job");
@@ -2322,15 +2329,15 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
   }
 
   function renderBody(text: string) {
-    if (/<!DOCTYPE\s+html/i.test(text) || /<html[\s>]/i.test(text)) {
+    const hasZip = /ZIP_BASE64:/.test(text);
+    const hasFiles = /===\s*FILE:/i.test(text);
+    if (!hasZip && !hasFiles && (/<!DOCTYPE\s+html/i.test(text) || /<html[\s>]/i.test(text))) {
       return (
         <p className="text-sm text-red-500">
           Server returned an HTML error page (502/unavailable) instead of harness output. Send the message again after deploy is healthy.
         </p>
       );
     }
-    const hasZip = /ZIP_BASE64:/.test(text);
-    const hasFiles = /===\s*FILE:/i.test(text);
     if (hasFiles || hasZip) {
       const parts = text.split(/(?====\s*FILE:)/i);
       return (
@@ -2464,6 +2471,37 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
             </div>
           </div>
         ))}
+        {harness && busy && harness.status !== "completed" && harness.status !== "failed" && harness.status !== "cancelled" ? (
+          <div className="flex justify-start">
+            <div className="w-full max-w-[min(42rem,92%)] rounded-2xl border border-line bg-menu px-4 py-3">
+              <div className="mb-2 flex items-center gap-2 text-[10px] font-semibold uppercase tracking-wide text-indigo">
+                <span className="inline-flex h-1.5 w-1.5 animate-pulse rounded-full bg-indigo" />
+                Harness · {model} · live steps
+              </div>
+              {harness.steps.length === 0 ? (
+                <p className="text-xs text-muted">Waiting for the processor to claim the job…</p>
+              ) : (
+                <ul className="space-y-1.5">
+                  {harness.steps.map((s, i) => {
+                    const t = Math.max(
+                      0,
+                      (new Date(s.at).getTime() - new Date(harness.startedAt).getTime()) / 1000,
+                    );
+                    return (
+                      <li key={i} className="flex gap-2 text-xs leading-relaxed">
+                        <span className="w-10 shrink-0 text-right font-mono text-[10px] text-muted">
+                          {t < 10 ? `${t.toFixed(1)}s` : `${Math.round(t)}s`}
+                        </span>
+                        <span className="whitespace-pre-wrap break-words">{s.text}</span>
+                      </li>
+                    );
+                  })}
+                  <li className="pl-12 text-[10px] text-muted">working…</li>
+                </ul>
+              )}
+            </div>
+          </div>
+        ) : null}
         <div ref={bottomRef} />
       </div>
 

@@ -124,6 +124,7 @@ def claim_next(worker_id: str, job_types: list[str] | None = None) -> dict[str, 
                 "claimedBy": worker_id,
                 "stage": f"Claimed by {worker_id}",
                 "progress": 8,
+                "steps": [],
                 "updatedAt": iso(),
                 "leaseUntil": lease,
             },
@@ -142,6 +143,20 @@ def patch(job_id: str, **fields: Any) -> None:
     db().jobs.update_one(
         {"id": job_id, "status": {"$nin": ["completed", "failed", "cancelled"]}},
         {"$set": fields},
+    )
+
+
+def step(job_id: str, text: str) -> None:
+    """Append one live step (at, text) to the job for the AI Studio feed."""
+    cleaned = _clean_text(text, 200)
+    if not cleaned:
+        return
+    db().jobs.update_one(
+        {"id": job_id, "status": {"$nin": ["completed", "failed", "cancelled"]}},
+        {
+            "$set": {"updatedAt": iso(), "leaseUntil": iso(now() + timedelta(minutes=4))},
+            "$push": {"steps": {"$each": [{"at": iso(), "text": cleaned}], "$slice": -80}},
+        },
     )
 
 
