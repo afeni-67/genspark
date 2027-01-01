@@ -2216,10 +2216,12 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
         }
       } catch {
         /* ignore */
+      } finally {
+        inFlight = false;
       }
     };
     void tick();
-    const id = window.setInterval(() => void tick(), 150);
+    const id = window.setInterval(() => void tick(), 700);
     return () => {
       stop = true;
       window.clearInterval(id);
@@ -2274,6 +2276,9 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
         },
       });
 
+      if (!queued?.job?.id) {
+        throw new Error("The server did not accept the job. Please send the message again.");
+      }
       setHarness({
         jobId: queued.job.id,
         stage: queued.job.stage || "queued",
@@ -2489,7 +2494,7 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
           </button>
         </div>
         <p className="mx-auto mt-1.5 max-w-3xl text-[10px] text-muted">
-          Strict harness mode: every prompt is an ai-agent job. Progress and reply refresh every 0.15s.
+          Strict harness mode: every prompt is an ai-agent job. Progress and reply refresh about once a second.
         </p>
       </div>
     </div>

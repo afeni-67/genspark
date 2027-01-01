@@ -19,6 +19,7 @@
 import { createHash } from "node:crypto";
 import { MongoClient } from "mongodb";
 import { isCloudflareRuntime } from "./runtime";
+import { currentMongoScope } from "./mongo-scope.server";
 
 const COMPOSIO_BASE = "https://backend.composio.dev/api/v3.1";
 const DAILY_SLOT_LIMIT = 250;
@@ -226,20 +227,36 @@ let clientPromise: Promise<MongoClient | null> | null = null;
 let clientUri = "";
 let replyIndexReady: Promise<unknown> | null = null;
 
+function connectScoutClient(uri: string, scope?: { clients: Set<MongoClient> }): Promise<MongoClient | null> {
+  return new MongoClient(uri, {
+    serverSelectionTimeoutMS: 6000,
+    connectTimeoutMS: 6000,
+  })
+    .connect()
+    .then((c) => {
+      scope?.clients.add(c);
+      return c;
+    })
+    .catch(() => null);
+}
+
 async function getClient(): Promise<MongoClient | null> {
   const uri = process.env.MONGODB_URI?.trim();
   if (!uri) return null;
   try {
+    if (isCloudflareRuntime()) {
+      // Workers: one connection per request, never reused across requests.
+      const scope = currentMongoScope();
+      if (scope) {
+        if (!scope.scout) scope.scout = connectScoutClient(uri, scope);
+        return await scope.scout;
+      }
+      return await connectScoutClient(uri);
+    }
     if (!clientPromise || clientUri !== uri) {
       clientUri = uri;
       replyIndexReady = null;
-      clientPromise = new MongoClient(uri, {
-        serverSelectionTimeoutMS: 6000,
-        connectTimeoutMS: 6000,
-      })
-        .connect()
-        .then((c) => c)
-        .catch(() => null);
+      clientPromise = connectScoutClient(uri);
     }
     return await clientPromise;
   } catch {
@@ -2702,7 +2719,7 @@ export async function runScoutCampaigns(): Promise<void> {
         await releaseCampaignLock(doc.ownerId, lock);
       }
     }
-    void maybeScoutKeepAlive();
+    void maybeScoutKeepAlive().catch(() => {});
   } finally {
     scoutTickRunning = false;
   }

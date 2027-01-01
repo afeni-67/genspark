@@ -5,6 +5,7 @@ import { extractShopifyBatch, parseWebsiteList } from "./shopify.server";
 import { generateGeminiReply } from "./gemini-api.server";
 import { runScoutCampaigns } from "./scout.server";
 import { isCloudflareRuntime } from "./runtime";
+import { currentMongoScope } from "./mongo-scope.server";
 
 type Memory = {
   credits: number;
@@ -80,40 +81,56 @@ function applyMongoUri(uri: string) {
   }
 }
 
+async function connectStoreClient(uri: string): Promise<MongoClient | null> {
+  try {
+    const client = new MongoClient(uri, {
+      serverSelectionTimeoutMS: 8000,
+      connectTimeoutMS: 8000,
+      socketTimeoutMS: 45000,
+      maxPoolSize: 5,
+      minPoolSize: 0,
+      maxIdleTimeMS: 60_000,
+      retryWrites: true,
+      retryReads: true,
+    });
+    await client.connect();
+    const db = client.db(process.env.MONGODB_DB || "genspark");
+    await db.collection("jobs").createIndex({ status: 1, createdAt: 1 });
+    await db.collection("workers").createIndex({ lastSeen: 1 });
+    mem().queue = "mongodb";
+    mem().mongoError = "";
+    pushLog("Connected the queue to MongoDB");
+    return client;
+  } catch (err) {
+    mem().queue = "memory";
+    mem().mongoError = (err instanceof Error ? err.message : "MongoDB connection failed").replace(
+      /\/\/[^@\s]+@/g,
+      "//***@",
+    );
+    pushLog(`MongoDB unavailable — preview queue only (${mem().mongoError})`);
+    return null;
+  }
+}
+
 async function mongo(): Promise<MongoClient | null> {
   const uri = process.env.MONGODB_URI;
   if (!uri) return null;
-  if (!clientPromise) {
-    clientPromise = (async () => {
-      try {
-        const client = new MongoClient(uri, {
-          serverSelectionTimeoutMS: 8000,
-          connectTimeoutMS: 8000,
-          socketTimeoutMS: 45000,
-          maxPoolSize: 5,
-          minPoolSize: 0,
-          maxIdleTimeMS: 60_000,
-          retryWrites: true,
-          retryReads: true,
+  if (isCloudflareRuntime()) {
+    // Workers: one connection per request, never reused across requests.
+    const scope = currentMongoScope();
+    if (scope) {
+      if (!scope.store) {
+        scope.store = connectStoreClient(uri).then((client) => {
+          if (client) scope.clients.add(client);
+          return client;
         });
-        await client.connect();
-        const db = client.db(process.env.MONGODB_DB || "genspark");
-        await db.collection("jobs").createIndex({ status: 1, createdAt: 1 });
-        await db.collection("workers").createIndex({ lastSeen: 1 });
-        mem().queue = "mongodb";
-        mem().mongoError = "";
-        pushLog("Connected the queue to MongoDB");
-        return client;
-      } catch (err) {
-        mem().queue = "memory";
-        mem().mongoError = (err instanceof Error ? err.message : "MongoDB connection failed").replace(
-          /\/\/[^@\s]+@/g,
-          "//***@",
-        );
-        pushLog(`MongoDB unavailable — preview queue only (${mem().mongoError})`);
-        return null;
       }
-    })();
+      return scope.store;
+    }
+    return connectStoreClient(uri);
+  }
+  if (!clientPromise) {
+    clientPromise = connectStoreClient(uri);
   }
   return clientPromise;
 }
@@ -718,54 +735,60 @@ export function ensureGensparkLoop(): void {
 }
 
 let cfTickAt = 0;
+let cfTickBusy = false;
 
 /**
  * One bounded tick for request-based runtimes (Cloudflare Workers / Pages).
- * There is no long-lived process there, so requests (site polls, the tick
- * endpoint and the GitHub Actions pinger) drive scout sending and the
- * processor controller instead of setInterval loops.
+ * There is no long-lived process there, so the Cloudflare Worker cron drives
+ * this through /api/scout-tick instead of setInterval loops.
  */
 export async function cloudflareTick(force = false): Promise<void> {
   if (!isCloudflareRuntime()) return;
+  if (cfTickBusy) return;
   const now = Date.now();
   const scoutDue = force || now - cfTickAt >= 1200;
   const monitorDue = now - lastEnsureAt > 20_000;
   if (!scoutDue && !monitorDue) return;
-  if (scoutDue) {
-    cfTickAt = now;
-    try {
-      await runScoutCampaigns();
-    } catch {
-      /* next tick retries */
-    }
-  }
-  // Processor control and GitHub lookups always stay on the 20s throttle so a
-  // fast pinger cannot burn the GitHub API rate limit.
-  if (monitorDue) {
-    lastEnsureAt = now;
-    try {
-      await reclaimStaleJobs();
-    } catch {
-      /* ignore */
-    }
-    try {
-      await ensureProcessors();
-    } catch {
-      /* ignore */
-    }
-    try {
-      await keepHarnessAlive();
-    } catch {
-      /* ignore */
-    }
-    if (now - lastRotateAt > 20_000) {
-      lastRotateAt = now;
+  cfTickBusy = true;
+  try {
+    if (scoutDue) {
+      cfTickAt = now;
       try {
-        await matrixRotationCheck();
+        await runScoutCampaigns();
+      } catch {
+        /* next tick retries */
+      }
+    }
+    // Processor control and GitHub lookups always stay on the 20s throttle so a
+    // fast pinger cannot burn the GitHub API rate limit.
+    if (monitorDue) {
+      lastEnsureAt = now;
+      try {
+        await reclaimStaleJobs();
       } catch {
         /* ignore */
       }
+      try {
+        await ensureProcessors();
+      } catch {
+        /* ignore */
+      }
+      try {
+        await keepHarnessAlive();
+      } catch {
+        /* ignore */
+      }
+      if (now - lastRotateAt > 20_000) {
+        lastRotateAt = now;
+        try {
+          await matrixRotationCheck();
+        } catch {
+          /* ignore */
+        }
+      }
     }
+  } finally {
+    cfTickBusy = false;
   }
 }
 
@@ -776,7 +799,7 @@ function ensureLoop() {
     if (!g.__gensparkLoop) {
       g.__gensparkLoop = true;
       pushLog("Request-driven Cloudflare tick is active.");
-      void loadRelay();
+      void loadRelay().catch(() => {});
     }
     return;
   }

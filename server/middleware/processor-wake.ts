@@ -17,6 +17,7 @@
  */
 
 import { isCloudflareRuntime } from "../../src/lib/genspark/runtime";
+import { withMongoScope } from "../../src/lib/genspark/mongo-scope.server";
 
 interface WakeEvent {
   url: URL;
@@ -259,34 +260,26 @@ export default async function processorWakeMiddleware(
   const method = (event.req.method || "GET").toUpperCase();
   const path = event.url.pathname;
   if (path === SCOUT_PING_PATH) {
-    void kickGenspark();
+    void withMongoScope(() => kickGenspark());
     return json({ ok: true, action: "scout-ping" });
   }
   if (path === SCOUT_TICK_PATH) {
-    await runTickAndWait();
+    await withMongoScope(() => runTickAndWait());
     return json({ ok: true, action: "scout-tick", runtime: isCloudflareRuntime() ? "cloudflare" : "node" });
   }
   if (path !== WAKE_PATH) {
-    // On Cloudflare every request keeps the bounded tick alive while a visitor
-    // has the site open (sending + processor controller).
-    if (isCloudflareRuntime()) {
-      const req = event.req as { waitUntil?: (p: Promise<unknown>) => void };
-      void import("../../src/lib/genspark/store.server")
-        .then((store) => {
-          const work = store.cloudflareTick(false).catch(() => {});
-          if (typeof req.waitUntil === "function") req.waitUntil(work);
-          return work;
-        })
-        .catch(() => {});
-    }
-    return next();
+    // The Cloudflare Worker cron drives the tick through /api/scout-tick.
+    // Page and server-function requests stay pure so chat actions never
+    // share a Worker invocation with background sending work. Every request
+    // gets its own MongoDB scope (Workers cannot reuse sockets across requests).
+    return withMongoScope(() => next());
   }
   if (method !== "GET" && method !== "POST") {
     return json({ ok: false, error: "Use GET or POST." }, 405);
   }
-  void kickGenspark();
+  void withMongoScope(() => kickGenspark());
   try {
-    return await handleWake();
+    return await withMongoScope(() => handleWake());
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     return json({ ok: false, error: "Wake check failed", detail: message.slice(0, 240) }, 500);
