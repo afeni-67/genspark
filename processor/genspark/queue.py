@@ -151,6 +151,10 @@ def step(job_id: str, text: str) -> None:
     cleaned = _clean_text(text, 200)
     if not cleaned:
         return
+    last = db().jobs.find_one({"id": job_id}, {"steps": {"$slice": -1}})
+    prev = (last or {}).get("steps") or []
+    if prev and isinstance(prev[-1], dict) and prev[-1].get("text") == cleaned:
+        return
     db().jobs.update_one(
         {"id": job_id, "status": {"$nin": ["completed", "failed", "cancelled"]}},
         {
