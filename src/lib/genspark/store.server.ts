@@ -1052,7 +1052,6 @@ export async function enqueue(input: {
   issn?: string;
 }): Promise<{ job: Job; note: string }> {
   ensureLoop();
-  await applySavedSettings();
   // Credits are informational only — no hard limit.
   const cost = input.type === "email-extraction" || input.type === "shopify-extraction" ? 2 : 1;
   const credits = await getCredits();
