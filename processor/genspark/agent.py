@@ -318,9 +318,9 @@ def run_gemini(prompt: str, workspace: Path, model: str | None = None, on_step=N
     )
 
     try:
-        max_keys = max(1, int(os.environ.get("GEMINI_MAX_KEYS") or 6))
+        max_keys = max(1, int(os.environ.get("GEMINI_MAX_KEYS") or 30))
     except ValueError:
-        max_keys = 6
+        max_keys = 30
     try:
         per_key_timeout = max(30, int(os.environ.get("GEMINI_KEY_TIMEOUT") or 140))
     except ValueError:

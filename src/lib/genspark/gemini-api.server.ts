@@ -7,14 +7,22 @@ import { MongoClient } from "mongodb";
 const BASE = "https://generativelanguage.googleapis.com/v1beta";
 
 async function loadKeys(): Promise<string[]> {
-  const fromEnv = (process.env.GEMINI_API_KEYS || process.env.GEMINI_API_KEY || "")
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
-  if (fromEnv.length) return fromEnv;
+  // Merge environment keys with keys saved in the Gemini API keys table.
+  const keys: string[] = [];
+  const seen = new Set<string>();
+  const add = (raw: string) => {
+    const k = raw.trim();
+    if (k && !seen.has(k)) {
+      seen.add(k);
+      keys.push(k);
+    }
+  };
+  for (const k of (process.env.GEMINI_API_KEYS || process.env.GEMINI_API_KEY || "").split(",")) {
+    add(k);
+  }
 
   const uri = process.env.MONGODB_URI;
-  if (!uri) return [];
+  if (!uri) return keys;
   const client = new MongoClient(uri, { serverSelectionTimeoutMS: 8000 });
   try {
     await client.connect();
@@ -22,9 +30,12 @@ async function loadKeys(): Promise<string[]> {
     const rows = await db
       .collection<{ key: string; enabled?: boolean }>("gemini_keys")
       .find({ enabled: { $ne: false } })
-      .limit(30)
+      .limit(50)
       .toArray();
-    return rows.map((r) => (r.key || "").trim()).filter(Boolean);
+    for (const r of rows) add(r.key || "");
+    return keys;
+  } catch {
+    return keys;
   } finally {
     await client.close();
   }

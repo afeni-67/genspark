@@ -28,6 +28,10 @@ import {
 } from "./gemini-keys.server";
 import { fetchGeminiModels, generateGeminiReply } from "./gemini-api.server";
 import {
+  listProjectSettings,
+  saveProjectSetting as saveProjectSettingStore,
+} from "./settings.server";
+import {
   runScoutCampaigns,
   scoutConnectGmail,
   scoutDateLists,
@@ -196,6 +200,16 @@ export const loginWorkspaceUser = createServerFn({ method: "POST" })
   )
   .handler(async ({ data }) => loginUser(data));
 
+
+export const getProjectSettings = createServerFn({ method: "GET" }).handler(async () =>
+  listProjectSettings(),
+);
+
+export const saveProjectSetting = createServerFn({ method: "POST" })
+  .validator((input: unknown) =>
+    z.object({ name: z.string().min(2).max(64), value: z.string().max(4000) }).parse(input),
+  )
+  .handler(async ({ data }) => saveProjectSettingStore(data));
 
 export const getGeminiModels = createServerFn({ method: "GET" }).handler(async () => listGeminiModels());
 

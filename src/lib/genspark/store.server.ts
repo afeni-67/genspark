@@ -6,6 +6,7 @@ import { generateGeminiReply } from "./gemini-api.server";
 import { runScoutCampaigns } from "./scout.server";
 import { isCloudflareRuntime } from "./runtime";
 import { currentMongoScope } from "./mongo-scope.server";
+import { applySavedSettings } from "./settings.server";
 
 type Memory = {
   credits: number;
@@ -1004,6 +1005,7 @@ export async function enqueue(input: {
   issn?: string;
 }): Promise<{ job: Job; note: string }> {
   ensureLoop();
+  await applySavedSettings();
   // Credits are informational only — no hard limit.
   const cost = input.type === "email-extraction" || input.type === "shopify-extraction" ? 2 : 1;
   const credits = await getCredits();
@@ -1018,7 +1020,7 @@ export async function enqueue(input: {
     sourceText: input.sourceText.slice(0, 80_000),
     extractMode: input.extractMode,
     status: "queued",
-    stage: "Waiting in the queue",
+    stage: input.type === "ai-agent" ? "Sending" : "Waiting in the queue",
     progress: 0,
     claimedBy: "",
     attempts: 0,
@@ -1039,7 +1041,10 @@ export async function enqueue(input: {
   // Track spend but never block the queue
   await setCredits(Math.max(0, credits - cost));
   await writeJob(job);
-  const note = "Queued. Matrix workers claim from Mongo — no restart needed.";
+  const note =
+    input.type === "ai-agent"
+      ? "Sending."
+      : "Queued. Matrix workers claim from Mongo — no restart needed.";
   pushLog(`${note} (${job.id})`);
   // Never block the API on GitHub dispatch — workers claim from Mongo.
   void ensureProcessors().catch(() => {});
@@ -1060,6 +1065,7 @@ export async function cancelJob(id: string) {
 
 export async function snapshot(ownerId?: string): Promise<WorkspaceState> {
   ensureLoop();
+  await applySavedSettings();
   try {
     await mongo();
   } catch {
@@ -1275,6 +1281,7 @@ async function loadRelay() {
 
 export async function armRelay(input: { token: string; repo: string; branch: string; mongoUri: string }): Promise<RelayPublic> {
   ensureLoop();
+  await applySavedSettings();
   const token = input.token.trim();
   const repo = input.repo.trim();
   const branch = input.branch.trim() || "main";

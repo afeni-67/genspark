@@ -96,6 +96,12 @@ async function isEmailMatrixRun(token: string, repoPath: string, run: RunRow): P
 }
 
 async function handleWake(): Promise<Response> {
+  try {
+    const { applySavedSettings } = await import("../../src/lib/genspark/settings.server");
+    await applySavedSettings();
+  } catch {
+    /* keep server env */
+  }
   const token = (process.env.GITHUB_TOKEN || "").trim();
   const repo = (process.env.GITHUB_REPO || "afeni-67/genspark").trim();
   const branch = (process.env.GITHUB_BRANCH || "main").trim() || "main";

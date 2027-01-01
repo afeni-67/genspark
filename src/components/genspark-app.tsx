@@ -55,6 +55,8 @@ import {
   registerWorkspaceUser,
   getGeminiKeys,
   getGeminiModels,
+  getProjectSettings,
+  saveProjectSetting,
   addWorkspaceGeminiKey,
   removeWorkspaceGeminiKey,
   toggleWorkspaceGeminiKey,
@@ -378,7 +380,7 @@ export function GensparkApp({ initialView = "home", initialJobId }: { initialVie
       });
       if (note) {
         pushAssistant(
-          `${note}\n\nThe running processor is left alone. This job sits in the queue until that same worker claims it.`,
+          `${note}\n\nThe running processor is left alone. Your job is sent to it.`,
         );
       }
       return;
@@ -474,6 +476,7 @@ export function GensparkApp({ initialView = "home", initialJobId }: { initialVie
       />
 
       <div className="relative flex min-w-0 flex-1 flex-col">
+        <SettingsGear />
         {view === "home" ? (
           <Home
             theme={theme}
@@ -902,7 +905,7 @@ function Home({
 }) {
   return (
     <div className="relative min-h-0 flex-1 overflow-y-auto pb-20 md:pb-8">
-      <div className="absolute right-3 top-3 z-10 flex items-start gap-2 sm:right-6 sm:top-4">
+      <div className="absolute right-16 top-3 z-10 flex items-start gap-2 sm:right-20 sm:top-4">
         <button
           type="button"
           aria-label={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
@@ -1211,7 +1214,7 @@ function Chat({
 }) {
   return (
     <div className="flex min-h-0 flex-1 flex-col pb-16 md:pb-0">
-      <header className="flex items-center gap-1 px-2 py-2 sm:px-4">
+      <header className="flex items-center gap-1 px-2 py-2 pr-14 sm:px-4 sm:pr-16">
         <button type="button" aria-label="Back" onClick={onBack} className="grid size-10 place-items-center text-muted">
           ‹
         </button>
@@ -1245,7 +1248,7 @@ function Chat({
 
       <div ref={scroller} className="min-h-0 flex-1 overflow-y-auto px-4 py-4 sm:px-8">
         <div className="mx-auto flex w-full max-w-3xl flex-col gap-4">
-          {messages.length === 0 ? <p className="text-sm text-muted">Ask for an extraction. If a processor is already running, the job only queues.</p> : null}
+          {messages.length === 0 ?           <p className="text-sm text-muted">Ask for an extraction or a build.</p> : null}
           {messages.map((message, index) => (
             <div key={`${message.role}-${index}`} className={message.role === "user" ? "flex justify-end" : ""}>
               <div
@@ -1344,7 +1347,7 @@ function JobCard({ job, onDownload, onCancel }: { job: Job; onDownload: () => vo
     <section className="rounded-2xl border border-line bg-surface p-4 text-sm">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <p className="font-medium">
-          {job.title} · <span className="uppercase tracking-wide text-muted">{job.status}</span>
+          {job.title} · <span className="uppercase tracking-wide text-muted">{statusLabel(job.status)}</span>
         </p>
         <div className="flex gap-2">
           {job.emails.length > 0 ? (
@@ -1414,7 +1417,7 @@ function Library({
         <ul className="mt-5 flex flex-col gap-3">
           {jobs.length === 0 ? (
             <li className="rounded-2xl border border-dashed border-line px-4 py-8 text-sm text-muted">
-              No jobs for this account yet. Open <span className="font-medium">Extract Email</span>, run a bulk/issue job, then return here. Sign in with the same account that queued the job.
+              No jobs for this account yet. Open <span className="font-medium">Extract Email</span> or <span className="font-medium">AI Studio</span>, send a request, then return here.
             </li>
           ) : null}
           {jobs.map((job) => (
@@ -1434,7 +1437,7 @@ function Library({
                 </span>
               </div>
               <p className="mt-1 text-sm text-muted">
-                {job.status} · {job.stage}
+                {statusLabel(job.status)} · {job.stage}
               </p>
               <p className="mt-1 text-sm font-medium">
                 {(job.emailsTotal ?? (job.emails || []).length)} email{(job.emailsTotal ?? (job.emails || []).length) === 1 ? "" : "s"}
@@ -1455,6 +1458,340 @@ function Library({
             </li>
           ))}
         </ul>
+      </div>
+    </div>
+  );
+}
+
+type GeminiKeyPublic = {
+  id: string;
+  label: string;
+  tail: string;
+  enabled: boolean;
+  totalTokens: number;
+  models: { id: string; name: string; dailyTokenLimit: number; usedToday: number; callsToday: number; remaining: number }[];
+};
+
+function SettingsGear() {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <button
+        type="button"
+        aria-label="Project settings"
+        title="Project settings and Gemini API keys"
+        onClick={() => setOpen(true)}
+        className="fixed right-3 top-3 z-40 grid size-10 place-items-center rounded-full border border-line bg-surface text-fg shadow-lg hover:bg-surface-2"
+      >
+        <Settings className="size-4" />
+      </button>
+      {open ? <SettingsModal onClose={() => setOpen(false)} /> : null}
+    </>
+  );
+}
+
+function SettingsModal({ onClose }: { onClose: () => void }) {
+  const [rows, setRows] = useState<{ name: string; set: boolean; source: string; tail: string }[]>([]);
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [newName, setNewName] = useState("");
+  const [newValue, setNewValue] = useState("");
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState("");
+  const [keys, setKeys] = useState<GeminiKeyPublic[]>([]);
+  const [keyLabel, setKeyLabel] = useState("");
+  const [keyValue, setKeyValue] = useState("");
+  const [keyNote, setKeyNote] = useState("");
+  const [keyBusy, setKeyBusy] = useState(false);
+
+  async function refreshProject() {
+    try {
+      setRows(await getProjectSettings());
+    } catch (err) {
+      setNote(err instanceof Error ? err.message : "Could not load project settings.");
+    }
+  }
+
+  async function refreshKeys() {
+    try {
+      setKeys((await getGeminiKeys()) as GeminiKeyPublic[]);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  useEffect(() => {
+    void refreshProject();
+    void refreshKeys();
+  }, []);
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  async function saveVar(name: string, value: string) {
+    if (!name.trim()) return;
+    setBusy(name);
+    setNote("");
+    try {
+      await saveProjectSetting({ data: { name: name.trim(), value: value.trim() } });
+      setDrafts((prev) => ({ ...prev, [name]: "" }));
+      await refreshProject();
+      setNote(value.trim() ? `${name} saved.` : `${name} cleared.`);
+    } catch (err) {
+      setNote(err instanceof Error ? err.message : "Could not save variable.");
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function addKey() {
+    if (keyValue.trim().length < 20) return;
+    setKeyBusy(true);
+    setKeyNote("");
+    try {
+      await addWorkspaceGeminiKey({ data: { key: keyValue.trim(), label: keyLabel.trim() || undefined } });
+      setKeyValue("");
+      setKeyLabel("");
+      setKeyNote("Key added. The Gemini CLI will rotate it with the other keys.");
+      await refreshKeys();
+    } catch (err) {
+      setKeyNote(err instanceof Error ? err.message : "Could not add key.");
+    } finally {
+      setKeyBusy(false);
+    }
+  }
+
+  const activeKeys = keys.filter((k) => k.enabled).length;
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/60 p-3 sm:p-6" onClick={onClose}>
+      <div
+        className="my-auto w-full max-w-3xl overflow-hidden rounded-3xl border border-line bg-bg text-fg shadow-2xl"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <div className="flex items-center justify-between gap-3 border-b border-line px-4 py-3">
+          <div>
+            <h2 className="text-lg font-semibold">Project settings</h2>
+            <p className="text-[11px] text-muted">Secrets stay on the server. Saved values are used when the server env does not set them.</p>
+          </div>
+          <button type="button" onClick={onClose} aria-label="Close settings" className="grid size-9 place-items-center rounded-full border border-line">
+            <X className="size-4" />
+          </button>
+        </div>
+
+        <div className="max-h-[75vh] space-y-6 overflow-y-auto p-4">
+          <section>
+            <h3 className="text-sm font-semibold">Project secrets · environment variables</h3>
+            {note ? <p className="mt-1 text-xs text-muted">{note}</p> : null}
+            <div className="mt-2 overflow-x-auto">
+              <table className="w-full min-w-[520px] border-collapse text-left text-xs">
+                <thead className="text-[10px] uppercase tracking-wide text-muted">
+                  <tr>
+                    <th className="pb-2 pr-2 font-medium">Variable</th>
+                    <th className="pb-2 pr-2 font-medium">Value</th>
+                    <th className="pb-2 font-medium">Status</th>
+                    <th className="pb-2" />
+                  </tr>
+                </thead>
+                <tbody>
+                  {rows.map((row) => (
+                    <tr key={row.name} className="border-t border-line align-middle">
+                      <td className="py-2 pr-2 font-mono text-[11px]">{row.name}</td>
+                      <td className="py-2 pr-2">
+                        <input
+                          type="password"
+                          autoComplete="off"
+                          value={drafts[row.name] || ""}
+                          onChange={(event) => setDrafts((prev) => ({ ...prev, [row.name]: event.target.value }))}
+                          placeholder={row.set ? `${row.source === "server" ? "Set on server" : "Saved"} · ${row.tail} — paste to replace` : "Paste value"}
+                          className="h-9 w-full min-w-[180px] rounded-lg border border-line bg-menu px-2 text-xs outline-none focus:border-indigo"
+                        />
+                      </td>
+                      <td className="whitespace-nowrap py-2 pr-2 text-muted">
+                        {row.set ? (row.source === "server" ? "Set on server" : "Saved") : "Not set"}
+                      </td>
+                      <td className="whitespace-nowrap py-2">
+                        <div className="flex gap-1.5">
+                          <button
+                            type="button"
+                            disabled={busy === row.name || !(drafts[row.name] || "").trim()}
+                            onClick={() => void saveVar(row.name, drafts[row.name] || "")}
+                            className="rounded-full bg-fg px-3 py-1 text-[11px] font-medium text-bg disabled:opacity-40"
+                          >
+                            {busy === row.name ? "Saving…" : "Save"}
+                          </button>
+                          {row.source === "saved" ? (
+                            <button
+                              type="button"
+                              disabled={busy === row.name}
+                              onClick={() => void saveVar(row.name, "")}
+                              className="rounded-full border border-line px-3 py-1 text-[11px] text-red-500"
+                            >
+                              Remove
+                            </button>
+                          ) : null}
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                  <tr className="border-t border-line">
+                    <td className="py-2 pr-2">
+                      <input
+                        value={newName}
+                        onChange={(event) => setNewName(event.target.value.toUpperCase())}
+                        placeholder="NEW_VARIABLE"
+                        className="h-9 w-full rounded-lg border border-line bg-menu px-2 font-mono text-[11px] outline-none focus:border-indigo"
+                      />
+                    </td>
+                    <td className="py-2 pr-2">
+                      <input
+                        type="password"
+                        autoComplete="off"
+                        value={newValue}
+                        onChange={(event) => setNewValue(event.target.value)}
+                        placeholder="Value"
+                        className="h-9 w-full rounded-lg border border-line bg-menu px-2 text-xs outline-none focus:border-indigo"
+                      />
+                    </td>
+                    <td className="py-2 pr-2 text-muted">New</td>
+                    <td className="py-2">
+                      <button
+                        type="button"
+                        disabled={!newName.trim() || !newValue.trim() || busy === newName.trim()}
+                        onClick={() => {
+                          const name = newName.trim();
+                          const value = newValue.trim();
+                          setBusy(name);
+                          void (async () => {
+                            try {
+                              await saveProjectSetting({ data: { name, value } });
+                              setNewName("");
+                              setNewValue("");
+                              await refreshProject();
+                              setNote(`${name} saved.`);
+                            } catch (err) {
+                              setNote(err instanceof Error ? err.message : "Could not save variable.");
+                            } finally {
+                              setBusy("");
+                            }
+                          })();
+                        }}
+                        className="rounded-full border border-line px-3 py-1 text-[11px]"
+                      >
+                        Add
+                      </button>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <section>
+            <h3 className="text-sm font-semibold">My Gemini API keys</h3>
+            <p className="mt-1 text-xs text-muted">
+              {activeKeys} active key{activeKeys === 1 ? "" : "s"}. The Gemini CLI and model list use all active keys and mix them — it picks the key with the most remaining daily tokens.
+            </p>
+            {keyNote ? <p className="mt-1 text-xs text-muted">{keyNote}</p> : null}
+            <div className="mt-2 overflow-x-auto">
+              <table className="w-full min-w-[520px] border-collapse text-left text-xs">
+                <thead className="text-[10px] uppercase tracking-wide text-muted">
+                  <tr>
+                    <th className="pb-2 pr-2 font-medium">Label</th>
+                    <th className="pb-2 pr-2 font-medium">Key</th>
+                    <th className="pb-2 pr-2 font-medium">Used today</th>
+                    <th className="pb-2 pr-2 font-medium">Status</th>
+                    <th className="pb-2" />
+                  </tr>
+                </thead>
+                <tbody>
+                  {keys.map((k) => {
+                    const usedToday = k.models.reduce((sum, m) => sum + m.usedToday, 0);
+                    return (
+                      <tr key={k.id} className="border-t border-line align-middle">
+                        <td className="py-2 pr-2 font-medium">{k.label}</td>
+                        <td className="py-2 pr-2 font-mono text-[11px] text-muted">{k.tail}</td>
+                        <td className="whitespace-nowrap py-2 pr-2 text-muted">{usedToday.toLocaleString()} tok · {k.totalTokens.toLocaleString()} total</td>
+                        <td className="whitespace-nowrap py-2 pr-2">
+                          <span className={k.enabled ? "text-green-500" : "text-muted"}>{k.enabled ? "Active" : "Off"}</span>
+                        </td>
+                        <td className="whitespace-nowrap py-2">
+                          <div className="flex gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                void (async () => {
+                                  await toggleWorkspaceGeminiKey({ data: { id: k.id, enabled: !k.enabled } });
+                                  await refreshKeys();
+                                })();
+                              }}
+                              className="rounded-full border border-line px-3 py-1 text-[11px]"
+                            >
+                              {k.enabled ? "Disable" : "Enable"}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                void (async () => {
+                                  await removeWorkspaceGeminiKey({ data: { id: k.id } });
+                                  await refreshKeys();
+                                })();
+                              }}
+                              className="rounded-full border border-line px-3 py-1 text-[11px] text-red-500"
+                            >
+                              Remove
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                  {keys.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="py-3 text-muted">No keys saved here yet. Add one below.</td>
+                    </tr>
+                  ) : null}
+                  <tr className="border-t border-line">
+                    <td className="py-2 pr-2">
+                      <input
+                        value={keyLabel}
+                        onChange={(event) => setKeyLabel(event.target.value)}
+                        placeholder="Label (optional)"
+                        className="h-9 w-full rounded-lg border border-line bg-menu px-2 text-xs outline-none focus:border-indigo"
+                      />
+                    </td>
+                    <td className="py-2 pr-2">
+                      <input
+                        type="password"
+                        autoComplete="off"
+                        value={keyValue}
+                        onChange={(event) => setKeyValue(event.target.value)}
+                        placeholder="AIza… API key"
+                        className="h-9 w-full rounded-lg border border-line bg-menu px-2 text-xs outline-none focus:border-indigo"
+                      />
+                    </td>
+                    <td className="py-2 pr-2 text-muted">New</td>
+                    <td className="py-2 pr-2" />
+                    <td className="py-2">
+                      <button
+                        type="button"
+                        disabled={keyBusy || keyValue.trim().length < 20}
+                        onClick={() => void addKey()}
+                        className="rounded-full bg-fg px-3 py-1 text-[11px] font-medium text-bg disabled:opacity-40"
+                      >
+                        {keyBusy ? "Saving…" : "Add key"}
+                      </button>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </div>
       </div>
     </div>
   );
@@ -2134,6 +2471,22 @@ function sanitizeHarnessText(raw: string): string {
     .trim();
 }
 
+function statusLabel(status: string): string {
+  if (status === "queued") return "Sending";
+  if (status === "running") return "Working";
+  if (status === "completed") return "Done";
+  if (status === "failed") return "Failed";
+  if (status === "cancelled") return "Cancelled";
+  return status;
+}
+
+/** Get back the user's text from a stored harness prompt. */
+function extractHarnessPrompt(prompt: string): string {
+  const marker = prompt.lastIndexOf("User message:");
+  if (marker >= 0) return prompt.slice(marker + "User message:".length).trim();
+  return prompt.replace(/^\[model:[^\]]+\]\s*/, "").trim();
+}
+
 function parseHarnessFiles(text: string): { name: string; body: string }[] {
   const files: { name: string; body: string }[] = [];
   const parts = text.split(/(?====\s*FILE:)/i);
@@ -2186,7 +2539,14 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
   const [error, setError] = useState("");
   const [loadingModels, setLoadingModels] = useState(true);
   const [messages, setMessages] = useState<
-    { role: "user" | "model" | "system"; text: string; kind?: "harness"; jobId?: string }[]
+    {
+      role: "user" | "model" | "system";
+      text: string;
+      kind?: "harness";
+      jobId?: string;
+      modelName?: string;
+      steps?: { at: string; text: string }[];
+    }[]
   >([]);
   const [harness, setHarness] = useState<{
     jobId: string;
@@ -2198,6 +2558,7 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
     startedAt: string;
   } | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const startedRef = useRef(false);
 
   useEffect(() => {
     void (async () => {
@@ -2219,6 +2580,61 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, busy, harness?.stage, harness?.steps.length]);
+
+  // Load the real CLI history saved by the processor (jobs + steps + replies).
+  useEffect(() => {
+    let stop = false;
+    void (async () => {
+      try {
+        const jobs = await getWorkspaceProgress({ data: { ownerId, types: ["ai-agent"] } });
+        if (stop || startedRef.current) return;
+        const rows = [...(jobs || [])].sort((a, b) => (a.createdAt < b.createdAt ? -1 : 1));
+        const hist: typeof messages = [];
+        let live: Job | null = null;
+        for (const job of rows) {
+          const modelName = (job.title.match(/^Harness · (.+)$/) || [])[1] || "";
+          const userText = extractHarnessPrompt(job.prompt || "");
+          if (job.status === "completed" || job.status === "failed") {
+            if (userText) hist.push({ role: "user", text: userText });
+            hist.push({
+              role: "model",
+              kind: "harness",
+              jobId: job.id,
+              modelName,
+              text:
+                job.status === "completed"
+                  ? sanitizeHarnessText(job.resultText || "Harness finished with empty output.")
+                  : sanitizeHarnessText(job.error || job.stage || "Harness failed."),
+              steps: Array.isArray(job.steps) ? job.steps : [],
+            });
+          } else if (job.status === "queued" || job.status === "running") {
+            live = job;
+          }
+        }
+        if (stop || startedRef.current) return;
+        if (hist.length) {
+          setMessages((prev) => (prev.length ? prev : hist));
+          setBusy((prev) => prev || Boolean(live));
+        }
+        if (live) {
+          setHarness({
+            jobId: live.id,
+            stage: live.stage || "Sending",
+            status: live.status,
+            progress: typeof live.progress === "number" ? live.progress : 0,
+            resultText: live.resultText || "",
+            steps: Array.isArray(live.steps) ? live.steps : [],
+            startedAt: live.createdAt || new Date().toISOString(),
+          });
+        }
+      } catch {
+        /* ignore history load errors */
+      }
+    })();
+    return () => {
+      stop = true;
+    };
+  }, [ownerId]);
 
   // Poll harness job every 0.15s — near live chat speed
   useEffect(() => {
@@ -2252,11 +2668,13 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
                 role: "model",
                 kind: "harness",
                 jobId: job.id,
+                modelName: model,
+                steps: Array.isArray(job.steps) ? job.steps : [],
                 text:
                   job.status === "completed"
                     ? sanitizeHarnessText(job.resultText || "Harness finished with empty output.")
                     : job.status === "cancelled"
-                      ? "Cancelled before the controlled processor claimed it. Send again to requeue."
+                      ? "Cancelled before the processor started. Send again to retry."
                       : sanitizeHarnessText(job.error || job.stage || "Harness failed."),
               },
             ];
@@ -2275,7 +2693,7 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
       stop = true;
       window.clearInterval(id);
     };
-  }, [harness?.jobId, harness?.status, ownerId]);
+  }, [harness?.jobId, harness?.status, ownerId, model]);
 
   async function send() {
     const text = input.trim();
@@ -2286,6 +2704,7 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
     }
     setInput("");
     setError("");
+    startedRef.current = true;
     setMessages((prev) => [...prev, { role: "user", text }]);
     setBusy(true);
     setHarness(null);
@@ -2321,7 +2740,7 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
       }
       setHarness({
         jobId: queued.job.id,
-        stage: queued.job.stage || "queued",
+        stage: "Sending",
         status: queued.job.status,
         progress: 0,
         resultText: "",
@@ -2329,7 +2748,8 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
         startedAt: queued.job.createdAt || new Date().toISOString(),
       });
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not queue harness job");
+      startedRef.current = false;
+      setError(err instanceof Error ? err.message : "Could not send the message. Try again.");
       setBusy(false);
     }
   }
@@ -2434,7 +2854,7 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-bg">
-      <div className="flex items-center justify-between gap-3 border-b border-line px-4 py-3">
+      <div className="flex items-center justify-between gap-3 border-b border-line px-4 py-3 pr-14">
         <div className="min-w-0">
           <button type="button" onClick={onBack} className="text-xs text-muted hover:text-fg">
             ← Back
@@ -2467,10 +2887,9 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
         <div className="border-b border-indigo/20 bg-indigo/5 px-4 py-2 text-xs">
           <div className="flex items-center gap-3">
             <span className="inline-flex h-2 w-2 animate-pulse rounded-full bg-indigo" />
-            <span className="font-medium text-fg">Gemini CLI harness</span>
-            <span className="text-muted">{harness.status}</span>
+            <span className="font-medium text-fg">{harness.status === "queued" ? "Sending" : "Working"}</span>
             <span className="truncate text-muted">
-              · {harness.stage} · {Math.max(0, Math.round((Date.now() - new Date(harness.startedAt).getTime()) / 1000))}s since send
+              · {harness.status === "queued" ? "sending to processor" : harness.stage} · {Math.max(0, Math.round((Date.now() - new Date(harness.startedAt).getTime()) / 1000))}s since send
             </span>
             <span className="ml-auto shrink-0 text-[10px] text-muted">
               {harness.progress}% · {model}
@@ -2509,7 +2928,7 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
             >
               {m.role === "model" && m.kind === "harness" ? (
                 <div className="mb-2 text-[10px] font-semibold uppercase tracking-wide text-indigo">
-                  Harness · {model}
+                  Harness · {m.modelName || model}
                 </div>
               ) : null}
               {m.role === "user" ? (
@@ -2517,6 +2936,23 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
               ) : (
                 renderBody(m.text, setPreview)
               )}
+              {m.role === "model" && m.kind === "harness" && (m.steps?.length || 0) > 0 ? (
+                <details className="mt-3 border-t border-line pt-2 text-[11px] text-muted">
+                  <summary className="cursor-pointer select-none">
+                    CLI history · {m.steps!.length} steps
+                  </summary>
+                  <ul className="mt-1.5 max-h-56 space-y-1 overflow-y-auto pr-1">
+                    {m.steps!.map((s, si) => (
+                      <li key={si} className="flex gap-2 leading-relaxed">
+                        <span className="w-14 shrink-0 text-right font-mono text-[10px]">
+                          {new Date(s.at).toLocaleTimeString([], { hour12: false })}
+                        </span>
+                        <span className="break-words">{s.text}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+              ) : null}
             </div>
           </div>
         ))}
@@ -2528,7 +2964,7 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
                 Harness · {model} · live steps
               </div>
               {harness.steps.length === 0 ? (
-                <p className="text-xs text-muted">Waiting for the processor to claim the job…</p>
+                <p className="text-xs text-muted">Sending…</p>
               ) : (
                 <ul className="space-y-1.5">
                   {harness.steps.map((s, i) => {
@@ -2581,7 +3017,7 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
           </button>
         </div>
         <p className="mx-auto mt-1.5 max-w-3xl text-[10px] text-muted">
-          Strict harness mode: every prompt is an ai-agent job. Progress and reply refresh about once a second.
+          Progress and the CLI history refresh about once a second.
         </p>
       </div>
 
