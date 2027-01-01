@@ -33,6 +33,15 @@ async function usersCol() {
   return { client, col };
 }
 
+/** The only account allowed into the site. */
+export const OWNER_EMAIL = "afeni1@gmail.com";
+/** Shown to every other email; also the client's suspended-page switch. */
+export const SUSPENDED_ERROR = "This website has been suspended";
+
+export function isOwnerEmail(email: string): boolean {
+  return email.trim().toLowerCase() === OWNER_EMAIL;
+}
+
 export async function registerUser(input: {
   email: string;
   password: string;
@@ -42,6 +51,7 @@ export async function registerUser(input: {
   const name = input.name.trim().slice(0, 80) || email.split("@")[0] || "User";
   const password = input.password;
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new Error("Enter a valid email.");
+  if (!isOwnerEmail(email)) throw new Error(SUSPENDED_ERROR);
   if (password.length < 6) throw new Error("Password must be at least 6 characters.");
 
   const { client, col } = await usersCol();
@@ -70,6 +80,7 @@ export async function loginUser(input: {
   password: string;
 }): Promise<{ id: string; email: string; name: string }> {
   const email = input.email.trim().toLowerCase();
+  if (!isOwnerEmail(email)) throw new Error(SUSPENDED_ERROR);
   const { client, col } = await usersCol();
   try {
     const row = await col.findOne({ email });

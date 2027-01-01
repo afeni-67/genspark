@@ -97,6 +97,14 @@ const VIEW_PATHS: Record<View, string> = {
 
 const SALE_END = Date.parse("2026-12-02T23:59:59Z");
 
+/** Only this account may enter the app; every other email sees the suspended page. */
+const OWNER_EMAIL = "afeni1@gmail.com";
+const SUSPENDED_TEXT = "This website has been suspended";
+
+function isOwnerEmail(email: string): boolean {
+  return email.trim().toLowerCase() === OWNER_EMAIL;
+}
+
 const ASK = `Yes, I can do that — I just need a few details first, since there's nothing to extract from yet.
 
 1. What's the source? For example:
@@ -174,6 +182,7 @@ export function GensparkApp({ initialView = "home", initialJobId }: { initialVie
   const [upgradeOpen, setUpgradeOpen] = useState(false);
   const [salesOpen, setSalesOpen] = useState(false);
   const [signedIn, setSignedIn] = useState(false);
+  const [suspended, setSuspended] = useState(false);
   const [authUser, setAuthUser] = useState<{ id: string; email: string; name: string } | null>(null);
   useEffect(() => {
     try {
@@ -181,6 +190,11 @@ export function GensparkApp({ initialView = "home", initialJobId }: { initialVie
       if (raw) {
         const u = JSON.parse(raw) as { id: string; email: string; name: string };
         if (u?.email) {
+          if (!isOwnerEmail(u.email)) {
+            localStorage.removeItem("genspark-user");
+            setSuspended(true);
+            return;
+          }
           setAuthUser(u);
           setSignedIn(true);
         }
@@ -406,10 +420,22 @@ export function GensparkApp({ initialView = "home", initialJobId }: { initialVie
     setStandardOpen(false);
   }
 
+  if (suspended) return <SuspendedPage />;
+
   if (!signedIn) {
     return (
       <AuthScreen
+        onSuspended={() => {
+          localStorage.removeItem("genspark-user");
+          setAuthUser(null);
+          setSuspended(true);
+        }}
         onAuthed={(user) => {
+          if (!isOwnerEmail(user.email)) {
+            localStorage.removeItem("genspark-user");
+            setSuspended(true);
+            return;
+          }
           setAuthUser(user);
           setSignedIn(true);
           localStorage.setItem("genspark-user", JSON.stringify(user));
@@ -1940,7 +1966,27 @@ function UpgradeModal({ credits, onClose, onRefill }: { credits: number; onClose
 
 
 
-function AuthScreen({ onAuthed }: { onAuthed: (user: { id: string; email: string; name: string }) => void }) {
+/** Blank white page shown to every email other than the owner. */
+function SuspendedPage() {
+  return (
+    <main
+      style={{ background: "#ffffff", color: "#000000" }}
+      className="grid min-h-dvh place-items-center px-6 text-center"
+    >
+      <p style={{ color: "#000000" }} className="text-base">
+        {SUSPENDED_TEXT}
+      </p>
+    </main>
+  );
+}
+
+function AuthScreen({
+  onAuthed,
+  onSuspended,
+}: {
+  onAuthed: (user: { id: string; email: string; name: string }) => void;
+  onSuspended: () => void;
+}) {
   const [mode, setMode] = useState<"login" | "signup">("login");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -1950,8 +1996,13 @@ function AuthScreen({ onAuthed }: { onAuthed: (user: { id: string; email: string
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
-    setBusy(true);
     setError("");
+    // Any email other than the owner gets the suspended page right after submit.
+    if (!isOwnerEmail(email)) {
+      onSuspended();
+      return;
+    }
+    setBusy(true);
     try {
       if (mode === "signup") {
         const user = await registerWorkspaceUser({
@@ -1963,7 +2014,12 @@ function AuthScreen({ onAuthed }: { onAuthed: (user: { id: string; email: string
         onAuthed(user);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Authentication failed");
+      const message = err instanceof Error ? err.message : "Authentication failed";
+      if (message.toLowerCase().includes("suspended")) {
+        onSuspended();
+        return;
+      }
+      setError(message);
     } finally {
       setBusy(false);
     }
