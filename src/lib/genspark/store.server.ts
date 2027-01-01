@@ -249,6 +249,27 @@ export async function getJobEmails(id: string): Promise<EmailHit[]> {
     return Array.isArray(job?.emails) ? (job!.emails as EmailHit[]) : [];
   }
   try {
+    // Large frontier jobs keep the full email set in job_emails and only a
+    // short preview in the job document. Read the full set when available.
+    const rows = await database
+      .collection("job_emails")
+      .find(
+        { job: id },
+        { projection: { _id: 0, email: 1, name: 1, role: 1, score: 1, src: 1, context: 1 } },
+      )
+      .sort({ score: -1 })
+      .limit(50000)
+      .toArray();
+    if (rows.length) {
+      return rows.map((r) => ({
+        email: String(r.email || ""),
+        name: String(r.name || ""),
+        role: (r.role || "author") as EmailHit["role"],
+        confidence: Number(r.score ?? 0.8),
+        source: String(r.src || ""),
+        context: String(r.context || "frontier"),
+      })) as EmailHit[];
+    }
     const row = await database.collection("jobs").findOne({ id }, { projection: { emails: 1 } });
     const emails = (row as unknown as { emails?: unknown } | null)?.emails;
     return Array.isArray(emails) ? (emails as EmailHit[]) : [];

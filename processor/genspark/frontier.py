@@ -1317,11 +1317,9 @@ def run_frontier_bulk(job: dict[str, Any], worker_id: str, deadline: float) -> d
         uniq = unique_count(job_id)
         if target > 0 and uniq >= target:
             _try_finish_bulk(job_id, worker_id, target)
-            hits = list_emails(job_id, limit=target)
-            summary = (
-                f"Done — {len(hits)} unique emails (hit target {target}) via frontier."
-            )
-            return {"summary": summary, "count": len(hits)}
+            total = min(unique_count(job_id), target)
+            summary = f"Done — {total} unique emails (hit target {target}) via frontier."
+            return {"summary": summary, "count": total}
 
         item = claim_item(job_id, worker_id)
         if item:
@@ -1350,8 +1348,7 @@ def run_frontier_bulk(job: dict[str, Any], worker_id: str, deadline: float) -> d
                 _try_finish_bulk(job_id, worker_id, target)
                 cur = queue.db().jobs.find_one({"id": job_id}, {"status": 1}) or {}
                 if cur.get("status") not in ("running", "queued"):
-                    hits = list_emails(job_id, limit=max(target or 5000, 5000))
-                    return {"summary": "finished", "count": len(hits)}
+                    return {"summary": "finished", "count": unique_count(job_id)}
                 idle_rounds = 0
                 time.sleep(2)
                 continue
@@ -1423,8 +1420,7 @@ def run_frontier_bulk(job: dict[str, Any], worker_id: str, deadline: float) -> d
                 _try_finish_bulk(job_id, worker_id, target)
                 cur = queue.db().jobs.find_one({"id": job_id}, {"status": 1}) or {}
                 if cur.get("status") not in ("running", "queued"):
-                    hits = list_emails(job_id, limit=max(target or 5000, 5000))
-                    return {"summary": "finished", "count": len(hits)}
+                    return {"summary": "finished", "count": unique_count(job_id)}
                 idle_rounds = 0
                 time.sleep(2)
                 continue
@@ -1434,12 +1430,13 @@ def run_frontier_bulk(job: dict[str, Any], worker_id: str, deadline: float) -> d
             idle_rounds += 1
             if idle_rounds > 40:
                 # help finish: don't hang forever if peers died
-                hits = list_emails(job_id, limit=max(target or 5000, 5000))
-                if target and len(hits) >= target:
+                total = unique_count(job_id)
+                if target and total >= target:
                     queue.complete(
                         job_id,
                         stage=f"Done — {target} unique emails (hit target) via frontier."[:240],
-                        emails=hits[:target],
+                        emails=list_emails(job_id, limit=min(target, 500)),
+                        emailsTotal=target,
                         progress=100,
                     )
                     return {"summary": "target", "count": target}
@@ -1504,21 +1501,21 @@ def _try_finish_bulk(job_id: str, worker_id: str, target: int) -> None:
         release_dead_leases(job_id)
         uniq = unique_count(job_id)
         if target > 0 and uniq >= target:
-            hits = list_emails(job_id, limit=target)
-            summary = f"Done — {len(hits)} unique emails (hit target {target}) via frontier."
-            queue.complete(job_id, stage=summary[:240], emails=hits[:target], progress=100)
+            hits = list_emails(job_id, limit=min(target, 500))
+            summary = f"Done — {target} unique emails (hit target {target}) via frontier."
+            queue.complete(job_id, stage=summary[:240], emails=hits, emailsTotal=target, progress=100)
             return
         if pending_or_leased(job_id) > 0:
             db.jobs.update_one({"id": job_id}, {"$set": {"finisher": "", "finisherAt": "", "updatedAt": _iso()}})
             return
         if deferred_count(job_id) > 0:
             # A held batch exists for later. Complete without expanding.
-            hits = list_emails(job_id, limit=max(target or 5000, 5000))
+            hits = list_emails(job_id, limit=min(max(uniq, 1), 500))
             summary = (
-                f"Done — {len(hits)} unique emails via frontier. "
+                f"Done — {uniq} unique emails via frontier. "
                 f"{deferred_count(job_id)} PDFs are deferred for the next batch."
             )
-            queue.complete(job_id, stage=summary[:240], emails=hits, progress=100)
+            queue.complete(job_id, stage=summary[:240], emails=hits, emailsTotal=uniq, progress=100)
             return
         job = db.jobs.find_one({"id": job_id}, {"sourceUrl": 1, "sourceText": 1, "issn": 1, "openalexCursor": 1, "openalexSourceId": 1}) or {}
         seed = (job.get("sourceUrl") or "").strip()
@@ -1585,7 +1582,7 @@ def _try_finish_bulk(job_id: str, worker_id: str, target: int) -> None:
         if pending_or_leased(job_id) > 0:
             db.jobs.update_one({"id": job_id}, {"$set": {"finisher": "", "finisherAt": "", "updatedAt": _iso()}})
             return
-        hits = list_emails(job_id, limit=max(target or 5000, 5000))
+        hits = list_emails(job_id, limit=min(max(uniq, 1), 500))
         if not hits:
             queue.fail(
                 job_id,
@@ -1594,11 +1591,11 @@ def _try_finish_bulk(job_id: str, worker_id: str, target: int) -> None:
             )
             return
         summary = (
-            f"Done — {len(hits)} unique emails"
+            f"Done — {uniq} unique emails"
             + (f" (target was {target}; archive exhausted)" if target else "")
             + " via frontier."
         )
-        queue.complete(job_id, stage=summary[:240], emails=hits, progress=100)
+        queue.complete(job_id, stage=summary[:240], emails=hits, emailsTotal=uniq, progress=100)
     except Exception as exc:  # noqa: BLE001
         print(f"[{worker_id}] finish failed: {exc}", flush=True)
         db.jobs.update_one({"id": job_id}, {"$set": {"finisher": "", "finisherAt": "", "updatedAt": _iso()}})
