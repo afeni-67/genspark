@@ -369,7 +369,7 @@ def handle(job: dict, wid: str) -> None:
     began = time.time()
 
     def pulse() -> None:
-        while not stopped.wait(5):
+        while not stopped.wait(1):
             elapsed = int(time.time() - began)
             queue.patch(
                 job_id,
@@ -414,9 +414,9 @@ def run_loop(max_runtime_seconds: int = 5 * 3600 + 45 * 60, idle_sleep: float | 
     wid = worker_id()
     job_types = _job_types_filter()
     is_matrix = bool(os.environ.get("MATRIX_INDEX"))
-    # The single harness polls twice a second for near-instant pickup, like AI
-    # Studio. Matrix workers poll slower to keep MongoDB writes reasonable.
-    poll_sleep = idle_sleep if idle_sleep is not None else (1.0 if is_matrix else 0.5)
+    # The single harness polls every 0.1s for near-instant pickup, like live
+    # chat. Matrix workers poll slower to keep MongoDB writes reasonable.
+    poll_sleep = idle_sleep if idle_sleep is not None else (1.0 if is_matrix else 0.1)
     # Exactly one harness may run. Matrix workers are not counted here.
     if not is_matrix:
         try:

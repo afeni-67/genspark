@@ -22,6 +22,20 @@ from pymongo.errors import DuplicateKeyError
 from genspark import queue
 from genspark.tough_fetch import tough_get
 
+# Maximum target emails per extraction job. Groq orchestration keeps the
+# frontier working until this number of unique emails is reached.
+MAX_TARGET_EMAILS = 50000
+
+
+def clamp_target(value: Any) -> int:
+    try:
+        n = int(value or 0)
+    except Exception:
+        return 0
+    if n <= 0:
+        return 0
+    return min(n, MAX_TARGET_EMAILS)
+
 try:
     from pypdf import PdfReader
 except Exception:  # pragma: no cover
@@ -820,6 +834,103 @@ def _recover_urls(job_id: str, url: str, err: str, kind: str, *, rank: int = 0) 
     return n
 
 
+def _groq_extract_budget(job_id: str, limit: int = 250) -> bool:
+    """Allow a limited number of Groq email-extraction calls per job."""
+    try:
+        res = queue.db().jobs.find_one_and_update(
+            {
+                "id": job_id,
+                "$or": [{"groqExtracts": {"$exists": False}}, {"groqExtracts": {"$lt": limit}}],
+            },
+            {"$inc": {"groqExtracts": 1}},
+            return_document=ReturnDocument.AFTER,
+        )
+        return res is not None
+    except Exception:
+        return False
+
+
+def _claim_groq_round(job_id: str, limit: int = 6) -> int:
+    """Claim one Groq orchestration round for a job (shared across workers)."""
+    try:
+        res = queue.db().jobs.find_one_and_update(
+            {
+                "id": job_id,
+                "$or": [{"groqRounds": {"$exists": False}}, {"groqRounds": {"$lt": limit}}],
+            },
+            {"$inc": {"groqRounds": 1}},
+            return_document=ReturnDocument.AFTER,
+        )
+        return int((res or {}).get("groqRounds") or 0) if res else 0
+    except Exception:
+        return 0
+
+
+def _groq_orchestrate_discovery(
+    job: dict[str, Any], seed: str, target: int, uniq: int, round_no: int = 1
+) -> int:
+    """Use Groq to identify and enqueue more crawl sources for a job.
+
+    Two paths run together: the page-driven journal navigator and a direct
+    source-suggestion prompt that returns real archive/issue/PDF URL patterns.
+    """
+    job_id = str(job.get("id") or "")
+    seed = (seed or str(job.get("sourceUrl") or "")).strip()
+    added = 0
+    if seed.startswith("http"):
+        try:
+            from genspark.journal_nav import map_journal
+
+            mapped = map_journal(seed, max_steps=6)
+            nav_page = [
+                u
+                for u in list(mapped.get("issue_urls") or [])
+                + list(mapped.get("article_urls") or [])
+                if isinstance(u, str)
+            ]
+            if nav_page:
+                added += enqueue_urls(
+                    job_id, nav_page, kind="issue", rank_base=20_000 + round_no * 1_000
+                )
+        except Exception as exc:  # noqa: BLE001
+            print(f"[groq] navigator round {round_no} failed: {exc}", flush=True)
+    try:
+        from genspark.journal_nav import groq_suggest_sources
+
+        db = queue.db()
+        sample = [
+            str(r.get("url") or "")
+            for r in db.frontier.find(
+                {"job": job_id, "kind": {"$in": ["issue", "article"]}}, {"url": 1}
+            ).limit(12)
+        ]
+        ctx = {
+            "target_emails": target,
+            "unique_emails": uniq,
+            "round": round_no,
+            "source_url": str(job.get("sourceUrl") or ""),
+            "sample_urls": sample,
+        }
+        suggestions = groq_suggest_sources(seed, ctx, limit=20)
+        for s in suggestions:
+            u = str(s.get("url") or "")
+            if not u:
+                continue
+            kind = str(s.get("kind") or "article")
+            added += enqueue_urls(
+                job_id, [u], kind=kind, rank_base=25_000 + round_no * 1_000
+            )
+    except Exception as exc:  # noqa: BLE001
+        print(f"[groq] suggest round {round_no} failed: {exc}", flush=True)
+    if added:
+        print(
+            f"[groq] orchestrator round {round_no}: +{added} URLs "
+            f"({uniq}/{target or '∞'} emails)",
+            flush=True,
+        )
+    return added
+
+
 def process_item(job_id: str, item: dict[str, Any], worker_id: str) -> int:
     """Process one frontier item. Returns number of *new* emails saved."""
     url = item.get("url") or ""
@@ -901,6 +1012,23 @@ def process_item(job_id: str, item: dict[str, Any], worker_id: str) -> int:
             hits = extract_from_text(text, final or url, mode)
         except Exception:
             hits = [{"text": "", "email": em} for em in extract_emails(text)]
+        # Groq-assisted harvest when the regex found no address in the PDF.
+        has_any = any(
+            isinstance(h, dict) and str(h.get("email") or "").strip() for h in (hits or [])
+        )
+        if not has_any and len(text or "") >= 120 and _groq_extract_budget(job_id):
+            try:
+                from genspark.extractor import _llm_extract_emails
+
+                ghits = _llm_extract_emails(text, final or url)
+                if ghits:
+                    hits = list(hits or []) + list(ghits)
+                    print(
+                        f"[{worker_id}] groq found +{len(ghits)} emails in {url[:70]}",
+                        flush=True,
+                    )
+            except Exception as gexc:  # noqa: BLE001
+                print(f"[{worker_id}] groq extract failed: {gexc}", flush=True)
         for hit in hits:
             em = str(hit.get("email") or "").strip().lower()
             if not em:
@@ -1150,7 +1278,7 @@ def seed_job_frontier(job: dict[str, Any]) -> int:
 def run_frontier_bulk(job: dict[str, Any], worker_id: str, deadline: float) -> dict[str, Any]:
     """Drain / help drain a bulk job via Mongo frontier. Safe for multi-worker."""
     job_id = job["id"]
-    target = int(job.get("targetEmails") or 0)
+    target = clamp_target(job.get("targetEmails"))
     ensure_indexes()
 
     seeded = seed_job_frontier(job)
@@ -1246,32 +1374,48 @@ def run_frontier_bulk(job: dict[str, Any], worker_id: str, deadline: float) -> d
                 queue.patch(job_id, stage=f"Re-enumerated +{added} issue URLs", progress=15)
                 idle_rounds = 0
                 continue
-            # Groq navigator: find issues/papers the heuristics missed.
-            if seed and idle_rounds == 0 and (target == 0 or uniq < target):
-                try:
-                    from genspark.journal_nav import map_journal
+            # Groq orchestration: identify more sources until the target is met.
+            if seed and (target == 0 or uniq < target):
+                rnd = _claim_groq_round(job_id, 6) if target > 0 else 0
+                if rnd:
+                    try:
+                        added = _groq_orchestrate_discovery(job, seed, target, uniq, rnd)
+                        if added:
+                            queue.patch(
+                                job_id,
+                                stage=f"Groq orchestrator round {rnd} +{added} URLs · {uniq}"
+                                + (f"/{target}" if target else "")
+                                + " emails",
+                                progress=15,
+                            )
+                            idle_rounds = 0
+                            continue
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"[{worker_id}] groq orchestration failed: {exc}", flush=True)
+                elif idle_rounds == 0:
+                    try:
+                        from genspark.journal_nav import map_journal
 
-                    mapped = map_journal(seed, max_steps=6)
-                    nav_page = [
-                        u
-                        for u in list(mapped.get("issue_urls") or [])
-                        + list(mapped.get("article_urls") or [])
-                        if isinstance(u, str)
-                    ]
-                    # Only page links; never enqueue guessed PDF URLs.
-                    added = enqueue_urls(job_id, nav_page, kind="issue", rank_base=20_000)
-                    if added:
-                        queue.patch(
-                            job_id,
-                            stage=f"Groq navigator +{added} URLs · {uniq}"
-                            + (f"/{target}" if target else "")
-                            + " emails",
-                            progress=15,
-                        )
-                        idle_rounds = 0
-                        continue
-                except Exception as exc:  # noqa: BLE001
-                    print(f"[{worker_id}] groq navigation failed: {exc}", flush=True)
+                        mapped = map_journal(seed, max_steps=6)
+                        nav_page = [
+                            u
+                            for u in list(mapped.get("issue_urls") or [])
+                            + list(mapped.get("article_urls") or [])
+                            if isinstance(u, str)
+                        ]
+                        added = enqueue_urls(job_id, nav_page, kind="issue", rank_base=20_000)
+                        if added:
+                            queue.patch(
+                                job_id,
+                                stage=f"Groq navigator +{added} URLs · {uniq}"
+                                + (f"/{target}" if target else "")
+                                + " emails",
+                                progress=15,
+                            )
+                            idle_rounds = 0
+                            continue
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"[{worker_id}] groq navigation failed: {exc}", flush=True)
             idle_rounds += 1
             if idle_rounds >= 3:
                 # Finish only under the shared finisher lock, and only after a
@@ -1333,6 +1477,7 @@ def _owner_alive(job: dict[str, Any], max_age_seconds: int = 90) -> bool:
 
 def _try_finish_bulk(job_id: str, worker_id: str, target: int) -> None:
     """One worker completes the job; may also expand with Groq if still under target."""
+    target = clamp_target(target)
     db = queue.db()
     stale_cutoff = _iso(_now() - timedelta(minutes=2))
     claimed = db.jobs.find_one_and_update(
@@ -1393,25 +1538,49 @@ def _try_finish_bulk(job_id: str, worker_id: str, target: int) -> None:
             db.jobs.update_one({"id": job_id}, {"$set": {"finisher": "", "finisherAt": "", "updatedAt": _iso()}})
             queue.patch(job_id, stage=f"Re-enumerated +{added} issue URLs", progress=15)
             return
-        if seed:
-            try:
-                from genspark.journal_nav import map_journal
+        if seed and (target == 0 or uniq < target):
+            rnd = _claim_groq_round(job_id, 6) if target > 0 else 1
+            if rnd:
+                try:
+                    added = _groq_orchestrate_discovery(
+                        {"id": job_id, "sourceUrl": seed}, seed, target, uniq, rnd
+                    )
+                    if added:
+                        db.jobs.update_one(
+                            {"id": job_id},
+                            {"$set": {"finisher": "", "finisherAt": "", "updatedAt": _iso()}},
+                        )
+                        queue.patch(
+                            job_id,
+                            stage=f"Groq orchestrator round {rnd} +{added} URLs · {uniq}"
+                            + (f"/{target}" if target else "")
+                            + " emails",
+                            progress=15,
+                        )
+                        return
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[{worker_id}] groq orchestration failed: {exc}", flush=True)
+            else:
+                try:
+                    from genspark.journal_nav import map_journal
 
-                mapped = map_journal(seed, max_steps=6)
-                nav_page = [
-                    u
-                    for u in list(mapped.get("issue_urls") or [])
-                    + list(mapped.get("article_urls") or [])
-                    if isinstance(u, str)
-                ]
-                # Only page links; never enqueue guessed PDF URLs.
-                added = enqueue_urls(job_id, nav_page, kind="issue", rank_base=40_000)
-                if added:
-                    db.jobs.update_one({"id": job_id}, {"$set": {"finisher": "", "finisherAt": "", "updatedAt": _iso()}})
-                    queue.patch(job_id, stage=f"Groq navigator +{added} URLs · {uniq} emails", progress=15)
-                    return
-            except Exception as exc:  # noqa: BLE001
-                print(f"[{worker_id}] groq navigation failed: {exc}", flush=True)
+                    mapped = map_journal(seed, max_steps=6)
+                    nav_page = [
+                        u
+                        for u in list(mapped.get("issue_urls") or [])
+                        + list(mapped.get("article_urls") or [])
+                        if isinstance(u, str)
+                    ]
+                    added = enqueue_urls(job_id, nav_page, kind="issue", rank_base=40_000)
+                    if added:
+                        db.jobs.update_one(
+                            {"id": job_id},
+                            {"$set": {"finisher": "", "finisherAt": "", "updatedAt": _iso()}},
+                        )
+                        queue.patch(job_id, stage=f"Groq navigator +{added} URLs · {uniq} emails", progress=15)
+                        return
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[{worker_id}] groq navigation failed: {exc}", flush=True)
         # Final guard: never complete while any frontier item can still run.
         if pending_or_leased(job_id) > 0:
             db.jobs.update_one({"id": job_id}, {"$set": {"finisher": "", "finisherAt": "", "updatedAt": _iso()}})
@@ -1445,7 +1614,7 @@ def run_frontier_help(job: dict[str, Any], worker_id: str, deadline: float) -> d
     job_id = job.get("id") or ""
     if not job_id:
         return {"summary": "no job", "count": 0}
-    target = int(job.get("targetEmails") or 0)
+    target = clamp_target(job.get("targetEmails"))
     ensure_indexes()
     db = queue.db()
     released = release_dead_leases(job_id)

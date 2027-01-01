@@ -29,6 +29,9 @@ const DATE_LISTS_TTL_MS = 2 * 60_000;
 const DEFAULT_ALERT_EMAIL = "abiodunafeni149@gmail.com";
 
 const ALERT_OWNER_ID = createHash("sha256").update("afeni1@gmail.com").digest("hex").slice(0, 24);
+/** afeni1@gmail.com owner id. His connected Gmail accounts live under the legacy scout user. */
+const AFENI1_OWNER_ID = "f4cdeb6f3955150d2c23ff58";
+const LEGACY_SCOUT_OWNER_ID = "820246e8319b2997cc1c4d83";
 
 function alertsEnabledFor(ownerId: string): boolean {
   return ownerId === ALERT_OWNER_ID;
@@ -738,7 +741,9 @@ export function composioConfigured(): boolean {
 }
 
 function userFor(ownerId: string): string {
-  const clean = (ownerId || "public").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 40) || "public";
+  // afeni1@gmail.com's Gmail connections are under the legacy scout user.
+  const mapped = ownerId === AFENI1_OWNER_ID ? LEGACY_SCOUT_OWNER_ID : ownerId;
+  const clean = (mapped || "public").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 40) || "public";
   return `scout-${clean}`;
 }
 
@@ -1752,6 +1757,113 @@ export async function scoutDateLists(
   return lists;
 }
 
+async function listRawAccounts(userId: string): Promise<ConnectedAccount[]> {
+  const qs = new URLSearchParams();
+  qs.set("toolkit_slugs", "gmail");
+  qs.set("user_ids", userId);
+  qs.set("limit", "100");
+  const res = await composio(`/connected_accounts?${qs.toString()}`);
+  if (!res.ok) throw new Error(res.error || "Could not list connected Gmail accounts.");
+  return accountList(res.json);
+}
+
+async function deleteConnectedAccount(acc: ConnectedAccount): Promise<boolean> {
+  if (!acc.id) return true;
+  const id = encodeURIComponent(acc.id);
+  let res = await composio(`/connected_accounts/${id}?revoke_on_delete=true`, { method: "DELETE" });
+  if (!res.ok && res.status !== 404) {
+    res = await composio(`/connected_accounts/${id}`, { method: "DELETE" });
+  }
+  return res.ok || res.status === 404;
+}
+
+/**
+ * One-time repair for afeni1@gmail.com's Mega Scout connections:
+ * 1. Remove the Gmail accounts currently under afeni1's own Composio user.
+ * 2. Point afeni1@gmail.com at the legacy scout user that holds his Gmail accounts.
+ * 3. Move the scout history/settings/campaign records to afeni1@gmail.com.
+ */
+export async function migrateScoutOwnerOnce(): Promise<void> {
+  if (!composioConfigured()) return;
+  const client = await getClient();
+  if (!client) return;
+  try {
+    const mdb = client.db(process.env.MONGODB_DB || "genspark");
+    const meta = mdb.collection<{ id: string; done?: boolean; claimAt?: string; result?: unknown }>("meta");
+    const existing = await meta.findOne({ id: "scout_migration_v1" });
+    if (existing?.done) return;
+    const nowIso = new Date().toISOString();
+    const stale = new Date(Date.now() - 5 * 60_000).toISOString();
+    if (existing?.claimAt && existing.claimAt > stale) return;
+    await meta.updateOne(
+      { id: "scout_migration_v1" },
+      { $set: { id: "scout_migration_v1", done: false, claimAt: nowIso } },
+      { upsert: true },
+    );
+
+    const currentUserId = `scout-${AFENI1_OWNER_ID}`;
+    const legacyUserId = `scout-${LEGACY_SCOUT_OWNER_ID}`;
+
+    // 1) Remove the accounts currently connected to afeni1's own user.
+    const removed: string[] = [];
+    try {
+      const current = await listRawAccounts(currentUserId);
+      for (const acc of current) {
+        const em = acc.id ? (await fetchAccountEmail(acc.id)) || accountEmail(acc) : "";
+        if (await deleteConnectedAccount(acc)) {
+          if (em) removed.push(em.toLowerCase());
+          if (acc.id) accountEmailCache.delete(acc.id);
+        }
+      }
+    } catch (err) {
+      console.warn("[scout-migration] cleanup", err instanceof Error ? err.message : String(err));
+    }
+
+    // 2) Move scout DB records from the legacy owner to afeni1@gmail.com.
+    await mdb.collection("scout_campaigns").deleteMany({ ownerId: AFENI1_OWNER_ID, campaignId: "" });
+    for (const name of [
+      "scout_sends",
+      "scout_replies",
+      "scout_campaigns",
+      "scout_settings",
+      "scout_slot_limits",
+    ]) {
+      await mdb
+        .collection(name)
+        .updateMany({ ownerId: LEGACY_SCOUT_OWNER_ID }, { $set: { ownerId: AFENI1_OWNER_ID } });
+    }
+
+    // 3) Record the Gmail accounts that belong to afeni1@gmail.com now.
+    const kept: string[] = [];
+    try {
+      const legacy = await listRawAccounts(legacyUserId);
+      for (const acc of legacy) {
+        const em = acc.id ? (await fetchAccountEmail(acc.id)) || accountEmail(acc) : "";
+        if (em && !kept.includes(em.toLowerCase())) kept.push(em.toLowerCase());
+      }
+    } catch (err) {
+      console.warn("[scout-migration] verify", err instanceof Error ? err.message : String(err));
+    }
+
+    await meta.updateOne(
+      { id: "scout_migration_v1" },
+      {
+        $set: {
+          id: "scout_migration_v1",
+          done: true,
+          at: nowIso,
+          result: { removed, kept, afeni1OwnerId: AFENI1_OWNER_ID, legacyOwnerId: LEGACY_SCOUT_OWNER_ID },
+        },
+      },
+      { upsert: true },
+    );
+    accountsCache.clear();
+    accountEmailCache.clear();
+  } catch (err) {
+    console.warn("[scout-migration]", err instanceof Error ? err.message : String(err));
+  }
+}
+
 export async function scoutStatus(ownerId: string, slotCount = 15): Promise<ScoutStatus> {
   const sends = await readSends(ownerId);
   const campaignDoc = await readCampaign(ownerId);
@@ -2567,6 +2679,7 @@ export async function runScoutCampaigns(): Promise<void> {
   if (scoutTickRunning) return;
   scoutTickRunning = true;
   try {
+    void migrateScoutOwnerOnce().catch(() => {});
     const docs = await listRunningCampaigns();
     if (!docs.length) return;
     for (const doc of docs) {

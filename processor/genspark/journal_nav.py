@@ -324,6 +324,80 @@ def map_journal(seed_url: str, max_steps: int = 6) -> dict[str, Any]:
     }
 
 
+def groq_suggest_sources(seed_url: str, context: dict[str, Any] | None = None, limit: int = 20) -> list[dict[str, str]]:
+    """Ask Groq to identify more crawl sources for a journal (or a site).
+
+    Returns a list of {"url", "kind"} where kind is issue | article | pdf.
+    The URLs are only suggestions; the frontier still checks scope and dedupe.
+    """
+    seed = (seed_url or "").strip()
+    if not seed.startswith("http"):
+        return []
+    host = ""
+    try:
+        host = urlparse(seed).netloc.lower()
+    except Exception:
+        pass
+    ctx = context or {}
+    prompt = (
+        "You orchestrate a journal email-extraction crawl. Identify more real pages to open "
+        "so the crawler reaches its email target.\n"
+        f"Seed URL: {seed}\n"
+        f"Host: {host}\n"
+        f"Job context (JSON): {json.dumps(ctx)[:4000]}\n\n"
+        "Use only URLs you can infer from the site's real patterns: archive pagination "
+        "(/issue/archive/2, /issue/archive/3, ...), issue pages (/issue/view/N), volume pages, "
+        "OJS OAI endpoints, sitemaps, and article/galley PDF links (/article/view/ID/GALLEY, "
+        "/article/download/ID/GALLEY, /bitstreams/..., *.pdf).\n"
+        "Prefer older issues and archives when the crawl is already deep. Never invent unrelated hosts.\n"
+        "Reply with ONLY JSON:\n"
+        '{"sources": [{"url": "https://...", "kind": "issue|article|pdf"}]}\n'
+        f"Return at most {limit} sources. No commentary."
+    )
+    out = _groq_chat(
+        [
+            {
+                "role": "system",
+                "content": "Journal crawl orchestrator. JSON only. Never invent unrelated hosts.",
+            },
+            {"role": "user", "content": prompt},
+        ]
+    )
+    m = re.search(r"\{[\s\S]*\}", out or "")
+    if not m:
+        return []
+    try:
+        parsed = json.loads(m.group(0))
+    except Exception:
+        return []
+    rows = parsed.get("sources") if isinstance(parsed, dict) else parsed
+    found: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for row in rows or []:
+        if isinstance(row, str):
+            u, kind = row, "article"
+        elif isinstance(row, dict):
+            u = str(row.get("url") or "").strip()
+            kind = str(row.get("kind") or "article").strip().lower()
+        else:
+            continue
+        if not u.startswith("http") or u in seen:
+            continue
+        try:
+            h = urlparse(u).netloc.lower()
+        except Exception:
+            continue
+        if host and h != host and "bitstream" not in u.lower():
+            continue
+        if kind not in ("issue", "article", "pdf"):
+            kind = "article"
+        seen.add(u)
+        found.append({"url": u, "kind": kind})
+        if len(found) >= limit:
+            break
+    return found
+
+
 def _local_alt_urls(url: str) -> list[str]:
     """Cheap local alternates (view ↔ download) before asking Groq."""
     alts: list[str] = []

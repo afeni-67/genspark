@@ -168,11 +168,12 @@ function slimJob(job: Job, hotCap = 120): Job {
   const emails = Array.isArray(job.emails) ? job.emails : [];
   const isHot = job.status === "running" || job.status === "queued";
   const cap = isHot ? hotCap : 30;
+  const textCap = job.type === "ai-agent" ? 20_000 : isHot ? 4000 : 500;
   return {
     ...job,
     emails: emails.slice(0, cap),
     emailsTotal: typeof job.emailsTotal === "number" ? job.emailsTotal : emails.length,
-    resultText: (job.resultText || "").slice(0, isHot ? 4000 : 500),
+    resultText: (job.resultText || "").slice(0, textCap),
     pdfs: Array.isArray(job.pdfs) ? job.pdfs.slice(0, 30) : [],
   };
 }
@@ -208,7 +209,19 @@ async function readJobs(
     .sort({ createdAt: -1 })
     .limit(limit)
     .toArray();
-  return rows.map((row) => slimJob(withoutMongoId({ ...row, resultText: "" }), hotCap));
+  // Harness replies (ai-agent) are small and must reach the website chat.
+  const aiIds = rows.filter((r) => r.type === "ai-agent").map((r) => r.id).filter(Boolean);
+  const aiTexts = new Map<string, string>();
+  if (aiIds.length) {
+    const aiRows = await database
+      .collection<{ id: string; resultText?: string }>("jobs")
+      .find({ id: { $in: aiIds } }, { projection: { id: 1, resultText: 1 } })
+      .toArray();
+    for (const r of aiRows) aiTexts.set(r.id, r.resultText || "");
+  }
+  return rows.map((row) =>
+    slimJob(withoutMongoId({ ...row, resultText: aiTexts.get(row.id) || "" }), hotCap),
+  );
 }
 
 /** Lightweight job list for 0.5s live progress polling. */
@@ -628,8 +641,9 @@ async function tick() {
       lastEnsureAt = Date.now();
       void (async () => {
         try {
-          await reclaimStaleJobs();
+          const _ok = await reclaimStaleJobs();
           await ensureProcessors();
+          await keepHarnessAlive();
           if (Date.now() - lastRotateAt > 20_000) {
             lastRotateAt = Date.now();
             await matrixRotationCheck();
@@ -756,6 +770,24 @@ async function releaseProcessorLock(key: "harness" | "email-matrix") {
 async function harnessWorkerAlive(): Promise<boolean> {
   const workers = await listWorkers();
   return workers.some((w) => w.kind === "github" && fresh(w) && !/-m\d+$/i.test(w.id));
+}
+
+/** Keep the single AI harness alive so live-chat messages are claimed in ~0.1s. */
+async function keepHarnessAlive(): Promise<void> {
+  const box = relayBox();
+  const token = process.env.GITHUB_TOKEN || box.token || "";
+  const repo = process.env.GITHUB_REPO || box.repo || "";
+  const branch = box.branch || "main";
+  if (!token || !repo) return;
+  if (await harnessWorkerAlive()) return;
+  if (!(await processorLock("harness"))) return;
+  try {
+    await dispatchWorkflow(token, repo, branch, `harness-keep-${Date.now().toString(36)}`, "harness");
+    pushLog("Kept the single Gemini CLI harness alive for instant chat pickup.");
+  } catch (err) {
+    await releaseProcessorLock("harness");
+    pushLog(`Harness keep-alive failed: ${err instanceof Error ? err.message : "dispatch failed"}`);
+  }
 }
 
 async function queuedCounts(): Promise<{ ai: number; email: number }> {
@@ -1275,6 +1307,8 @@ function sortIssuesNewestFirst(issues: { title: string; url: string; year?: stri
   });
 }
 
+export const MAX_TARGET_EMAILS = 50_000;
+
 export async function enqueueJournalIssues(input: {
   journalTitle: string;
   journalUrl: string;
@@ -1286,85 +1320,35 @@ export async function enqueueJournalIssues(input: {
   issn?: string;
 }): Promise<{ jobs: Job[]; note: string }> {
   ensureLoop();
-  const target = input.targetEmails && input.targetEmails > 0 ? Math.min(10000, Math.floor(input.targetEmails)) : 0;
-  const issues = sortIssuesNewestFirst(input.issues).slice(0, target ? 200 : 40);
+  // Bulk is the only path now. Max target is 50,000 unique emails.
+  const target = Math.min(
+    MAX_TARGET_EMAILS,
+    Math.max(1, Math.floor(Number(input.targetEmails) || MAX_TARGET_EMAILS)),
+  );
+  const issues = sortIssuesNewestFirst(input.issues).slice(0, 200);
   if (!issues.length) throw new Error("Pick at least one issue.");
 
   // ---- BULK: one job in the library, walks all issues until target ----
-  if (target > 0) {
-    const bulkId = `bulk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
-    const urlBlock = issues.map((iss) => sanitizeUrl(iss.url)).filter(Boolean).join("\n");
-    const { job } = await enqueue({
-      type: "email-extraction",
-      title: `Bulk ${target.toLocaleString()} · ${(input.journalTitle || "Journal").slice(0, 48)}`.slice(0, 96),
-      prompt: `Extract unique author emails from paper PDFs until ${target} unique addresses. Newest issues first.`,
-      sourceType: "text",
-      sourceUrl: input.journalUrl || issues[0]!.url,
-      sourceText: urlBlock,
-      extractMode: input.extractMode,
-      ownerId: input.ownerId,
-      bulkId,
-      targetEmails: target,
-      issn: input.issn,
-      // claim_next sorts by priority desc
-    });
-    void wakeEmailMatrix().catch(() => {});
-    const note = `Queued 1 bulk job toward ${target} unique emails across ${issues.length} issues (newest→oldest). Workers will claim it.`;
-    pushLog(note);
-    return { jobs: [job], note };
-  }
-
-  // ---- Manual: one job per selected issue (still fine for small picks) ----
-  const seenUrls = new Set<string>();
-  try {
-    const database = await db();
-    if (database) {
-      const recent = await database
-        .collection("jobs")
-        .find(
-          { type: "email-extraction", status: { $in: ["queued", "running", "completed"] } },
-          { projection: { sourceUrl: 1 } },
-        )
-        .limit(400)
-        .toArray();
-      for (const row of recent) {
-        const u = String((row as { sourceUrl?: string }).sourceUrl || "")
-          .replace(/\/$/, "")
-          .toLowerCase();
-        if (u) seenUrls.add(u);
-      }
-    }
-  } catch {
-    /* dedupe best-effort */
-  }
-
-  const created: Job[] = [];
-  const skipped: string[] = [];
-  for (const issue of issues) {
-    const key = issue.url.replace(/\/$/, "").toLowerCase();
-    if (seenUrls.has(key)) {
-      skipped.push(issue.title || issue.url);
-      continue;
-    }
-    seenUrls.add(key);
-    const { job } = await enqueue({
-      type: "email-extraction",
-      title: `${(input.journalTitle || "Journal").slice(0, 40)} — ${(issue.title || "Issue").slice(0, 50)}`.slice(0, 96),
-      prompt: `Extract every public author/editor email from this journal issue. No duplicates.`,
-      sourceType: "url",
-      sourceUrl: sanitizeUrl(issue.url),
-      sourceText: "",
-      extractMode: input.extractMode,
-      ownerId: input.ownerId,
-    });
-    created.push(job);
-  }
-
-  if (created.length) void wakeEmailMatrix().catch(() => {});
-  const skipNote = skipped.length ? ` Skipped ${skipped.length} already-queued/done.` : "";
-  const note = `Queued ${created.length} issue job(s).${skipNote} Workers will claim shortly.`;
+  const bulkId = `bulk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+  const urlBlock = issues.map((iss) => sanitizeUrl(iss.url)).filter(Boolean).join("\n");
+  const { job } = await enqueue({
+    type: "email-extraction",
+    title: `Bulk ${target.toLocaleString()} · ${(input.journalTitle || "Journal").slice(0, 48)}`.slice(0, 96),
+    prompt: `Extract unique author emails from paper PDFs until ${target} unique addresses. Newest issues first.`,
+    sourceType: "text",
+    sourceUrl: input.journalUrl || issues[0]!.url,
+    sourceText: urlBlock,
+    extractMode: input.extractMode,
+    ownerId: input.ownerId,
+    bulkId,
+    targetEmails: target,
+    issn: input.issn,
+    // claim_next sorts by priority desc
+  });
+  void wakeEmailMatrix().catch(() => {});
+  const note = `Queued 1 bulk job toward ${target.toLocaleString()} unique emails across ${issues.length} issues (newest→oldest). Workers will claim it.`;
   pushLog(note);
-  return { jobs: created, note };
+  return { jobs: [job], note };
 }
 
 

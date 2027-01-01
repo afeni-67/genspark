@@ -2147,6 +2147,7 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
     jobId: string;
     stage: string;
     status: string;
+    progress: number;
     resultText: string;
   } | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
@@ -2172,21 +2173,25 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, busy, harness?.stage]);
 
-  // Poll harness job every 0.5s
+  // Poll harness job every 0.15s — near live chat speed
   useEffect(() => {
     if (!harness?.jobId) return;
     if (harness.status === "completed" || harness.status === "failed" || harness.status === "cancelled") return;
     let stop = false;
+    let inFlight = false;
     const tick = async () => {
+      if (inFlight) return;
+      inFlight = true;
       try {
-        const snap = await getWorkspace({ data: { ownerId } });
+        const jobs = await getWorkspaceProgress({ data: { ownerId, jobIds: [harness.jobId] } });
         if (stop) return;
-        const job = (snap.jobs || []).find((j) => j.id === harness.jobId);
+        const job = (jobs || []).find((j) => j.id === harness.jobId);
         if (!job) return;
         setHarness({
           jobId: job.id,
           stage: job.stage || job.status,
           status: job.status,
+          progress: typeof job.progress === "number" ? job.progress : 0,
           resultText: job.resultText || "",
         });
         if (job.status === "completed" || job.status === "failed" || job.status === "cancelled") {
@@ -2214,12 +2219,12 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
       }
     };
     void tick();
-    const id = window.setInterval(() => void tick(), 500);
+    const id = window.setInterval(() => void tick(), 150);
     return () => {
       stop = true;
       window.clearInterval(id);
     };
-  }, [harness?.jobId, harness?.status]);
+  }, [harness?.jobId, harness?.status, ownerId]);
 
   async function send() {
     const text = input.trim();
@@ -2273,6 +2278,7 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
         jobId: queued.job.id,
         stage: queued.job.stage || "queued",
         status: queued.job.status,
+        progress: 0,
         resultText: "",
       });
     } catch (err) {
@@ -2399,12 +2405,22 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
       </div>
 
       {harness && harness.status !== "completed" && harness.status !== "failed" ? (
-        <div className="flex items-center gap-3 border-b border-indigo/20 bg-indigo/5 px-4 py-2 text-xs">
-          <span className="inline-flex h-2 w-2 animate-pulse rounded-full bg-indigo" />
-          <span className="font-medium text-fg">Gemini CLI harness</span>
-          <span className="text-muted">{harness.status}</span>
-          <span className="truncate text-muted">· {harness.stage}</span>
-          <span className="ml-auto truncate text-[10px] text-muted">{model}</span>
+        <div className="border-b border-indigo/20 bg-indigo/5 px-4 py-2 text-xs">
+          <div className="flex items-center gap-3">
+            <span className="inline-flex h-2 w-2 animate-pulse rounded-full bg-indigo" />
+            <span className="font-medium text-fg">Gemini CLI harness</span>
+            <span className="text-muted">{harness.status}</span>
+            <span className="truncate text-muted">· {harness.stage}</span>
+            <span className="ml-auto shrink-0 text-[10px] text-muted">
+              {harness.progress}% · {model}
+            </span>
+          </div>
+          <div className="mt-1.5 h-1 w-full overflow-hidden rounded-full bg-indigo/15">
+            <div
+              className="h-full rounded-full bg-indigo transition-all duration-200"
+              style={{ width: `${Math.max(2, Math.min(100, harness.progress))}%` }}
+            />
+          </div>
         </div>
       ) : null}
 
@@ -2473,7 +2489,7 @@ function AiStudioPage({ onBack, ownerId }: { onBack: () => void; ownerId?: strin
           </button>
         </div>
         <p className="mx-auto mt-1.5 max-w-3xl text-[10px] text-muted">
-          Strict harness mode: every prompt is an ai-agent job. Status refreshes every 0.5s.
+          Strict harness mode: every prompt is an ai-agent job. Progress and reply refresh every 0.15s.
         </p>
       </div>
     </div>
@@ -4224,7 +4240,7 @@ function JournalExtractPage({
   const [error, setError] = useState("");
   const [selected, setSelected] = useState<Record<string, boolean>>({});
   const [mode, setMode] = useState<ExtractMode>("emails-only");
-  const [targetEmails, setTargetEmails] = useState<number>(0);
+  const [targetEmails, setTargetEmails] = useState<number>(50000);
   const [starting, setStarting] = useState(false);
   const [note, setNote] = useState("");
   const [liveEmails, setLiveEmails] = useState<EmailHit[]>([]);
@@ -4668,13 +4684,13 @@ function JournalExtractPage({
                     {mode === "full-details"
                       ? "Full details gives author name and email address only — no role or extra fields."
                       : "Emails only gives email addresses only."}{" "}
-                    Each issue is one job. Matrix workers open the paper PDFs inside that issue and pull author emails — not editorial-board addresses.
+                    One bulk job walks archives newest → oldest until the target. Matrix workers open paper PDFs and pull author emails — not editorial-board addresses.
                   </p>
 
                   <div className="mt-4">
                     <p className="text-xs font-medium text-muted">BULK TARGET (newest → oldest until count)</p>
                     <div className="mt-2 flex flex-wrap gap-1.5">
-                      {[500, 1000, 1500, 2000, 2500, 3000, 4000, 5000, 10000].map((n) => (
+                      {[1000, 5000, 10000, 25000, 50000].map((n) => (
                         <button
                           key={n}
                           type="button"
@@ -4720,16 +4736,6 @@ function JournalExtractPage({
                     </button>
                   </div>
 
-                  <button
-                    type="button"
-                    disabled={starting || !pickedCount || !probe.crawlable}
-                    onClick={() => void startExtract(0)}
-                    className="mt-4 h-11 w-full rounded-xl bg-fg text-sm font-medium text-bg disabled:opacity-40"
-                  >
-                    {starting
-                      ? "Queueing…"
-                      : `Extract from ${pickedCount || 0} selected issue${pickedCount === 1 ? "" : "s"}`}
-                  </button>
                   {note ? <p className="mt-3 text-sm text-emerald-600">{note}</p> : null}
                 </div>
               </>
